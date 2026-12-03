@@ -1,0 +1,11 @@
+1
+cast.bob:3:49: trap: cast to a type that is not the value's
+exit 1
+n
+zero.bob:4:12: trap: cast to a type that is not the value's
+exit 1
+lib.bob:1:47: trap: index out of range
+exit 1
+lib.bob:2:47: trap: index out of range
+exit 1
+exit 0

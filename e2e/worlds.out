@@ -1,0 +1,13 @@
+# 3 of 3 files passed
+# 3 of 3 files passed
+# 1 of 1 files passed
+part:
+  a.test.bob:
+    b: |-
+      part/a.test.bob:5:12: trap: assert failed: one() == 2
+        one(): 1
+# 1 of 2 tests passed
+# 0 of 1 files passed
+exit 1
+# 1 of 1 files passed
+exit 0
