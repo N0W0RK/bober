@@ -1,0 +1,96 @@
+//! Running other programs, as Go's os/exec does: with arguments, never through a shell.
+
+import * as io from "../builtin/io"
+import * as sys from "../builtin/sys"
+import { bober_exit, bober_signals_close, bober_signals_next, bober_signals_raise, bober_signals_watch,
+	bober_yield } from "../src/rt.h"
+
+/// The path of the running program's file, as Go's os.Executable.
+export function executable(): string throws IoError { return sys.exe() }
+/// The name the running program was run by, its argv[0].
+export function name(): string { return sys.name() }
+
+/// Ends the program at once with status, from any isolate, as main returning it does: finally blocks do not run. In a
+/// test it traps.
+export function exit(status: u8): never {
+	bober_exit(status)
+	while (true) {} // as bober_exit does not return
+}
+
+/// Runs the program argv[0], found in PATH unless it is a path, with the arguments after it, and waits for it: its exit
+/// status, or 128 + the signal that ended it. Its output and errors go to the file out, if given.
+export function run(argv: string[], out: string | null = null): i32 throws IoError { return sys.run(argv, out) }
+/// Starts argv as run does, without waiting for it, as Go's Cmd.Start.
+export function start(argv: string[], out: string | null = null): Process throws IoError {
+	return new Process(sys.start(argv, out))
+}
+/// Starts argv as start does, as a daemon: in a process group of its own, which Ctrl-C or a hangup of the terminal does
+/// not reach, reading nothing, and not this program's child but init's, which waits for it.
+export function daemon(argv: string[], out: string | null = null) throws IoError { sys.start(argv, out, true) }
+
+/// A program started, which its wait waits for, once.
+export class Process {
+	/// Its process id.
+	readonly pid: i64
+	constructor(pid: i64) { this.pid = pid }
+	/// Waits for it to exit: what run gives.
+	wait(): i32 throws IoError { return sys.wait(this.pid) }
+}
+
+/// The value of the environment variable name, null if it is unset, as Go's os.LookupEnv.
+export function env(name: string): string | null { return io.env(name) }
+
+/// Makes the running fiber as nice as nice, 0 at first, and lets the fibers less nice that are ready run first, as
+/// one that a signal woke, which is less nice than any can make itself; at the same niceness it runs on. Fibers take
+/// turns only where one parks, so one that computes long calls it now and then: with 0, to take signals; with more, to
+/// let other fibers in too. A fiber it starts is as nice as it.
+export function yield(nice: i8 = 0) { bober_yield(nice) }
+
+/// A signal one subscribes to.
+export type Sig = "SIGHUP" | "SIGINT" | "SIGQUIT" | "SIGTERM" | "SIGUSR1" | "SIGUSR2" | "SIGWINCH"
+/// Each, in the order of src/rt.h.
+const sigs: Sig[] = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM", "SIGUSR1", "SIGUSR2", "SIGWINCH"]
+
+/// Subscribes this isolate to the signals of: until it closes, each that comes does nothing but come to it, and to the other
+/// subscriptions to it, for next to take; the fiber that takes one runs before every fiber not woken by a signal. One of
+/// SIGINT, SIGQUIT and SIGTERM that comes again before taken ends the process, as a second Ctrl-C. At most 64 are open.
+export function signals(...of: Sig[]): Signals throws IoError {
+	let mask: u32 = 0
+	for (const s of of) {
+		mask |= 1 << sigs.indexOf(s)
+	}
+	const handle = bober_signals_watch(mask)
+	if (handle == 0) {
+		throw new IoError("OutOfResources", "signals", of.join(" "))
+	}
+	return new Signals(handle)
+}
+
+/// A subscription to signals.
+export class Signals {
+	handle: u64
+	constructor(handle: u64) { this.handle = handle }
+	/// A signal that came and none took, the first in Sig's order, parking till one does; null once closed. One fiber
+	/// at a time waits.
+	next(): Sig | null {
+		while (this.handle != 0) {
+			const i = bober_signals_next(this.handle)
+			if (i >= 0) {
+				return sigs[i]
+			}
+		}
+		return null
+	}
+	/// Ends the subscription, a next waiting giving null; the last to a signal leaves it as it was before the first.
+	close() {
+		const h = this.handle
+		this.handle = 0
+		if (h != 0) {
+			bober_signals_close(h)
+		}
+	}
+}
+
+/// Sends sig to this process, which comes before this returns; with no subscription to it, it does what it does by
+/// default, as end the process.
+export function raise(sig: Sig) { bober_signals_raise(sigs.indexOf(sig)) }

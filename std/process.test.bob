@@ -1,0 +1,122 @@
+import { readFile, remove, writeFile } from "./fs"
+import { Signal } from "../builtin/fiber"
+import { parseInt } from "./string"
+import { Process, Signals, daemon, raise, run, signals, start, yield } from "./process"
+
+test "exit status" {
+	assert run(["true"]) == 0
+	assert run(["sh", "-c", "exit 3"]) == 3
+	assert run(["sh", "-c", "kill -9 $$"]) == 128 + 9
+}
+
+test "arguments are not split or expanded" {
+	const out = "build/process.test.out"
+	assert run(["printf", "%s|", "a b", "$HOME", "'"], out) == 0
+	assert readFile(out) == "a b|$HOME|'|"
+	assert run(["sh", "-c", "echo err >&2"], out) == 0
+	assert readFile(out) == "err\n"
+	remove(out)
+}
+
+test "a missing program" {
+	assert run(["build/none"]) throws new IoError("NotFound", "run", "build/none")
+}
+
+test "a program started runs while its starter goes on, until waited for" {
+	const p = start(["sh", "-c", "exit 4"])
+	assert run(["true"]) == 0
+	assert p.wait() == 4
+}
+
+test "a fiber waiting for a program parks alone" {
+	const f = "build/process.test.ready"
+	const waited = async run(["sh", "-c", `for i in $(seq 500); do [ -e ${f} ] && exit 0; sleep 0.01; done; exit 1`])
+	writeFile(f, "")
+	assert await waited == 0
+	remove(f)
+}
+
+test "programs waited for across subtests, each maybe run by a process forked after one was" {
+	const waited = async run(["true"])
+	for (const i of 0 ... 16) {
+		test `${i}` { assert run(["true"]) == 0 }
+	}
+	assert await waited == 0
+}
+
+test "a daemon leads a process group of its own, and is not its starter's child" {
+	const out = "build/process.test.daemon"
+	daemon(["sh", "-c", "kill -0 -$$ 2> /dev/null && printf $$"], out) // signals none, if there is a group of its pid
+	assert run(["sh", "-c", `for i in $(seq 500); do [ -s ${out} ] && exit 0; sleep 0.01; done; exit 1`]) == 0
+	const pid = readFile(out)
+	assert new Process(parseInt(pid)).wait() throws new IoError("Other", "wait", pid)
+	remove(out)
+	assert daemon(["build/none"]) throws new IoError("NotFound", "run", "build/none")
+	assert start(["sh", "-c", "kill -0 -$$ 2> /dev/null"]).wait() != 0
+}
+
+/// Logs name once go wakes it, as nice as nice.
+function waiting(nice: i8, go: Signal, log: string[], name: string) {
+	yield(nice)
+	go.wait()
+	log.push(name)
+}
+
+test "yield runs the fibers ready that are less nice first, those as nice not" {
+	const log: string[] = []
+	const go = new Signal()
+	yield(5) // so that each fiber, started as nice, makes itself less nice before this runs again
+	const jobs = [async waiting(0, go, log, "0"), async waiting(-1, go, log, "-1"), async waiting(1, go, log, "1")]
+	go.wake()
+	yield()
+	log.push("main")
+	yield(5)
+	assert log.join(" ") == "-1 main 0 1"
+	for (const j of jobs) {
+		await j
+	}
+}
+
+function took(s: Signals, log: string[]) { log.push(s.next() ?? "closed") }
+
+test "a signal comes to each subscription to it, its fiber before every other" {
+	const a = signals("SIGUSR1", "SIGUSR2")
+	const b = signals("SIGUSR2")
+	const log: string[] = []
+	const go = new Signal()
+	const jobs = [async waiting(-128, go, log, "-128"), async took(b, log)]
+	go.wake()
+	raise("SIGUSR2")
+	raise("SIGUSR1")
+	yield(-128)
+	log.push("main")
+	for (const j of jobs) {
+		await j
+	}
+	assert log.join(" ") == "SIGUSR2 main -128" && a.next() == "SIGUSR1" && a.next() == "SIGUSR2"
+	a.close()
+	b.close()
+}
+
+test "a subscription closed gives null to who waits" {
+	const s = signals("SIGHUP")
+	const log: string[] = []
+	const job = async took(s, log)
+	s.close()
+	await job
+	assert log.join(" ") == "closed" && s.next() == null
+}
+
+test "a subscription closed and its slot taken again is not the new one" {
+	const s = signals("SIGUSR1")
+	const log: string[] = []
+	const job = async took(s, log)
+	s.close()
+	const t = signals("SIGUSR1")
+	const next = async took(t, log)
+	await job
+	raise("SIGUSR1")
+	await next
+	assert log.join(" ") == "closed SIGUSR1"
+	t.close()
+}

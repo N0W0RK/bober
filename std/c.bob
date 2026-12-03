@@ -1,0 +1,24 @@
+//! C's types at the widths bober fixes for them, and strings from C. An implementation rejects a target whose C types
+//! have other widths. char is left out: its signedness varies, so pick schar or uchar.
+
+export type schar = i8
+export type uchar = u8
+export type short = i16
+export type ushort = u16
+export type int = i32
+export type uint = u32
+export type long = i64
+export type ulong = u64
+export type longlong = i64
+export type ulonglong = u64
+export type size_t = u64
+export type ssize_t = i64
+export type ptrdiff_t = i64
+export type intptr_t = i64
+export type uintptr_t = u64
+export type float = f32
+export type double = f64
+export type ptr = u64
+
+/// The bytes at p up to its NUL. Traps if p is 0.
+export function fromCString(p: ptr): string { return fromC(p) }
