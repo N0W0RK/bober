@@ -1,5 +1,6 @@
-import { Attr, decode, encode, Name, parse, serialize, Skip, Text, xmlNS } from "./xml"
-import { ParseError } from "../string"
+import * as encoding from "../encoding"
+import { ParseError } from "../types"
+import { Attr, decode, encode, Name, OmitEmpty, parse, serialize, Skip, Text, xmlNS } from "./xml"
 
 class Link {
 	href: string @Attr = ""
@@ -22,6 +23,33 @@ class Num @Name["n"] {
 	e: i32 | f64 = 0
 }
 
+class Tags @encoding.Name["t"] {
+	a: i32 @Name["A"] @encoding.Name["x"] = 1
+	b: i32 @encoding.Name["B"] = 2
+	c: i32 @encoding.Skip = 3
+	d: string @encoding.OmitEmpty = ""
+	e: string @OmitEmpty = ""
+	s: string @Text @Skip = ""
+}
+
+class Own @Name["o"] @encoding.Name["x"] {}
+
+class Tagged @Name["t"] {
+	tags: string[] | null = null
+	n: i32 | null = null
+}
+
+test "xml's own tags over ../encoding's" {
+	assert encode(new Tags()) == "<t><A>1</A><B>2</B></t>" && encode(new Own()) == "<o/>"
+	const t = decode[Tags]("<t><A>4</A><B>5</B></t>")
+	assert t.a == 4 && t.b == 5 && t.c == 3
+	assert decode[Tags]("<t><x>4</x></t>") throws new ParseError("syntax", 3)
+	assert decode[Tags]("<t><c>4</c></t>") throws new ParseError("syntax", 3)
+	assert decode[Tags]("<t>s</t>") throws new ParseError("syntax", 3)
+	t.d = "x"
+	assert encode(t) == "<t><A>4</A><B>5</B><d>x</d></t>"
+}
+
 test "parse and serialize" {
 	const doc = parse(`<?xml version="1.0"?><!-- c --><a x='1' y="&lt;&#65;"><b/>t&amp;<![CDATA[<c>]]><?p d?></a>`)
 	assert serialize(doc) == `<!-- c --><a x="1" y="&lt;A"><b/>t&amp;&lt;c&gt;<?p d?></a>`
@@ -29,19 +57,49 @@ test "parse and serialize" {
 
 test "reject" {
 	assert parse("<?xml?><a/>") throws new ParseError("syntax", 0)
+	assert parse("<?xml version='1.x'?><a/>") throws new ParseError("syntax", 6)
+	assert parse("<?xml version='1.0' standalone='maybe'?><a/>") throws new ParseError("syntax", 20)
+	assert parse("<!DOCTYPE r [<!ENTITY e '&a<'>]><r/>") throws new ParseError("syntax", 27)
+	assert parse("<!DOCTYPE r [<!ENTITY e 'a%b'>]><r/>") throws new ParseError("syntax", 26)
+	assert parse("<!DOCTYPE r [<!ENTITY e 'a]]>b'>]><r>&e;</r>") throws new ParseError("syntax", 37)
+	assert parse("<!DOCTYPE r [<!ATTLIST r x CDATUM 'ab'>]><r/>") throws new ParseError("syntax", 27)
+	assert parse("<!DOCTYPE r [<!ATTLIST r a (p>q) #IMPLIED>]><r/>") throws new ParseError("syntax", 29)
+	assert parse("<!DOCTYPE r [<!NOTATION n SYSTaM 'n'>]><r/>") throws new ParseError("syntax", 26)
+	const ns = "<!NOTATION a PUBLIC 'a'><!NOTATION b PUBLIC 'b' 'u' ><!NOTATION c SYSTEM 'c'>"
+	assert parse(`<!DOCTYPE r [${ns}]><r/>`).children.length == 2
+	assert parse("<!DOCTYPE r [<!ATTLIST r a ( 1|-b | .c ) '1'>]><r/>").children[1].attr("a") == "1"
+	const ext = "<!DOCTYPE r [<!ENTITY e SYSTEM 'e.xml'>]>"
+	assert parse(ext + "<r>&e;&f;</r>") throws new ParseError("syntax", 47)
+	assert parse(ext + "<r a='&e;'/>") throws new ParseError("syntax", 47)
+	const ndata = "<!DOCTYPE r [<!ENTITY n SYSTEM 'n.bin' NDATA b>]>"
+	assert parse(ndata + "<r>&n;</r>") throws new ParseError("syntax", 52)
+	assert parse("<!DOCTYPE r [<!ENTITY % p SYSTEM 'p' NDATA b>]><r/>") throws new ParseError("syntax", 37)
+	const sa = "<?xml version='1.0' standalone='yes'?><!DOCTYPE r SYSTEM 'x'><r>&f;</r>"
+	assert parse(sa) throws new ParseError("syntax", 64)
+	assert parse("<!DOCTYPE r [<!ENTITY % p SYSTEM 'p'>]><r>&f;</r>") throws new ParseError("syntax", 42)
 	assert parse("<a></b>") throws new ParseError("syntax", 3)
 	assert parse("<a b='<'/>") throws new ParseError("syntax", 6)
 	assert parse("<a>&#0;</a>") throws new ParseError("syntax", 3)
 	assert parse("<a>&e;</a>") throws new ParseError("syntax", 3)
 	assert parse("<p:a/>") throws new ParseError("syntax", 0)
+	assert parse("<xmlns:p/>") throws new ParseError("syntax", 0)
+	assert parse("<a :b='1'/>") throws new ParseError("syntax", 0)
+	assert parse("<a xmlns:p='u'><p:/></a>") throws new ParseError("syntax", 15)
+	assert parse("<a xmlns:p='u'><p:b:c/></a>") throws new ParseError("syntax", 15)
+	assert parse("<r xmlns='u'><xmlns/></r>").children[0].children[0].ns == "u"
 	assert parse("<a xmlns:p='u' xmlns:q='u' p:x='1' q:x='2'/>") throws new ParseError("syntax", 0)
 	assert parse("<!DOCTYPE r [<!ENTITY e \"<x xmlns:p='u'/>\">]><r>&e;<p:y/></r>") throws new ParseError("syntax", 51)
 	assert parse("<!DOCTYPE r [<!ENTITY a '&a;'>]><r>&a;</r>") throws new ParseError("range", 35)
 	assert parse("<!DOCTYPE r [<!ENTITY e 'ab'>]><r>&e;&e;</r>", 3) throws new ParseError("range", 37)
 	assert parse("<!DOCTYPE r [<!ATTLIST r x CDATA 'ab'>]><r/>", 3).children[1].attr("x") == "ab"
+	assert parse("<!DOCTYPE r [<!ENTITY % p ''>%p;%q;]><r>&f;</r>").children[1].children.length == 0
+	assert parse("<?xml version='1.0' standalone='yes'?><!DOCTYPE r [%q;]><r/>").children.length == 2
+	const unread = "<!DOCTYPE r [<!ATTLIST r a CDATA 'x'>%q;<!ATTLIST r b CDATA 'y'><!ENTITY e 'e'>]>"
+	assert parse(unread + "<r/>").children[1].attrs.length == 1
+	assert parse(unread + "<r>&e;</r>").children[1].children.length == 0
 	assert parse("<!DOCTYPE r [<!ATTLIST r x CDATA 'ab'>]><r/>", 2) throws new ParseError("range", 40)
-	assert parse("<!DOCTYPE r [<!ELEMENT r ( a, (b|c)*, d? )+><!ELEMENT a ( #PCDATA | b )*><!ELEMENT b ANY>]><r/>")
-		.children.length == 2
+	assert parse("<!DOCTYPE r [<!ELEMENT r ( a, (b|c)*, d? )+><!ELEMENT a ( #PCDATA | b )*><!ELEMENT b ANY>]><r/>").children.length
+		== 2
 	assert parse("<!DOCTYPE r [<!ELEMENT r (a|b,c)>]><r/>") throws new ParseError("syntax", 29)
 	assert parse("<!DOCTYPE r [<!ELEMENT r (#PCDATA|a)>]><r/>") throws new ParseError("syntax", 36)
 }
@@ -59,6 +117,12 @@ test "encode and decode" {
 	const g = decode[Feed](s)
 	assert encode(g) == s
 	assert decode[Feed]("<other/>") throws new ParseError("syntax", 0)
+}
+
+test "a field of an array or null takes an element per item, as encode writes it" {
+	const s = "<t><tags>a</tags><tags>b</tags></t>"
+	assert decode[Tagged](s).tags == ["a", "b"] && encode(decode[Tagged](s)) == s
+	assert decode[Tagged]("<t/>").tags == null && decode[Tagged]("<t><n>1</n></t>").n == 1
 }
 
 test "a union takes an integer member first" {

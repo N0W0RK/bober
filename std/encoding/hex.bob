@@ -1,7 +1,7 @@
 //! Bytes as hexadecimal text.
 
 import { digit } from "../ascii"
-import { ParseError } from "../string"
+import { ParseError } from "../types"
 
 const hex = "0123456789abcdef"
 

@@ -1,0 +1,436 @@
+//! Values as Protocol Buffers' binary wire format. A class, object, interface or tuple is a message of its fields,
+//! numbered in declaration order from 1, or from a Field tag on. Integers are varints unless tagged ZigZag or Fixed; a
+//! union of constants is an enum, T | null has explicit presence, and a union of more types is a oneof by Case tags. As
+//! in proto3, fields that are zero, false, "" or [] are not written, but an enum always is, so give them zero initial
+//! values. Decoding is strict: a known field of another wire type, or a value out of its type's range or enum, fails.
+
+import { bits, fromBits } from "../../builtin/math"
+import * as encoding from "../encoding"
+import { maxOf, minOf } from "../limits"
+import { max } from "../math"
+import { Decodable, has, Integral, ParseError } from "../types"
+import { Reader, Writer } from "./binary"
+
+/// Tags a field to be number N, from 1 to 536870911 and above the field before; the fields after it are numbered on
+/// from N.
+export class Field[N extends i32] {}
+/// Tags a union field to be a oneof, which holds member T as field N, from 1 to 536870911 and above the field before;
+/// each member but null needs one. The fields after it are numbered on from its largest N.
+export class Case[T, N extends i32] {}
+/// Tags an integer field to be a sint32 or sint64: a varint, ZigZag-encoded.
+export class ZigZag {}
+/// Tags an integer field to be fixed32 or sfixed32 if of 32 bits or fewer, else fixed64 or sfixed64.
+export class Fixed {}
+/// Tags a string field to hold the unknown fields decoding skips, as they were, and to encode them back.
+export class Rest {}
+/// ../encoding's Skip, for protobuf alone.
+export class Skip {}
+
+/// How an integer is encoded, by its field's tags.
+type Int = "varint" | "zigzag" | "fixed"
+
+/// The most messages and groups decoding nests, as each takes a few KiB of a fiber's 1 MiB stack in a debug build.
+const maxDepth = 128
+const maxField: u64 = 536870911
+const varint: u64 = 0
+const fixed64: u64 = 1
+const len: u64 = 2
+const startGroup: u64 = 3
+const endGroup: u64 = 4
+const fixed32: u64 = 5
+
+/// The message v.
+export function encode[T](v: T): string {
+	const w = new Writer()
+	switch (T.kind) {
+		case "union": for (const M of T.members) {
+			if (M.kind != "null" && v instanceof M) {
+				return encode(v)
+			}
+		}
+		case "class", "object", "interface", "tuple": fields(w, v)
+		default: assert false // not a message
+	}
+	return w.bytes
+}
+
+/// The number of a field of tags after the field numbered prev: its Field's, else its largest Case's, else prev + 1.
+function number(tags: Type[], prev: u64): u64 {
+	let n: u64 = 0
+	for (const t of tags) {
+		if (t.base == Field) {
+			return valid(t.args[0], prev)
+		}
+		if (t.base == Case) {
+			n = max(n, valid(t.args[1], prev))
+		}
+	}
+	if (n == 0) {
+		assert prev < maxField
+		return prev + 1
+	}
+	return n
+}
+
+/// The number of member M of union T, a field of tags numbered n: its Case's, else n, if T is an enum or M | null.
+function numberOf(T: Type, tags: Type[], M: Type, n: u64): u64 {
+	for (const t of tags) {
+		if (t.base == Case && t.args[0] == M) {
+			return valid(t.args[1], 0)
+		}
+	}
+	assert enum(T) != "" || T.members.length == 2 && has(T.members, typeof null)
+	return n
+}
+
+/// N of tag Field[N] or Case[T, N], from 1 to 536870911 and above prev.
+function valid(N: Type, prev: u64): u64 {
+	const n = N.value as i64
+	assert n > (prev as i64) && n <= (maxField as i64)
+	return n as u64
+}
+
+/// What T is an enum of, "int" or "string", if a union of such constants and maybe null, else "".
+function enum(T: Type): string {
+	let numbers = T.kind == "union"
+	let strings = numbers
+	for (const M of T.members) {
+		if (M.kind == "literal") {
+			numbers = numbers && M.value instanceof i64
+			strings = strings && M.value instanceof string
+		} else if (M.kind != "null") {
+			return ""
+		}
+	}
+	return if (numbers) "int" else if (strings) "string" else ""
+}
+
+/// How a field of tags encodes integers.
+function ints(tags: Type[]): Int {
+	assert !has(tags, ZigZag) || !has(tags, Fixed)
+	return if (has(tags, ZigZag)) "zigzag" else if (has(tags, Fixed)) "fixed" else "varint"
+}
+
+/// T's wire type, encoded as how; a union must be an enum without null.
+function wireOf[T](how: Int): u64 {
+	switch (T.kind) {
+		case "int":
+			assert how != "zigzag" || minOf[T]() < 0
+			return if (how != "fixed") varint else if (T.bits <= 32) fixed32 else fixed64
+		case "float": return if (T.bits == 32) fixed32 else fixed64
+		case "bool": return varint
+		case "literal": return if (T.value instanceof string) len else varint
+		case "union":
+			assert enum(T) != "" && !has(T.members, typeof null)
+			return if (enum(T) == "int") varint else len
+		default: return len
+	}
+}
+
+/// Writes the fields of message v.
+function fields[T](w: Writer, v: T): void {
+	let n: u64 = 0
+	for (const f of T.fields) {
+		if (has(f.tags, Rest)) {
+			if (f.type == string) {
+				w.raw(v[f.name])
+			}
+		} else if (!encoding.skips(f.tags, Skip)) {
+			n = number(f.tags, n)
+			const x = v[f.name]
+			if (!empty(x)) {
+				field(w, n, x, f.tags)
+			}
+		}
+	}
+}
+
+/// Whether v, of implicit presence, is left out: zero, false, "" or [], but -0.0 not.
+function empty[T](v: T): bool {
+	switch (T.kind) {
+		case "bool": return !v
+		case "int": return v == 0
+		case "float": return bits(v) == 0
+		case "string", "array": return v.length == 0
+		default: return false
+	}
+}
+
+/// Writes field n, of tags, holding v.
+function field[T](w: Writer, n: u64, v: T, tags: Type[]): void {
+	const how = ints(tags)
+	switch (T.kind) {
+		case "union": for (const M of T.members) {
+			if (M.kind != "null" && v instanceof M) {
+				field(w, numberOf(T, tags, M, n), v, tags)
+			}
+		}
+		case "array": if (wireOf[T.elem](how) != len) {
+			if (v.length == 0) {
+				return
+			}
+			const packed = new Writer()
+			for (const x of v) {
+				put(packed, x, how)
+			}
+			w.uleb(n << 3 | len)
+			delimited(w, packed.bytes)
+		} else {
+			for (const x of v) {
+				field(w, n, x, tags)
+			}
+		}
+		case "bool", "int", "float", "literal", "string", "class", "object", "interface", "tuple":
+			w.uleb(n << 3 | wireOf[T](how))
+			put(w, v, how)
+		default: return
+	}
+}
+
+/// Writes v, a value of a field, without its key.
+function put[T](w: Writer, v: T, how: Int): void {
+	switch (T.kind) {
+		case "bool": w.u8(if (v) 1 else 0)
+		case "int":
+			const x = v as i64
+			const wire = wireOf[T](how)
+			if (wire == varint) {
+				w.uleb(if (how == "zigzag") ((x << 1) ^ (x >> 63)) as u64 else x as u64)
+			} else {
+				w.fixed(x as u64, size(wire))
+			}
+		case "float": w.fixed(bits(v), T.bits >> 3)
+		case "literal": if (T.value instanceof string) {
+			delimited(w, T.value as string)
+		} else {
+			w.uleb((T as Type).value as i64 as u64)
+		}
+		case "string": delimited(w, v)
+		case "class", "object", "interface", "tuple":
+			const text = encoding.marshal(v)
+			if (text != null) {
+				return delimited(w, text)
+			}
+			const m = new Writer()
+			fields(m, v)
+			delimited(w, m.bytes)
+		case "union": for (const M of T.members) {
+			if (v instanceof M) {
+				put(w, v, how)
+			}
+		}
+		default: return
+	}
+}
+
+/// The bytes of a value of wire type fixed32 or fixed64.
+function size(wire: u64): i32 { return if (wire == fixed32) 4 else 8 }
+
+function delimited(w: Writer, s: string) {
+	w.uleb(s.length as u64)
+	w.raw(s)
+}
+
+/// The message T that s holds, a class or tuple; fields left out keep their initial values.
+export function decode[T extends Decodable](s: string): T throws ParseError {
+	switch (T.kind) {
+		case "class", "tuple": return new Decoder(s).fields(new T())
+		default: throw new ParseError("syntax", 0) // not a message
+	}
+}
+
+/// Reads up to end, where the message or packed field being read ends.
+class Decoder {
+	...Reader
+
+	/// Where the key of the field being read starts.
+	key = 0
+	depth = 0 // messages and groups open
+
+	constructor(s: string) {
+		this.bytes = s
+		this.end = s.length
+	}
+
+	/// Message r, with the fields up to end read into it.
+	fields[T extends Decodable](r: T): T throws ParseError {
+		while (this.pos < this.end) {
+			const at = this.pos
+			const [n, wire] = this.next()
+			let k: u64 = 0
+			let known = false
+			for (const f of T.fields) {
+				if (!has(f.tags, Rest) && !encoding.skips(f.tags, Skip)) {
+					k = number(f.tags, k)
+					const how = ints(f.tags)
+					for (const M of f.type.members) {
+						if (M.kind != "null" && enum(f.type) == "" && !known && numberOf(f.type, f.tags, M, k) == n) {
+							const x = r[f.name]
+							r[f.name] = if (x instanceof M) this.field[M](x, wire, how) else this.value[M](wire, how)
+							known = true
+						}
+					}
+					if (k == n && !known && f.type.kind != "fixed") {
+						r[f.name] = this.field[f.type](r[f.name], wire, how)
+						known = true
+					}
+				}
+			}
+			if (!known) {
+				this.skip(n, wire)
+				for (const f of T.fields) {
+					if (f.type == string && has(f.tags, Rest)) {
+						const rest: string = r[f.name]
+						const piece = this.bytes.slice(at, this.pos)
+						r[f.name] = if (rest.length == 0) piece.copy() else rest + piece // not keeping all of s alive
+					}
+				}
+			}
+		}
+		return r
+	}
+
+	/// v, the value so far of a field of type T, with the value of wire type wire here read into it: appended, if
+	/// repeated, merged, if a message.
+	field[T extends Decodable](v: T, wire: u64, how: Int): T throws ParseError {
+		switch (T.kind) {
+			case "array":
+				const w = wireOf[T.elem](how)
+				if (wire == len && w != len) {
+					const end = this.end
+					this.end = this.length()
+					while (this.pos < this.end) {
+						v.push(this.value[T.elem](w, how))
+					}
+					this.end = end
+				} else {
+					v.push(this.value[T.elem](wire, how))
+				}
+				return v
+			case "class", "tuple": return this.merge(v, wire)
+			default: return this.value[T](wire, how)
+		}
+	}
+
+	/// A T of wire type wire.
+	value[T extends Decodable](wire: u64, how: Int): T throws ParseError {
+		switch (T.kind) {
+			case "bool":
+				this.want(wire, varint)
+				return this.uleb() != 0
+			case "int":
+				this.want(wire, wireOf[T](how))
+				return this.int[T](wire, how)
+			case "float":
+				this.want(wire, wireOf[T](how))
+				return fromBits[T](this.fixed(T.bits >> 3))
+			case "string":
+				this.want(wire, len)
+				return this.raw(this.length() - this.pos).copy() // not keeping all of s alive
+			case "array": return this.field[T]([], wire, how)
+			case "class", "tuple": return this.merge(new T(), wire)
+			case "union":
+				const at = this.pos
+				const numeric = enum(T) == "int"
+				const x: i64 | string = if (numeric) this.value[i64](wire, "varint") else this.value[string](wire, how)
+				for (const M of T.members) {
+					if (M.kind == "literal" && x == (M as Type).value) {
+						return M.value
+					}
+				}
+				throw new ParseError("range", at)
+			default: throw this.error()
+		}
+	}
+
+	/// Message r with the message of wire type wire here merged into it, unless maxDepth are open; if T has an
+	/// Unmarshal static, a T of the string here.
+	merge[T extends Decodable](r: T, wire: u64): T throws ParseError {
+		if (encoding.unmarshals(T)) {
+			return encoding.unmarshal[T](this.value[string](wire, "varint"), this.key)
+		}
+		this.want(wire, len)
+		const end = this.end
+		this.end = this.length()
+		this.open()
+		this.fields(r)
+		this.depth--
+		this.end = end
+		return r
+	}
+
+	/// A T of wire type wire, encoded as how.
+	int[T extends Integral](wire: u64, how: Int): T throws ParseError {
+		const at = this.pos
+		let v = if (wire == varint) this.uleb() else this.fixed(size(wire))
+		if (how == "zigzag") {
+			v = (((v >> 1) as i64) ^ -((v & 1) as i64)) as u64
+		}
+		if (minOf[T]() == 0) {
+			if (v > (maxOf[T]() as u64)) {
+				throw new ParseError("range", at)
+			}
+			return v as T
+		}
+		const x = if (wire == fixed32) v as i32 as i64 else v as i64
+		if (x < (minOf[T]() as i64) || x > (maxOf[T]() as i64)) {
+			throw new ParseError("range", at)
+		}
+		return x as T
+	}
+
+	/// The number and wire type of the key of the field here.
+	next(): [u64, u64] throws ParseError {
+		this.key = this.pos
+		const k = this.uleb()
+		if (k >> 3 == 0 || k >> 3 > maxField) {
+			throw this.error()
+		}
+		return [k >> 3, k & 7]
+	}
+
+	/// Moves past a value of field n and wire type wire, a group up to its end.
+	skip(n: u64, wire: u64) throws ParseError {
+		switch (wire) {
+			case varint: this.uleb()
+			case len: this.pos = this.length()
+			case fixed32, fixed64: this.fixed(size(wire))
+			case startGroup:
+				this.open()
+				while (true) {
+					const [m, w] = this.next()
+					if (w == endGroup && m == n) {
+						break
+					}
+					this.skip(m, w)
+				}
+				this.depth--
+			default: throw this.error()
+		}
+	}
+
+	/// Opens a message or group, unless maxDepth are.
+	open() throws ParseError {
+		if (this.depth == maxDepth) {
+			throw new ParseError("range", this.key)
+		}
+		this.depth++
+	}
+
+	want(wire: u64, w: u64) throws ParseError {
+		if (wire != w) {
+			throw this.error()
+		}
+	}
+
+	/// Where the bytes of a length-delimited value end; pos is moved to their start.
+	length(): i32 throws ParseError {
+		const n = this.uleb()
+		if (n > ((this.end - this.pos) as u64)) {
+			throw new ParseError("syntax", this.end)
+		}
+		return this.pos + (n as i32)
+	}
+
+	error(): ParseError { return new ParseError("syntax", this.key) }
+}

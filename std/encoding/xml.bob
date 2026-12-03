@@ -1,19 +1,19 @@
-//! XML 1.0 with namespaces as a tree of Nodes, which ./html builds too, and values as XML.
-//! Documents are UTF-8 and are not validated. Of the DOCTYPE only the internal subset's general entities are read; a
-//! reference to an external entity, or to one an external declaration could declare, is left out.
-//! As a value, a class is an element with a child element per field in order, an array field one per item and a null
-//! one none; a scalar is its element's text. Tags make a field an attribute, the text, rename it or skip it. Decoding
-//! is strict and takes a union's member as json's does, and ignores whitespace between a class's children.
+//! XML 1.0 with namespaces as a tree of Nodes, which ./html builds too, and values as XML. Documents are UTF-8 and not
+//! validated; of the DOCTYPE only the internal subset's general entities are read, never an external one. As a value, a
+//! class is an element with a child element per field, a scalar its element's text; tags make a field an attribute or
+//! the text. Decoding is strict as json's.
 
 import { indexOf, occurs, startsWith } from "../algo"
+
 import { ampersand as amp, colon, digit, dot, greater, isAlphanumeric, isDigit, less, minus, quote,
 	underscore } from "../ascii"
 
 import * as ascii from "../ascii"
+import * as encoding from "../encoding"
 import { HashMap } from "../collections/hashmap"
 import { parseFloat } from "../float"
-import { ParseError, codePoint, lower, parseInt, replace, split, trim, utf8 } from "../string"
-import { Decodable, has, tag } from "../types"
+import { codePoint, lower, parseInt, replace, split, trim, utf8 } from "../string"
+import { Decodable, has, ParseError } from "../types"
 
 export const htmlNS = "http://www.w3.org/1999/xhtml"
 export const svgNS = "http://www.w3.org/2000/svg"
@@ -141,13 +141,17 @@ export class Text {}
 export class Name[K extends string] {}
 /// Tags a field to leave out of encoding and decoding.
 export class Skip {}
+/// ../encoding's OmitEmpty, for XML alone.
+export class OmitEmpty {}
 
-export function encode[T](v: T): string { return serialize(element(tag((typeof v).tags, Name, (typeof v).name), v)) }
+export function encode[T](v: T): string {
+	return serialize(element(encoding.key((typeof v).tags, Name, (typeof v).name), v))
+}
 
 export function decode[T extends Decodable](s: string, limit = defaultLimit): T throws ParseError {
 	for (const n of parse(s, limit).children) {
 		if (n.kind == "element") {
-			if (T.kind != "union" && n.name != tag(T.tags, Name, T.name)) {
+			if (T.kind != "union" && n.name != encoding.key(T.tags, Name, T.name)) {
 				throw new ParseError("syntax", n.at)
 			}
 			return value[T](n)
@@ -217,12 +221,20 @@ function escape(s: string, attr: bool): string {
 
 /// What a document's internal subset declares, which the parsers of entities' text share.
 class Dtd {
-	entities = new HashMap[string, string]()
-	parameters = new HashMap[string, string]()
+	/// Of each entity, its replacement text, or null for an external one.
+	entities = new HashMap[string, string | null]()
+	parameters = new HashMap[string, string | null]()
 	/// Of each element, the attributes declared for it.
 	attlists = new HashMap[string, Declared[]]()
 	/// Whether declarations may be missing, which an external subset or parameter entity could have made.
 	partial = false
+	/// Whether the XML declaration says standalone="yes", which keeps an undeclared entity an error though partial.
+	standalone = false
+	/// Whether, not standalone, a parameter entity was left unread, after which XML 1.0 §5.1 has the entity and
+	/// attribute-list declarations not processed.
+	skipping = false
+	/// The general entities declared unparsed, by NDATA, which no reference may name.
+	unparsed: string[] = []
 	/// The bytes that references and attribute defaults have expanded to, which stop at limit against entities that
 	/// expand exponentially and defaults that expand quadratically.
 	expanded: i64 = 0
@@ -257,12 +269,15 @@ function builtin(name: string): string | null {
 	}
 }
 
+/// The types an attribute list declares by name, besides an enumeration.
+const attTypes = ["CDATA", "ID", "IDREF", "IDREFS", "ENTITY", "ENTITIES", "NMTOKEN", "NMTOKENS", "NOTATION"]
+
 class Parser {
 	s: string
 	i = 0
 	dtd: Dtd
 	/// The namespace prefixes in scope, each with its URI, innermost last.
-	scope: string[] = ["xml", xmlNS, "xmlns", xmlnsNS]
+	scope: string[] = ["xml", xmlNS]
 	depth = 0
 
 	constructor(s: string, dtd: Dtd) {
@@ -334,9 +349,15 @@ class Parser {
 			first = false
 			this.equals()
 			const v = this.literal()
-			if (n == "encoding" && lower(v) != "utf-8" && lower(v) != "us-ascii") {
+			const ok = switch (n) {
+				case "version": v.length > 2 && startsWith(v, "1.") && v.slice(2, v.length).every(isDigit)
+				case "encoding": lower(v) == "utf-8" || lower(v) == "us-ascii"
+				default: v == "yes" || v == "no"
+			}
+			if (!ok) {
 				throw new ParseError("syntax", at)
 			}
+			this.dtd.standalone = v == "yes"
 		}
 	}
 
@@ -383,10 +404,15 @@ class Parser {
 				continue
 			}
 			if (this.eat("%")) {
-				const v = this.expand(this.dtd.parameters, this.name(), at)
+				this.dtd.partial = true
+				const name = this.name()
+				const ps = this.dtd.parameters
+				const v = if (ps.has(name)) this.expand(ps, name, at) else null // undeclared, it is only invalid
 				this.expect(";")
 				if (v != null) {
 					this.nested(v, at, p => p.subset())
+				} else if (!this.dtd.standalone) {
+					this.dtd.skipping = true
 				}
 			} else if (this.eat("<!ENTITY")) {
 				this.entity()
@@ -398,13 +424,20 @@ class Parser {
 				this.elementDecl()
 			} else if (this.eat("<!NOTATION")) {
 				this.required()
-				while (!this.eat(">")) {
-					if (this.peek() == quote || this.peek() == ascii.apostrophe) {
-						this.literal()
-					} else {
-						this.next()
-					}
+				this.name()
+				this.required()
+				const pub = this.eat("PUBLIC")
+				if (!pub) {
+					this.expect("SYSTEM")
 				}
+				this.required()
+				this.literal()
+				if (this.space() && pub && !this.looking(">")) {
+					// a notation's public ID needs no system one
+					this.literal()
+					this.space()
+				}
+				this.expect(">")
 			} else {
 				throw this.error()
 			}
@@ -485,17 +518,19 @@ class Parser {
 			v = this.entityValue()
 		}
 		this.space()
-		if (v == null && this.eat("NDATA")) {
+		const ndata = v == null && !parameter && this.eat("NDATA")
+		if (ndata) {
 			this.required()
 			this.name()
 			this.space()
 		}
 		this.expect(">")
 		const entities = if (parameter) this.dtd.parameters else this.dtd.entities
-		if (v == null) {
-			this.dtd.partial = true
-		} else if (!entities.has(name) && (parameter || builtin(name) == null)) {
+		if (!entities.has(name) && (parameter || builtin(name) == null) && !this.dtd.skipping) {
 			entities.set(name, v)
+			if (ndata) {
+				this.dtd.unparsed.push(name)
+			}
 		}
 	}
 
@@ -515,15 +550,25 @@ class Parser {
 			}
 			const name = this.name()
 			this.required()
+			const at = this.i
 			const kind = if (this.looking("(")) "" else this.name()
+			if (kind != "" && !attTypes.includes(kind)) {
+				throw new ParseError("syntax", at)
+			}
 			if (kind == "NOTATION") {
 				this.required()
 			}
 			if (kind == "" || kind == "NOTATION") {
 				this.expect("(")
-				while (!this.eat(")")) {
-					this.next()
+				this.space()
+				this.name(kind == "")
+				this.space()
+				while (this.eat("|")) {
+					this.space()
+					this.name(kind == "")
+					this.space()
 				}
+				this.expect(")")
 			}
 			this.required()
 			let v: string | null = null
@@ -533,13 +578,13 @@ class Parser {
 				}
 				v = this.attrValue(this.opening())
 			}
-			if (!decls.some(d => d.name == name)) {
+			if (!decls.some(d => d.name == name) && !this.dtd.skipping) {
 				decls.push(new Declared(name, kind == "CDATA", v))
 			}
 		}
 	}
 
-	/// The replacement text of an entity's quoted text: its character references expanded.
+	/// The replacement text of an entity's quoted text: its character references expanded, its entity references kept.
 	entityValue(): string {
 		const q = chr(this.opening())
 		let out = ""
@@ -547,10 +592,15 @@ class Parser {
 			if (this.looking("&#")) {
 				this.i++
 				out += this.charRef()
+			} else if (this.peek() == amp) {
+				const from = this.i
+				this.i++
+				this.name()
+				this.expect(";")
+				out += this.s.slice(from, this.i)
+			} else if (this.peek() == ascii.percent) {
+				throw this.error() // the internal subset refers to parameter entities between declarations only
 			} else {
-				if (this.peek() == ascii.percent) {
-					this.dtd.partial = true
-				}
 				out += chr(this.next())
 			}
 		}
@@ -609,9 +659,10 @@ class Parser {
 		}
 		for (const d of this.dtd.attlists.get(el.name) ?? []) {
 			const given = el.attrs.filter(a => a.name == d.name)
-			if (given.length == 0 && d.default != null) {
-				this.grow(d.name.length + d.default.length, at)
-				el.attrs.push(new Attribute(d.name, if (d.cdata) d.default else collapse(d.default)))
+			const v = d.default
+			if (given.length == 0 && v != null) {
+				this.grow(d.name.length + v.length, at)
+				el.attrs.push(new Attribute(d.name, if (d.cdata) v else collapse(v)))
 			}
 			for (const a of given) {
 				if (!d.cdata) {
@@ -653,16 +704,20 @@ class Parser {
 		this.scope = outer
 	}
 
-	/// The namespace URI of the qualified name, an element's if element, where a prefix is bound to one.
+	/// The namespace URI of the qualified name, an element's if element, where a prefix is bound to one; xmlns and
+	/// its prefix only an attribute's. A name has at most one colon, between its prefix and its local part.
 	resolve(name: string, element: bool, at: i32): string {
-		if (name == "xmlns") {
+		const c = indexOf(name, ":")
+		if (c == 0 || c == name.length - 1 || indexOf(name, ":", c + 1) >= 0) {
+			throw new ParseError("syntax", at)
+		}
+		const prefix = if (c < 0) "" else name.slice(0, c)
+		if (!element && (name == "xmlns" || prefix == "xmlns")) {
 			return xmlnsNS
 		}
-		const c = indexOf(name, ":")
 		if (c < 0 && !element) {
 			return ""
 		}
-		const prefix = if (c < 0) "" else name.slice(0, c)
 		let i = this.scope.length - 2
 		while (i >= 0) {
 			if (this.scope[i] == prefix) {
@@ -726,9 +781,12 @@ class Parser {
 		}
 		const v = this.expand(this.dtd.entities, name, at)
 		if (v == null) {
+			if (this.dtd.unparsed.includes(name)) {
+				throw new ParseError("syntax", at)
+			}
 			return
 		}
-		if (indexOf(v, "<") < 0 && indexOf(v, "&") < 0) {
+		if (indexOf(v, "<") < 0 && indexOf(v, "&") < 0 && indexOf(v, "]]>") < 0) {
 			this.text(parent, v, at)
 			return
 		}
@@ -736,13 +794,13 @@ class Parser {
 	}
 
 	/// The replacement text of the entity name of entities, referred to at at, or null for one left out.
-	expand(entities: HashMap[string, string], name: string, at: i32): string | null {
+	expand(entities: HashMap[string, string | null], name: string, at: i32): string | null {
+		if (!entities.has(name) && (!this.dtd.partial || this.dtd.standalone)) {
+			throw new ParseError("syntax", at)
+		}
 		const v = entities.get(name)
 		if (v == null) {
-			if (this.dtd.partial) {
-				return null
-			}
-			throw new ParseError("syntax", at)
+			return null
 		}
 		if (this.depth > 16) {
 			throw new ParseError("range", at)
@@ -761,7 +819,7 @@ class Parser {
 
 	/// Parses v, the text of an entity referred to at at, whole with f, on a parser that shares this one's declarations
 	/// and scope.
-	nested(v: string, at: i32, f: (p: Parser) => void) {
+	nested[E](v: string, at: i32, f: (p: Parser) => void throws E | ParseError) throws E | ParseError {
 		const p = new Parser(v, this.dtd)
 		p.scope = this.scope
 		p.depth = this.depth + 1
@@ -819,6 +877,8 @@ class Parser {
 					this.nested(v, at, p => {
 						out += p.attrValue(0)
 					})
+				} else if (this.dtd.entities.has(name)) {
+					throw new ParseError("syntax", at)
 				}
 			} else {
 				out += if (ch == ascii.tab || ch == ascii.lf || ch == ascii.cr) " " else chr(ch)
@@ -843,10 +903,11 @@ class Parser {
 		}
 	}
 
-	name(): string {
+	/// A name, or with token one that may start with a digit, - or . too.
+	name(token = false): string {
 		const at = this.i
 		while (this.i < this.s.length && isNameChar(this.s[this.i])
-			&& (this.i > at || !isDigit(this.s[at]) && this.s[at] != minus && this.s[at] != dot)) {
+			&& (token || this.i > at || !isDigit(this.s[at]) && this.s[at] != minus && this.s[at] != dot)) {
 			this.i++
 		}
 		if (this.i == at) {
@@ -898,7 +959,6 @@ class Parser {
 	}
 
 	looking(w: string): bool { return this.at(this.i, w) }
-
 	/// Whether w is in the text at i.
 	at(i: i32, w: string): bool { return occurs(this.s, i, w) }
 
@@ -937,6 +997,11 @@ function isNameChar(ch: u8): bool {
 /// The element named n of v.
 function element[T](n: string, v: T): Node {
 	const el = new Node("element", n)
+	const text = encoding.marshal(v)
+	if (text != null) {
+		el.insert(new Node("text", "", text))
+		return el
+	}
 	const t = typeof v
 	switch (t.kind) {
 		case "union": for (const M of t.members) {
@@ -945,8 +1010,8 @@ function element[T](n: string, v: T): Node {
 			}
 		}
 		case "class", "object", "interface": for (const f of t.fields) {
-			const k = tag(f.tags, Name, f.name)
-			if (has(f.tags, Skip)) {
+			const k = encoding.key(f.tags, Name, f.name)
+			if (encoding.omits(f.tags, Skip, OmitEmpty, v[f.name])) {
 				continue
 			} else if (has(f.tags, Attr)) {
 				const s = format(v[f.name])
@@ -987,6 +1052,7 @@ function format[T](v: T): string | null {
 	switch (t.kind) {
 		case "bool", "int", "float", "string": return `${v}`
 		case "literal": return `${t.value}`
+		case "class": return encoding.marshal(v)
 		case "union":
 			for (const M of t.members) {
 				if (v instanceof M) {
@@ -1002,7 +1068,7 @@ function format[T](v: T): string | null {
 function value[T extends Decodable](n: Node): T throws ParseError {
 	switch (T.kind) {
 		case "union":
-			// Integers first, as 1 fits a float too and the members are in canonical order (§4.4), not as written.
+			// Integers first, as 1 fits a float too and the members are in canonical order ([Unions]), not as written.
 			for (const ints of [true, false]) {
 				for (const M of T.members) {
 					if ((M.kind == "int") == ints) {
@@ -1014,11 +1080,15 @@ function value[T extends Decodable](n: Node): T throws ParseError {
 			}
 			throw new ParseError("syntax", n.at)
 		case "class":
+			if (encoding.unmarshals(T)) {
+				return encoding.unmarshal[T](value[string](n), n.at)
+			}
 			const r = new T()
 			for (const a of n.attrs) {
 				let known = a.ns == xmlnsNS
 				for (const f of T.fields) {
-					if (has(f.tags, Attr) && !has(f.tags, Skip) && a.name == tag(f.tags, Name, f.name)) {
+					if (has(f.tags, Attr) && !encoding.skips(f.tags, Skip)
+						&& a.name == encoding.key(f.tags, Name, f.name)) {
 						r[f.name] = scalar[f.type](a.value, n.at)
 						known = true
 					}
@@ -1030,17 +1100,29 @@ function value[T extends Decodable](n: Node): T throws ParseError {
 			for (const c of n.children) {
 				let known = c.kind == "comment" || c.kind == "instruction" || c.kind == "text" && trim(c.data) == ""
 				for (const f of T.fields) {
-					if (has(f.tags, Text) && f.type == string) {
+					if (encoding.skips(f.tags, Skip)) {
+						continue
+					} else if (has(f.tags, Text) && f.type == string) {
 						if (c.kind == "text") {
 							const t: string = r[f.name]
 							r[f.name] = t + c.data
 							known = true
 						}
-					} else if (!has(f.tags, Attr) && !has(f.tags, Skip)) {
-						if (c.kind == "element" && c.name == tag(f.tags, Name, f.name)) {
+					} else if (!has(f.tags, Attr)) {
+						if (c.kind == "element" && c.name == encoding.key(f.tags, Name, f.name)) {
 							if (f.type.kind == "array") {
 								const xs: f.type = r[f.name]
 								xs.push(value[f.type.elem](c))
+							} else if (f.type.kind == "union" && f.type.members.length == 2
+								&& f.type.members[0].kind == "array" && f.type.members[1].kind == "null") {
+								// An array or null, null last ([Unions]): the item pushed, the array begun at the
+								// first.
+								for (const A of f.type.members) {
+									if (A.kind != "null") {
+										const v = r[f.name]
+										r[f.name] = pushed[A](if (v instanceof A) v else null, c)
+									}
+								}
 							} else {
 								r[f.name] = value[f.type](c)
 							}
@@ -1061,6 +1143,16 @@ function value[T extends Decodable](n: Node): T throws ParseError {
 	}
 }
 
+/// xs, or a new array if null, with the item c holds pushed; A is an array.
+function pushed[A extends Decodable](xs: A | null, c: Node): A throws ParseError {
+	if (A.kind == "array") {
+		const ys: A = xs ?? []
+		ys.push(value[A.elem](c))
+		return ys
+	}
+	throw new ParseError("syntax", c.at)
+}
+
 /// The T that the text s at at holds.
 function scalar[T extends Decodable](s: string, at: i32): T throws ParseError {
 	switch (T.kind) {
@@ -1079,8 +1171,9 @@ function scalar[T extends Decodable](s: string, at: i32): T throws ParseError {
 		case "literal": if (s == `${T.value}`) {
 			return T.value
 		}
+		case "class": return encoding.unmarshal[T](s, at)
 		case "union":
-			// Integers first, as 1 fits a float too and the members are in canonical order (§4.4), not as written.
+			// Integers first, as 1 fits a float too and the members are in canonical order ([Unions]), not as written.
 			for (const ints of [true, false]) {
 				for (const M of T.members) {
 					if ((M.kind == "int") == ints) {

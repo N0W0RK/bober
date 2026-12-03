@@ -1,7 +1,7 @@
 import * as encoding from "../encoding"
+import { ParseError } from "../types"
 import { decode, encode, EncodeError, Name, OmitEmpty, Rest, Skip } from "./ini"
-import { Unknown } from "./json"
-import { ParseError } from "../string"
+import { Unknown } from "../encoding"
 
 class Server {
 	host = "localhost"
