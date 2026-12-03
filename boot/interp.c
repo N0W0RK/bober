@@ -6,11 +6,10 @@
 #include <ffi.h>
 #endif
 #include <limits.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 #include <math.h>
 #include <pthread.h>
+#define GC_THREADS  // so that pthread_create registers the thread with the collector
+#include <gc.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -43,7 +42,7 @@ enum { UNINIT, BUSY, DONE };
 
 typedef struct Handler { struct Handler *up; jmp_buf jb; int depth; } Handler;
 
-Type *anytype;
+Type *anytype, *readonly; // readonly marks a `T[readonly]`, any value there.
 static Type *prims[K_STR + 1], *fntype, anyarr = {T_ARR}, anyobj = {T_OBJ};
 static Handler *handlers;
 static jmp_buf trapjb;
@@ -54,8 +53,8 @@ static Val thrown, retval;
 static Node *thrownat;
 static int depth, argc_;
 static char **argv_;
-static Mod *mods, *prelude, *strmethods, *arrmethods;
-static Sym *s_length, *s_toString, *s_constructor, *s_main, *s_members, *s_value, *s_kind, *s_name, *s_fields, *s_elem, *s_tags, *s_base, *s_args, *s_field[4];
+static Mod *mods, *prelude, *strmethods, *arrmethods, *mem, *hash;
+static Sym *s_length, *s_toString, *s_constructor, *s_main, *s_members, *s_value, *s_kind, *s_name, *s_fields, *s_elem, *s_tags, *s_base, *s_args, *s_bits, *s_statics, *s_methods, *s_field[4];
 static const char *primnames[] = {"null", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "", "f32", "f64", "",
   "string"};
 
@@ -76,22 +75,14 @@ static Val call(Fn *fn, Val self, Val *args, int na, Node *site);
 static Class *instance(Class *c, Node *n, Frame *f);
 static Class *origin(Class *c) { return c->generic ? c->generic : c; }
 static Type *evaltype(Node *n, Frame *f);
+static Type *typeofv(Val v);
 static Val conv(Type *t, Val v);
 static Str *tostr(Val v);
 static Str *cat(Str *a, Str *b);
 static Val decl(Node *d, Frame *f);
 
-void *alloc(long n) {
-  static char *p, *end;
-  n = (n + 15) & ~15;
-  if (p + n > end) {
-    long size = n > (1 << 20) ? n : 1 << 20;
-    p = calloc(1, size), end = p + size;
-  }
-  void *r = p;
-  p += n;
-  return r;
-}
+// Zeroed memory from Boehm's collector, which finds pointers to it in stacks, globals and collected memory, not in malloc's.
+void *alloc(long n) { return GC_MALLOC(n); }
 
 Sym *intern(const char *s, int len) {
   static Sym *tab[4096];
@@ -113,6 +104,7 @@ Str *mkstr(const char *p, int len) {
 
 _Noreturn static void trap(Node *n, const char *fmt, ...) {
   int k = snprintf(trapmsg, sizeof trapmsg, "%s:%d:%d: trap: ", n->file, n->line, n->col);
+  if (k >= (int)sizeof trapmsg) k = sizeof trapmsg - 1;
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(trapmsg + k, sizeof trapmsg - k, fmt, ap);
@@ -334,7 +326,8 @@ static int dyn(Node *n) {
 
 static Type *evaltype(Node *n, Frame *f) {
   if (n->tc) return n->tc;
-  Type *t = totype(eval(n, f));
+  // In a type, | unites, also integer consts, which are literal types there.
+  Type *t = n->k == N_BIN && n->op == '|' ? unite(evaltype(n->a, f), evaltype(n->b, f)) : totype(eval(n, f));
   if (!(n->flags & F_DYN) && !dyn(n)) n->tc = t;
   n->flags |= F_DYN;
   return t;
@@ -430,6 +423,7 @@ static Type *pick(Type *t, Val v) {
   Type *num = 0, *flt = 0;
   for (int i = 0; i < t->n; i++) {
     Type *m = t->mem[i];
+    if (m->tk == T_LIT && isint(m->lit.k) && isint(v.k)) m = typeofv(m->lit); // stored as its base
     if (m->tk == T_PRIM ? m->prim == v.k : m->tk != T_LIT && is(v, m)) return m;
     if (m->tk != T_PRIM || !isnum(v.k) || !isnum(m->prim)) continue;
     if (!num && isflt(m->prim) == isflt(v.k)) num = m;
@@ -613,6 +607,10 @@ static Arr *fields(Type *t, Node *site) {
   return a;
 }
 
+// A number type's bits, as Type's bits gives them.
+static const int numbits[K_FLT] = {[K_I8] = 8, [K_I16] = 16, [K_I32] = 32, [K_I64] = 64, [K_U8] = 8, [K_U16] = 16,
+  [K_U32] = 32, [K_U64] = 64, [K_F32] = 32, [K_F64] = 64};
+
 static Val member(Val o, Node *n, int bind) {
   Sym *s = n->sym;
   Global *g = 0;
@@ -633,10 +631,12 @@ static Val member(Val o, Node *n, int bind) {
     if (s == s_kind) return S(tstr(kind(o.t)));
     if (s == s_name) return S(typename(o.t));
     if (s == s_fields) return A(fields(o.t, n));
+    if (s == s_statics || s == s_methods) return A(mkarr(0)); // no text forms among what boot encodes
     if (s == s_tags) return A(o.t->tk == T_CLASS ? tags(o.t->cls->def->d, o.t->cls->frame) : mkarr(0));
     if (s == s_args) return A(o.t->args ? o.t->args : mkarr(0));
-    if (o.t->base && s == s_base) return TY(o.t->base);
+    if (s == s_base) return TY(o.t->base ? o.t->base : o.t);
     if (o.t->tk == T_ARR && s == s_elem) return TY(o.t->elem ? o.t->elem : anytype);
+    if (s == s_bits) return I(K_I32, o.t->tk == T_PRIM && o.t->prim < K_FLT ? numbits[o.t->prim] : 0);
     if (o.t->tk == T_ARR && o.t->n >= 0 && s == s_length) return I(K_I32, o.t->n);
     if (o.t->tk == T_LIT && s == s_value) return o.t->lit;
     if (o.t->tk == T_UNION && s == s_members) {
@@ -655,6 +655,11 @@ static Val member(Val o, Node *n, int bind) {
 }
 
 static int idx(Val i, int len, Node *n) {
+  if (i.k == K_STR) { // a tuple's field by the name fields gives it, its index
+    int k = 0;
+    for (int j = 0; j < i.s->len; j++) k = k * 10 + i.s->p[j] - '0';
+    i = I(K_I32, k);
+  }
   if (!isint(i.k) || i.i < 0 || i.i >= len) trap(n, "index out of range");
   return i.i;
 }
@@ -666,12 +671,12 @@ static Val subscript(Val o, Node *n, Frame *f) {
     for (int i = 0; i < n->n; i++) fn->targs[i] = TY(evaltype(n->v[i], f));
     return FN(fn);
   }
-  Val i = n->n ? eval(n->v[0], f) : I(K_I32, -1);
-  if (n->n && o.k == K_ARR && i.k == K_STR) { // a tuple's field by the name fields gives it, its index
-    int k = 0;
-    for (int j = 0; j < i.s->len; j++) k = k * 10 + i.s->p[j] - '0';
-    i = I(K_I32, k);
+  if (n->n == 1 && o.k == K_TYPE && (n->v[0]->k == N_GLOBAL || n->v[0]->k == N_LOCAL) && n->v[0]->sym && !strcmp(n->v[0]->sym->s, "_")) {
+    Type *t = newtype(T_ARR, -1);
+    t->elem = totype(o);
+    return TY(t);
   }
+  Val i = n->n ? eval(n->v[0], f) : I(K_I32, -1);
   if (n->n && o.k == K_ARR) return o.a->v[idx(i, o.a->len, n)];
   if (n->n && o.k == K_OBJ && i.k == K_STR) {
     int k = field(o.o, intern(i.s->p, i.s->len), 0);
@@ -685,7 +690,7 @@ static Val subscript(Val o, Node *n, Frame *f) {
     return TY(t);
   }
   if (o.k == K_TYPE && o.t->tk == T_CLASS && o.t->cls->def->ntp) return TY(instance(o.t->cls, n, f)->type);
-  if (o.k == K_TYPE) return o;
+  if (o.k == K_TYPE) return i.k == K_TYPE && i.t == readonly ? TY(anytype) : o;
   trap(n, "cannot subscript");
 }
 
@@ -961,15 +966,19 @@ static Val get(Type *t, ffi_type *ct, char *p) {
   return v;
 }
 
-/// Whether param q of a C function is a struct through a pointer: a class, not ...T (3.1).
+/// Whether param q of a C function is a struct through a pointer: a class, not ...T ([C headers]).
 static int byref(Node *q, Frame *f) { return !(q->flags & F_EMBED) && q->a && evaltype(q->a, f)->tk == T_CLASS; }
 
-/// The array member of t if param q of a C function is a pointer that takes string | T[] | u64 (3.1), else 0.
+/// Whether t is string.
+static int isstr(Type *t) { return t->tk == T_PRIM && t->prim == K_STR; }
+
+/// The array member of t if param q of a C function is a pointer that takes string | T[] | u64 ([C headers]), else 0;
+/// of string[] | u64[] | u64, the u64[].
 static Type *elems(Node *q, Frame *f) {
-  Type *t = q->a ? evaltype(q->a, f) : 0;
+  Type *t = q->a ? evaltype(q->a, f) : 0, *r = 0;
   for (int i = 0; t && t->tk == T_UNION && i < t->n; i++)
-    if (t->mem[i]->tk == T_ARR) return t->mem[i];
-  return 0;
+    if (t->mem[i]->tk == T_ARR && (!r || isstr(r->elem))) r = t->mem[i];
+  return r;
 }
 
 static Fn *external(Node *d, Frame *f) {
@@ -992,14 +1001,24 @@ static Val ccall(Fn *fn, Val *args, int na, Node *site) {
   char *refs[na + 1];  // the copy of each instance passed through a pointer, which C's changes go back from
   ffi_type *ct[na + 1];
   char *bufs[na + 1];  // the copy of each string or array passed through a pointer, which an array's changes go back from
+  char strs[na + 1];   // whether bufs[i] is a string[]'s copies, which go nowhere back
   for (int i = 0; i < na; i++) {
     Type *t = evaltype(d->v[i]->a, fn->env), *e = elems(d->v[i], fn->env);
     refs[i] = byref(d->v[i], fn->env) ? alloca((ct[i] = cty(t, 1, site))->size) : 0;
-    bufs[i] = 0;
+    bufs[i] = 0, strs[i] = 0;
     if (refs[i]) put(t, ct[i], args[i], refs[i], site), p[i] = &refs[i];
     else if (e && args[i].k == K_STR) {
       bufs[i] = calloc(args[i].s->len + 1, 1), p[i] = &bufs[i];
       memcpy(bufs[i], args[i].s->p, args[i].s->len);
+    } else if (e && args[i].k == K_ARR && (!args[i].a->len || args[i].a->v[0].k == K_STR)) {
+      size_t size = (args[i].a->len + 1) * sizeof(char *);  // the strings' addresses and a null pointer, then copies
+      for (int j = 0; j < args[i].a->len; j++) size += args[i].a->v[j].s->len + 1;
+      char **s = calloc(size, 1), *q = (char *)(s + args[i].a->len + 1);
+      for (int j = 0; j < args[i].a->len; j++) {
+        Str *x = args[i].a->v[j].s;
+        memcpy(s[j] = q, x->p, x->len), q += x->len + 1;
+      }
+      bufs[i] = (char *)s, strs[i] = 1, p[i] = &bufs[i];
     } else if (e && args[i].k == K_ARR) {
       int j = 0;
       while (j < i && !(bufs[j] && args[j].k == K_ARR && args[j].a == args[i].a)) j++;
@@ -1016,7 +1035,7 @@ static Val ccall(Fn *fn, Val *args, int na, Node *site) {
   for (int i = 0; i < na; i++) {  // in fresh values, so an embedded instance is replaced, not changed
     Type *t = evaltype(d->v[i]->a, fn->env), *e = elems(d->v[i], fn->env);
     if (refs[i]) memcpy(args[i].o->v, get(t, ct[i], refs[i]).o->v, nfields(t) * sizeof(Val));
-    if (bufs[i] && args[i].k == K_ARR)
+    if (bufs[i] && args[i].k == K_ARR && !strs[i])
       for (int j = 0; j < args[i].a->len; j++) args[i].a->v[j] = get(e->elem, ct[i], bufs[i] + j * ct[i]->size);
     free(bufs[i]);
   }
@@ -1066,7 +1085,7 @@ static Val decl(Node *d, Frame *f) {
 
 static Val call(Fn *fn, Val self, Val *args, int na, Node *site) {
   if (fn->self.k) self = fn->self;
-  if (fn->bi) return fn->bi(self, args, na, site);
+  if (fn->bi) return fn->bi(fn->nt ? fn->targs[0] : self, args, na, site);  // load[T] gets T as its self
   if (fn->sym) return ccall(fn, args, na, site);
   Node *d = fn->def;
   if (++depth > 100000) trap(site, "stack overflow");
@@ -1256,7 +1275,7 @@ static Frame *enter(Frame *it, Frame *f) {
   return it;
 }
 
-/// The frame of the iteration of loop n after it, or of its first: a new one if a closure may keep it (5.1).
+/// The frame of the iteration of loop n after it, or of its first: a new one if a closure may keep it ([for]).
 #define NEXT(n, f, it) ((it) && !((n)->flags & F_HEAP) ? (it) : enter(FRAME(n), f))
 
 static int exec(Node *n, Frame *f) {
@@ -1332,7 +1351,8 @@ static int exec(Node *n, Frame *f) {
       for (int i = 0; i < n->a->n; i++) p = lref(n->a->v[i], f, &t, &embed, &in), assign(p, t, embed, b.a->v[i], n);
       return S_NORMAL;
     }
-    // The target, then its value, then the right side (7.1), which may move the elements the target is in.
+    // The target, then its value, then the right side ([Simple statements]), which may move the elements the target
+    // is in.
     p = lref(n->a, f, &t, &embed, &in), a = *p;
     if (n->op == QQ && a.k != K_NULL) return S_NORMAL;
     long at = in ? p - in->v : 0;
@@ -1384,8 +1404,9 @@ static Val bi_writeFile(Val self, Val *a, int n, Node *site) {
 }
 
 static Val bi_args(Val self, Val *a, int n, Node *site) {
-  Arr *r = mkarr(argc_ - 3);
-  for (int i = 0; i < r->len; i++) r->v[i] = S(mkstr(argv_[i + 3], strlen(argv_[i + 3])));
+  int from = argc_ > 3 && !strcmp(argv_[3], "--") ? 4 : 3;  // as native bober, a -- after the file is dropped
+  Arr *r = mkarr(argc_ - from);
+  for (int i = 0; i < r->len; i++) r->v[i] = S(mkstr(argv_[i + from], strlen(argv_[i + from])));
   return A(r);
 }
 
@@ -1405,6 +1426,11 @@ static Val bi_args(Val self, Val *a, int n, Node *site) {
 #define TARGET_ARCH "x86_64"
 #endif
 
+static Val bi_env(Val self, Val *a, int n, Node *site) {
+  const char *v = getenv(cstr(n ? a[0] : NUL, site));
+  return v ? S(mkstr(v, strlen(v))) : NUL;
+}
+
 static Val bi_targetOs(Val self, Val *a, int n, Node *site) { return S(mkstr(TARGET_OS, strlen(TARGET_OS))); }
 
 static Val bi_targetArch(Val self, Val *a, int n, Node *site) { return S(mkstr(TARGET_ARCH, strlen(TARGET_ARCH))); }
@@ -1423,18 +1449,34 @@ static Val bi_chr(Val self, Val *a, int n, Node *site) {
   return S(mkstr(&c, 1));
 }
 
+/// builtin/string's mapped: the n bytes of fd, read, as boot has no pages to map them in.
+static Val bi_mapped(Val self, Val *a, int n, Node *site) {
+  Str *s = mkstr("", 0);
+  s->p = alloc(s->len = a[1].i);
+  return pread(a[0].i, s->p, s->len, 0) == s->len ? S(s) : I(K_I64, -1);
+}
+
 static Val bi_fromBytes(Val self, Val *a, int n, Node *site) {
-  if (!n || a[0].k != K_ARR) trap(site, "not an array");
+  if (n && a[0].k != K_ARR) {  // the n bytes at an address
+    char *p = (char *)(intptr_t)a[0].i;
+    if (!p && n > 1 && a[1].i) trap(site, "null bytes");
+    if (n > 1 && (uint64_t)a[1].i > INT32_MAX) trap(site, "string too long");
+    return S(mkstr(p, n > 1 ? a[1].i : 0));
+  }
+  if (!n) trap(site, "not an array");
   Str *s = mkstr("", 0);
   s->p = alloc(s->len = a[0].a->len);
   for (int i = 0; i < s->len; i++) s->p[i] = a[0].a->v[i].i;
   return S(s);
 }
 
-static Val bi_toC(Val self, Val *a, int n, Node *site) {
-  if (!n || a[0].k != K_STR || memchr(a[0].s->p, 0, a[0].s->len)) trap(site, "not a C string");
-  return I(K_U64, (intptr_t)strndup(a[0].s->p, a[0].s->len));
-}
+/// The run time's C memory, arguments and entropy, none, as boot links one image, once, which rt.c gives and boot does
+/// not link.
+void *bober_malloc(uint64_t n) { return malloc(n ? n : 1); }
+void bober_free(void *p) { free(p); }
+const char *bober_arg(int32_t i) { return i < argc_ ? argv_[i] : 0; }
+long bober_entropy(unsigned char *p, long n) { return memset(p, 0, n), 0; }
+void bober_reserve(int64_t n) {}
 
 static Val bi_fromC(Val self, Val *a, int n, Node *site) {
   char *p = n ? (char *)(intptr_t)a[0].i : 0;
@@ -1442,29 +1484,33 @@ static Val bi_fromC(Val self, Val *a, int n, Node *site) {
   return S(mkstr(p, strlen(p)));
 }
 
-static Val bi_fromCN(Val self, Val *a, int n, Node *site) {
-  char *p = (char *)(intptr_t)a[0].i;
-  if (!p && a[1].i) trap(site, "null C string");
-  if ((uint64_t)a[1].i > INT32_MAX) trap(site, "string too long");
-  return S(mkstr(p, a[1].i));
+/// builtin/mem's addr: the address of a copy of x, as C holds it.
+static Val bi_addr(Val self, Val *a, int n, Node *site) {
+  if (!n) trap(site, "addr needs a value");
+  Type *t = typeofv(a[0]);
+  ffi_type *ct = cty(t, 1, site);
+  char *p = alloc(ct->size);
+  put(t, ct, a[0], p, site);
+  return I(K_U64, (intptr_t)p);
 }
 
-static Val bi_toCN(Val self, Val *a, int n, Node *site) {
-  if (!n || a[0].k != K_STR) trap(site, "not a string");
-  char *p = malloc(a[0].s->len + 1);
-  p[a[0].s->len] = 0;
-  return I(K_U64, (intptr_t)memcpy(p, a[0].s->p, a[0].s->len));
+/// builtin/mem's trap, which builtin/math, src's way to the bits of floats, imports.
+static Val bi_trap(Val self, Val *a, int n, Node *site) { trap(site, "%s", n ? cstr(a[0], site) : ""); }
+
+/// builtin/mem's load[T]: the T at address a[0], as C holds it.
+static Val bi_load(Val self, Val *a, int n, Node *site) {
+  if (self.k != K_TYPE || !n || !a[0].i) trap(site, "load from null");
+  return get(self.t, cty(self.t, 1, site), (char *)(intptr_t)a[0].i);
 }
 
-static Val bi_peek(Val self, Val *a, int n, Node *site) {
-  if (!n || !a[0].i) trap(site, "load from null");
-  return I(K_U64, *(uint64_t *)(intptr_t)a[0].i);
-}
-
-static Val bi_poke(Val self, Val *a, int n, Node *site) {
-  if (n < 2 || !a[0].i) trap(site, "store to null");
-  *(uint64_t *)(intptr_t)a[0].i = a[1].i;
-  return NUL;
+/// std/crypto/hash's sha256, which src/emit.bob names long literals by: of Mbed TLS's sha256.c, as boot links no more
+/// of Mbed TLS.
+int mbedtls_sha256(const unsigned char *in, size_t n, unsigned char *out, int is224);
+static Val bi_sha256(Val self, Val *a, int n, Node *site) {
+  unsigned char h[32];
+  if (!n || a[0].k != K_STR) trap(site, "sha256 takes a string");
+  mbedtls_sha256((unsigned char *)a[0].s->p, a[0].s->len, h, 0);
+  return S(mkstr((char *)h, 32));
 }
 
 static Val bi_slice(Val self, Val *a, int n, Node *site) {
@@ -1490,6 +1536,8 @@ static Val bi_at(Val self, Val *a, int n, Node *site) {
   return self.k == K_STR ? I(K_U8, (uint8_t)self.s->p[a[0].i]) : self.a->v[a[0].i];
 }
 
+static Val bi_copy(Val self, Val *a, int n, Node *site) { return self; }  // what it keeps alive does not matter here
+
 static Val bi_push(Val self, Val *a, int n, Node *site) {
   Arr *r = self.a;
   if (n != 1 && !(site->flags & F_SPREAD)) trap(site, "push takes one element");
@@ -1498,6 +1546,12 @@ static Val bi_push(Val self, Val *a, int n, Node *site) {
     r->v[r->len++] = conv(r->elem, a[i]);
   }
   return NUL;
+}
+
+static Val bi_append(Val self, Val *a, int n, Node *site) {
+  if (n != 1 || a[0].k != K_ARR) trap(site, "append takes an array");
+  Arr *xs = a[0].a;
+  return bi_push(self, xs->v, xs->len, &(Node){.flags = F_SPREAD});
 }
 
 static Val bi_map(Val self, Val *a, int n, Node *site) {
@@ -1517,11 +1571,14 @@ static Val bi_filter(Val self, Val *a, int n, Node *site) {
   return A(r);
 }
 
-/* Whether f holds for some element if any, else for every one. */
+/* Whether f holds for some element or byte if any, else for every one. */
 static Val test(Val self, Val *a, int n, Node *site, int any) {
   if (n != 1 || a[0].k != K_FN) trap(site, "some and every take a function");
-  for (int i = 0; i < self.a->len; i++)
-    if (!call(a[0].fn, NUL, &self.a->v[i], 1, site).i == !any) return B(any);
+  int len = self.k == K_STR ? self.s->len : self.a->len;
+  for (int i = 0; i < len; i++) {
+    Val x = self.k == K_STR ? I(K_U8, (uint8_t)self.s->p[i]) : self.a->v[i];
+    if (!call(a[0].fn, NUL, &x, 1, site).i == !any) return B(any);
+  }
   return B(!any);
 }
 
@@ -1541,6 +1598,32 @@ static Val bi_equals(Val self, Val *a, int n, Node *site) {
   for (int i = 0; i < self.a->len; i++)
     if (!eq(self.a->v[i], a[0].a->v[i])) return B(0);
   return B(1);
+}
+
+static Val bi_indexOf(Val self, Val *a, int n, Node *site) {
+  if (n != 1) trap(site, "indexOf takes a value");
+  for (int i = 0; i < self.a->len; i++)
+    if (eq(self.a->v[i], a[0])) return I(K_I32, i);
+  return I(K_I32, -1);
+}
+
+static Val bi_includes(Val self, Val *a, int n, Node *site) { return B(bi_indexOf(self, a, n, site).i >= 0); }
+
+static Val bi_remove(Val self, Val *a, int n, Node *site) {
+  Arr *r = self.a;
+  if (n != 1 || !isint(a[0].k) || a[0].i < 0 || a[0].i >= r->len) trap(site, "remove takes an index");
+  Val v = r->v[a[0].i];
+  memmove(r->v + a[0].i, r->v + a[0].i + 1, (--r->len - a[0].i) * sizeof(Val));
+  return v;
+}
+
+static Val bi_reverse(Val self, Val *a, int n, Node *site) {
+  Arr *r = self.a;
+  for (int i = 0, j = r->len - 1; i < j; i++, j--) {
+    Val x = r->v[i];
+    r->v[i] = r->v[j], r->v[j] = x;
+  }
+  return self;
 }
 
 static Val bi_pop(Val self, Val *a, int n, Node *site) {
@@ -1571,39 +1654,53 @@ static void init(void) {
   }
   global(prelude, intern("void", 4), 0, TY(prims[K_NULL]));
   global(prelude, intern("Type", 4), 0, TY(anytype));
+  global(prelude, intern("readonly", 8), 0, TY(readonly = newtype(T_ANY, 0)));
   builtin(prelude, "print", bi_print);
   builtin(prelude, "readFile", bi_readFile);
   builtin(prelude, "writeFile", bi_writeFile);
   builtin(prelude, "args", bi_args);
+  builtin(prelude, "env", bi_env);
   builtin(prelude, "targetOs", bi_targetOs);
   builtin(prelude, "targetArch", bi_targetArch);
   builtin(prelude, "now", bi_now);
   builtin(prelude, "idOf", bi_idOf);
   builtin(prelude, "chr", bi_chr);
-  builtin(prelude, "fromBytes", bi_fromBytes);
-  builtin(prelude, "toC", bi_toC);
+  Mod *str = alloc(sizeof(Mod));  // String, as a namespace of its static fromBytes
+  builtin(str, "fromBytes", bi_fromBytes);
+  global(prelude, intern("String", 6), 0, (Val){K_MOD, .m = str});
+  builtin(prelude, "mapped", bi_mapped);
   builtin(prelude, "fromC", bi_fromC);
-  builtin(prelude, "fromCN", bi_fromCN);
-  builtin(prelude, "toCN", bi_toCN);
-  builtin(prelude, "peek", bi_peek);
-  builtin(prelude, "poke", bi_poke);
+  mem = alloc(sizeof(Mod));
+  builtin(mem, "addr", bi_addr);
+  builtin(mem, "load", bi_load);
+  builtin(mem, "trap", bi_trap);
+  hash = alloc(sizeof(Mod));
+  builtin(hash, "sha256", bi_sha256);
   builtin(strmethods, "slice", bi_slice);
   builtin(strmethods, "at", bi_at);
+  builtin(strmethods, "copy", bi_copy);
+  builtin(strmethods, "some", bi_some);
   builtin(arrmethods, "slice", bi_slice);
   builtin(arrmethods, "at", bi_at);
   builtin(arrmethods, "push", bi_push);
+  builtin(arrmethods, "append", bi_append);
   builtin(arrmethods, "map", bi_map);
   builtin(arrmethods, "filter", bi_filter);
   builtin(arrmethods, "some", bi_some);
   builtin(arrmethods, "every", bi_every);
   builtin(arrmethods, "find", bi_find);
   builtin(arrmethods, "equals", bi_equals);
+  builtin(arrmethods, "includes", bi_includes);
+  builtin(arrmethods, "indexOf", bi_indexOf);
+  builtin(arrmethods, "remove", bi_remove);
+  builtin(arrmethods, "reverse", bi_reverse);
   builtin(arrmethods, "pop", bi_pop);
   builtin(arrmethods, "join", bi_join);
   s_length = intern("length", 6), s_toString = intern("toString", 8), s_members = intern("members", 7), s_value = intern("value", 5);
   s_constructor = intern("constructor", 11), s_main = intern("main", 4);
   s_kind = intern("kind", 4), s_name = intern("name", 4), s_fields = intern("fields", 6), s_elem = intern("elem", 4);
-  s_tags = intern("tags", 4), s_base = intern("base", 4), s_args = intern("args", 4);
+  s_tags = intern("tags", 4), s_base = intern("base", 4), s_args = intern("args", 4), s_bits = intern("bits", 4);
+  s_statics = intern("statics", 7), s_methods = intern("methods", 7);
   s_field[0] = s_name, s_field[1] = intern("type", 4), s_field[2] = intern("readonly", 8), s_field[3] = s_tags;
   kwinit();
 }
@@ -1615,10 +1712,16 @@ static void fatal(Node *n, const char *msg, const char *arg) {
 }
 
 static Mod *module(Mod *m, Str *src, int header);
+static char *rooted(const char *path);
 
 static Mod *load(const char *path, Node *site) {
   char *real = realpath(path, 0);
   if (!real) fatal(site, "cannot open ", path);
+  if (!strcmp(real, rooted("/builtin/mem.bob"))) return mem;  // its intrinsics have no body
+  if (!strcmp(real, rooted("/std/crypto/hash.bob"))) return hash;  // whose C boot does not bind
+  // What std takes of these is the prelude's.
+  if (!strcmp(real, rooted("/builtin/string.bob")) || !strcmp(real, rooted("/builtin/c.bob"))
+    || !strcmp(real, rooted("/builtin/io.bob"))) return prelude;
   Mod **tail = &mods;
   for (; *tail; tail = &(*tail)->next) if (!strcmp((*tail)->path, real)) return *tail;
   Mod *m = *tail = alloc(sizeof(Mod));
@@ -1630,14 +1733,8 @@ static Mod *load(const char *path, Node *site) {
 static char *rooted(const char *path) {
   static char root[PATH_MAX];
   if (!*root) {
-#ifdef __APPLE__
-    char exe[PATH_MAX];
-    uint32_t n = sizeof exe;
-    _NSGetExecutablePath(exe, &n);
-    realpath(exe, root);
-#else
-    realpath("/proc/self/exe", root);
-#endif
+    long bober_io_exe(char *);
+    bober_io_exe(root);
     *strrchr(root, '/') = 0, *strrchr(root, '/') = 0;
   }
   char *p = alloc(strlen(root) + strlen(path) + 1);
@@ -1658,7 +1755,7 @@ static void glue(Mod *m, Node *s, Mod *bind, Val includes) {
   Str *path = cat(mkstr(s->file, slash ? slash + 1 - s->file : 0), s->val.s);
   Str *c = call(gval(lookup(bind, intern("glue", 4))).fn, NUL, (Val[]){S(path), A(syms)}, 2, s).s;
   if (!c->len) return;
-  Arr *dirs = call(gval(lookup(bind, intern("includesOf", 10))).fn, NUL, (Val[]){S(path), includes}, 2, s).a;
+  Arr *dirs = call(gval(lookup(bind, intern("includesOf", 10))).fn, NUL, (Val[]){S(tstr(s->file)), includes}, 2, s).a;
   char dir[] = "/tmp/boberXXXXXX", src[64], so[64];
   if (!mkdtemp(dir)) trap(s, "cannot make %s", dir);
   snprintf(src, sizeof src, "%s/glue.c", dir), snprintf(so, sizeof so, "%s/glue.so", dir);
@@ -1754,6 +1851,8 @@ static void *run(void *unused) {
     exit(2);
   }
   init();
+  Sym *e = intern("IoError", 7);
+  add(prelude, e, lookup(load(rooted("/builtin/error.bob"), 0), e));
   Mod *m = load(argv_[2], 0);
   if (setjmp(trapjb)) {
     fflush(stdout);
@@ -1790,9 +1889,20 @@ static void *run(void *unused) {
   exit(isint(r.k) ? (int)r.i : 0);
 }
 
+long bober_io_run(const char *file, char *const *argv, const char *out);
+
+/// Stands in for src/backend/llvm/lld.cpp by running the system's linker args[0], ld.lld or ld64.lld, since the
+/// system's libLLVM has no LLD.
+int bober_lld(int n, const char **args) {
+  const char *argv[n + 1];
+  memcpy(argv, args, n * sizeof *args), argv[n] = 0;
+  return bober_io_run(args[0], (char *const *)argv, 0);
+}
+
 int main(int argc, char **argv) {
   pthread_attr_t attr;
   pthread_t t;
+  GC_INIT();
   argc_ = argc, argv_ = argv;
   setvbuf(stdout, 0, _IOLBF, 0);  // so lines keep their order with writes to fd 1 through src/io.c
   pthread_attr_init(&attr);
