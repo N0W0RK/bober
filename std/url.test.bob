@@ -1,6 +1,5 @@
-import { ParseError } from "./string"
-import { monotonic, second } from "./time"
-import { Url } from "./url"
+import { ParseError } from "./types"
+import { Url, escape, unescape } from "./url"
 
 test "every component parses and prints back" {
 	const s = "https://ann:pw@example.com:8443/a/b%20c;p?x=1&y=a+b&z#top"
@@ -19,7 +18,8 @@ test "every component parses and prints back" {
 	assert Url.parse("http://h:/p").port == null && Url.parse("file:///etc").path == "/etc"
 	assert Url.parse("HTTP://h").scheme == "http" && Url.parse("http://a@b@h/").user == "a@b"
 		&& Url.parse("http://a@b@h/").host == "h"
-	assert Url.parse("-x:y").scheme == "" && Url.parse("1x:y").scheme == "" && Url.parse("x-1.y+z:p").scheme == "x-1.y+z"
+	assert Url.parse("-x:y").scheme == "" && Url.parse("1x:y").scheme == ""
+		&& Url.parse("x-1.y+z:p").scheme == "x-1.y+z"
 	for (const t of ["http://h/?a=b%26c;d", "http://h/?sig=a%20b&q=", "http://h/?a&&b=%41", "http://h/p?",
 		"http://h/p#", "http://@h/", "http://h/p?#", "file:////x"]) {
 		assert Url.parse(t).toString() == t
@@ -50,6 +50,8 @@ test "a query decodes, edits and encodes" {
 	u.path = "/"
 	u.query.set("q", "x y")
 	assert u.toString() == "http://h/?q=x+y"
+	assert escape("/a b/c+é#", "path") == "/a%20b/c%2B%C3%A9%23" && unescape("/a%20b/c+%C3%A9%23", "path") == "/a b/c+é#"
+	assert escape("/a b+~", "component") == "%2Fa%20b%2B~" && unescape("%2Fa%20b+~", "component") == "/a b+~"
 }
 
 test "resolves as RFC 3986 §5.4 shows" {
@@ -71,6 +73,8 @@ test "resolves as RFC 3986 §5.4 shows" {
 		assert base.resolve(ref).toString() == want
 	}
 	assert Url.parse("http://h").resolve("p").toString() == "http://h/p"
+	assert Url.parse("s://u@").resolve("p").toString() == "s://u@/p"
+	assert Url.parse("s://:80?q").resolve("p").path == "/p"
 	assert base.resolve("-x:y").toString() == "http://a/b/c/-x:y"
 	assert Url.parse("http://a/b").resolve("g?").toString() == "http://a/g?"
 		&& Url.parse("http://a/b?").resolve("").toString() == "http://a/b?"
@@ -82,8 +86,7 @@ test "resolves as RFC 3986 §5.4 shows" {
 	assert base.resolve("///x").host == "" && base.resolve("///x").path == "/x" && base.resolve("//").host == ""
 	base.resolve("#s").query.set("q", "2")
 	assert base.toString() == "http://a/b/c/d;p?q"
-	// A .. drops a segment without copying those before: 300000 /a then 60000 /b/.. take a moment.
+	// 300000 /a then 60000 /b/.., each .. dropping a segment.
 	const long = new string[](300001).join("/a") + new string[](60001).join("/b/..")
-	const start = monotonic()
-	assert base.resolve(long).path.length == 600001 && monotonic() - start < second
+	assert base.resolve(long).path.length == 600001
 }

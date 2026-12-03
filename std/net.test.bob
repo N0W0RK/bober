@@ -2,9 +2,9 @@ import { readAll } from "./io"
 import { Conn, dial, listen, listenUdp, Listener, UdpConn } from "./net"
 import { Set } from "./collections/set"
 import { makeTempDir, remove } from "./fs"
-import { ParseError } from "./string"
-import { millisecond, monotonic } from "./time"
+import { deadline, millisecond, monotonic } from "./time"
 import { Handle } from "../builtin/sys"
+import { ParseError } from "./types"
 
 /// Writes back what it reads, then closes.
 function echo(c: Conn) throws IoError {
@@ -22,6 +22,13 @@ function echo(c: Conn) throws IoError {
 function serve(l: Listener, n: i32) throws IoError {
 	for (const _ of 1 ... n) {
 		const job = async echo(l.accept())
+	}
+}
+
+/// Waits up to ms, 0 for no limit, for h to read, adding ms to late if it timed out.
+function wait(h: Handle, ms: i64, late: i64[]) {
+	if (!h.ready(deadline(ms * millisecond))) {
+		late.push(ms)
 	}
 }
 
@@ -161,19 +168,50 @@ test "close ends what waits, the peer reading an end, and again does nothing" {
 	assert kind != ""
 }
 
+test "waits on one socket each end at their own deadline, in its order, or once it is ready" {
+	const l = listen("127.0.0.1:0")
+	const accepted = async l.accept()
+	const c = dial(`${l.addr}`)
+	const s = await accepted
+	const late: i64[] = []
+	const jobs = [async wait(c.handle, 30, late), async wait(c.handle, 10, late), async wait(c.handle, 0, late),
+		async wait(c.handle, 20, late)]
+	await jobs[0]
+	assert late == [10, 20, 30]
+	s.write("x")
+	await jobs[2]
+	assert late.length == 3
+	s.close()
+	c.close()
+	l.close()
+}
+
+test "a wait on a socket made ready while none waited ends at once" {
+	const l = listen("127.0.0.1:0")
+	const accepted = async l.accept()
+	const c = dial(`${l.addr}`)
+	const s = await accepted
+	s.write("x")
+	l.handle.ready(deadline(20 * millisecond)) // A round of the kernel's events, with none waiting on c.
+	assert c.handle.ready(deadline(50 * millisecond))
+	s.close()
+	c.close()
+	l.close()
+}
+
 test "a closed socket is BadResource, whoever has its descriptor now" {
 	const l = listen("127.0.0.1:0")
 	const c = dial(`${l.addr}`)
 	c.close()
-	const d = dial(`${l.addr}`)  // on c's descriptor
+	const d = dial(`${l.addr}`) // on c's descriptor
 	assert c.shutdown() throws new IoError("BadResource", "shutdown", `${c.handle.raw()}`)
 	l.close()
-	const m = listen("127.0.0.1:0")  // on l's
+	const m = listen("127.0.0.1:0") // on l's
 	const e = dial(`${m.addr}`)
 	assert l.accept() throws new IoError("BadResource", "accept", `${l.handle.raw()}`)
 	const u = listenUdp("127.0.0.1:0")
 	u.close()
-	const v = listenUdp("127.0.0.1:0")  // on u's
+	const v = listenUdp("127.0.0.1:0") // on u's
 	assert u.send("x", `${v.addr}`) throws new IoError("BadResource", "send", `${u.handle.raw()}`)
 	assert u.receive() throws new IoError("BadResource", "receive", `${u.handle.raw()}`)
 	d.close()
@@ -198,7 +236,7 @@ test "a datagram goes to the first of a name's addresses it can be sent to, a v4
 	const v = listenUdp("0.0.0.0:0")
 	v.send("hi", `localhost:${u.addr.port}`)
 	assert u.receive()[0] == "hi"
-	v.send("past ::", `:${u.addr.port}`)  // "::", Unsupported on v, then "0.0.0.0"
+	v.send("past ::", `:${u.addr.port}`) // "::", Unsupported on v, then "0.0.0.0"
 	assert u.receive()[0] == "past ::"
 	const w = listenUdp(":0")
 	w.send("from v6", `${u.addr}`)

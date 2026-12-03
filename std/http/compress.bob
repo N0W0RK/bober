@@ -3,8 +3,9 @@
 import { startsWith } from "../algo"
 import { Inflater } from "../compress/deflate"
 import { Gunzipper, gzip } from "../compress/gzip"
-import { Body, Handler, Middleware, Request, Response } from "../http"
-import { ParseError, lower, parseInt, replace, split, trim } from "../string"
+import { Body, Handler, Middleware, Request, Response, Status } from "../http"
+import { lower, parseInt, replace, split, trim } from "../string"
+import { ParseError } from "../types"
 
 /// For Client.use: asks for gzip and deflate unless the request says what it accepts or asks for a Range, and
 /// decodes what comes back, x-gzip as gzip, into a body of unknown length, without Content-Encoding and
@@ -17,14 +18,17 @@ export function decompress(req: Request, next: Handler): Response throws IoError
 	const res = next(req)
 	const enc = lower(res.headers.get("content-encoding") ?? "")
 	const gz = enc == "gzip" || enc == "x-gzip"
-	const kept = req.method == "HEAD" || res.status < 200 || res.status == 204 || res.status == 206
-		|| res.status == 304 || res.body.length == 0
+	const kept = req.method == "HEAD"
+		|| res.status < 200
+		|| res.status == Status.NoContent
+		|| res.status == Status.PartialContent
+		|| res.status == Status.NotModified
+		|| res.body.length == 0
 	if (!gz && enc != "deflate" || kept) {
 		return res
 	}
 	const out = new Response(res.status)
-	out.body = new Body(if (gz) new Gunzipper(res.body) else new Inflater(res.body, true), null,
-		() => res.close())
+	out.body = new Body(if (gz) new Gunzipper(res.body) else new Inflater(res.body, true), null, () => res.close())
 	out.headers = res.headers
 	out.headers.delete("content-encoding")
 	out.headers.delete("content-length")
@@ -34,11 +38,12 @@ export function decompress(req: Request, next: Handler): Response throws IoError
 
 /// Whether a request accepts gzip: names it, or x-gzip, or else *, not with a q of zero in any of its spellings.
 function acceptsGzip(req: Request): bool {
-	const codings = split(req.headers.all("accept-encoding").join(","), ",")
-		.map(t => split(t, ";").map(x => lower(trim(x))))
+	const codings = split(req.headers.all("accept-encoding").join(","),
+		",").map(t => split(t, ";").map(x => lower(trim(x))))
 	const gzip = codings.filter(p => p[0] == "gzip" || p[0] == "x-gzip")
-	return (if (gzip.length > 0) gzip else codings.filter(p => p[0] == "*")).some(p =>
-		!p.slice(1, p.length).some(q => startsWith(q, "q=") && replace(replace(q, "0", ""), ".", "") == "q="))
+	return (if (gzip.length > 0) gzip
+		else codings.filter(p => p[0] == "*")).some(p => !p.slice(1,
+		p.length).some(q => startsWith(q, "q=") && replace(replace(q, "0", ""), ".", "") == "q="))
 }
 
 class Compressor {
@@ -63,7 +68,11 @@ class Compressor {
 				return res
 			}
 		}
-		if (size < this.minSize || res.status < 200 || res.status == 206 || res.status == 204 || res.status == 304
+		if (size < this.minSize
+			|| res.status < 200
+			|| res.status == Status.PartialContent
+			|| res.status == Status.NoContent
+			|| res.status == Status.NotModified
 			|| res.headers.has("content-encoding")) {
 			return res
 		}

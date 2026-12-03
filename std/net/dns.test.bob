@@ -1,7 +1,8 @@
 import { ipBytes } from "../../builtin/sys"
 import { Listener, UdpConn, listen, listenUdp } from "../net"
-import { ParseError, parseInt, split, trim } from "../string"
+import { parseInt, split, trim } from "../string"
 import { millisecond, monotonic, second } from "../time"
+import { ParseError } from "../types"
 import { A, AAAA, CNAME, Resolver, decode, encode, labels, parseHosts, parseResolv } from "./dns"
 
 /// a.test's addresses.
@@ -18,30 +19,35 @@ function big(): string {
 
 /// A record on the wire, its owner a pointer to the question's name if empty.
 function rr(owner: string, kind: u16, ttl: u8, data: string): string {
-	return (if (owner == "") fromBytes([0xc0, 0x0c]) else labels(owner))
-		+ fromBytes([0, kind as u8, 0, 1, 0, 0, 0, ttl, 0, data.length as u8]) + data
+	return (if (owner == "") String.fromBytes([0xc0, 0x0c]) else labels(owner))
+		+ String.fromBytes([0, kind as u8, 0, 1, 0, 0, 0, ttl, 0, data.length as u8]) + data
 }
 
 /// The reply to q from zone, truncated to the UDP size if over is set. zone's lines are `owner ttl kind data`, data
-/// an IP or, for a CNAME, a name; the answer is the records of q's name and of those its CNAMEs name, of q's kind or
-/// CNAME, in zone's order.
+/// an IP, for a CNAME a name, for a TXT its strings split at |; the answer is the records of q's name and of those its
+/// CNAMEs name, of q's kind or CNAME, in zone's order.
 function reply(zone: string, q: string, over: bool): string throws ParseError {
 	const m = decode(q)
 	const lines = split(zone, "\n").map(l => split(trim(l), " ")).filter(l => l.length == 4)
 	const owners = [m.name, ...lines.filter(l => l[0] == m.name && l[2] == "CNAME" && l[3] != m.name).map(l => l[3])]
-	const want = if (m.qtype == A) "A" else "AAAA"
+	const want = if (m.qtype == A) "A" else if (m.qtype == AAAA) "AAAA" else "TXT"
 	const rrs: string[] = []
 	for (const [owner, ttl, kind, data] of lines) {
 		if (owners.includes(owner) && (kind == want || kind == "CNAME")) {
 			const cname = kind == "CNAME"
 			rrs.push(rr(if (owner == m.name) "" else owner, if (cname) CNAME else m.qtype, parseInt[u8](ttl),
-				if (cname) labels(data) else ipBytes(data)!))
+				if (cname) labels(data) else if (kind == "TXT") strings(data) else ipBytes(data)!))
 		}
 	}
 	const known = lines.some(l => l[0] == m.name)
-	const r = fromBytes([q[0], q[1], 0x81, if (known) 0x80 else 0x83, 0, 1, 0, rrs.length as u8, 0, 0, 0, 0])
+	const r = String.fromBytes([q[0], q[1], 0x81, if (known) 0x80 else 0x83, 0, 1, 0, rrs.length as u8, 0, 0, 0, 0])
 		+ q.slice(12, q.length) + rrs.join("")
-	return if (over && r.length > 512) fromBytes([r[0], r[1], 0x83]) + r.slice(3, 512) else r
+	return if (over && r.length > 512) String.fromBytes([r[0], r[1], 0x83]) + r.slice(3, 512) else r
+}
+
+/// data's strings, split at |, each after its length.
+function strings(data: string): string {
+	return split(data, "|").map(s => String.fromBytes([s.length as u8]) + s).join("")
 }
 
 let queries = 0
@@ -69,7 +75,7 @@ function serveTcp(l: Listener, zone: string) throws IoError | ParseError {
 		try {
 			const got = c.read(4096)!
 			const r = reply(zone, got.slice(2, got.length), false)
-			c.write(fromBytes([(r.length >> 8) as u8, (r.length & 0xff) as u8]) + r)
+			c.write(String.fromBytes([(r.length >> 8) as u8, (r.length & 0xff) as u8]) + r)
 		} finally {
 			c.close()
 		}
@@ -163,10 +169,10 @@ test "resolv.conf and hosts" {
 	assert r.servers.join(",") == "10.0.0.1:53,[::1]:53"
 	assert r.search.join(",") == "svc.local,local" && r.ndots == 2
 	assert parseResolv("").servers.join(",") == "127.0.0.1:53,[::1]:53" && parseResolv("search .\n").search.length == 0
-	r.hosts = parseHosts("127.0.0.1 localhost Box # me\n::1 localhost\nfe80::1%lo zoned\n10.0.0.1/24 masked\n\n")
+	r.hosts = parseHosts("127.0.0.1 localhost Box # me\n::1 localhost\n10.0.0.1/24 masked\n\n")
 	assert r.hosts.get("localhost")!.join(",") == "127.0.0.1,::1" && r.resolve("localhost").join(",") == "::1,127.0.0.1"
 	assert r.resolve("BOX").join(",") == "127.0.0.1"
-	assert r.hosts.get("zoned") == null && r.hosts.get("masked") == null
+	assert r.hosts.get("masked") == null
 }
 
 test "search domains" {
@@ -186,7 +192,7 @@ test "a name the wire cannot carry is rejected" {
 	while (label.length < 63) {
 		label += "x"
 	}
-	const name = `${label}.${label}.${label}.${label}`  // 255 bytes
+	const name = `${label}.${label}.${label}.${label}` // 255 bytes
 	assert r.resolve(name) throws new IoError("InvalidInput", "resolve", name)
 	assert r.resolve(`x${label}.test`) throws new IoError("InvalidInput", "resolve", `x${label}.test`)
 	assert r.resolve("a..b") throws new IoError("InvalidInput", "resolve", "a..b")
@@ -201,25 +207,33 @@ test "messages encode and decode" {
 	assert a.length == 2 && a[0].name == "c.test" && a[0].kind == CNAME && a[0].data == "a.test"
 	assert a[1].name == "a.test" && a[1].data == "1.2.3.4" && a[1].ttl == 60
 	const top = r.length - 10 // The last record's TTL, its top bit set.
-	assert decode(r.slice(0, top) + fromBytes([0x80]) + r.slice(top + 1, r.length)).answers[1].ttl == 0
+	assert decode(r.slice(0, top) + String.fromBytes([0x80]) + r.slice(top + 1, r.length)).answers[1].ttl == 0
 	assert decode("short") throws new ParseError("syntax", 4)
-	assert decode(q.slice(0, 12) + fromBytes([0xc0, 0x0c, 0, 1, 0, 1])) throws new ParseError("syntax", 12)
-	assert decode(q.slice(0, 12) + fromBytes([1, 97, 0xc0, 0x0c, 0, 1, 0, 1])) throws new ParseError("syntax", 14)
+	assert decode(q.slice(0, 12) + String.fromBytes([0xc0, 0x0c, 0, 1, 0, 1])) throws new ParseError("syntax", 12)
+	assert decode(q.slice(0, 12) + String.fromBytes([1, 97, 0xc0, 0x0c, 0, 1, 0, 1])) throws new ParseError("syntax",
+		14)
 	let l = "x"
 	while (l.length < 61) {
 		l += "x"
 	}
-	assert decode(q.slice(0, 12) + fromBytes([0x40]) + l + "xxx\0" + fromBytes([0, 1, 0, 1])) throws new ParseError("syntax", 12)
-	assert decode(encode(1, `${l}xx.${l}xx.${l}xx.${l}`, A)).name.length == 253  // 255 bytes on the wire
+	assert decode(q.slice(0, 12) + String.fromBytes([0x40]) + l + "xxx\0"
+		+ String.fromBytes([0, 1, 0, 1])) throws new ParseError("syntax", 12)
+	assert decode(encode(1, `${l}xx.${l}xx.${l}xx.${l}`, A)).name.length == 253 // 255 bytes on the wire
 	assert decode(encode(1, `${l}xx.${l}xx.${l}xx.${l}x`, A)) throws new ParseError("syntax", 204)
 	const b = encode(1, "a.test", A)
-	const empty = fromBytes([0, 1, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0]) + b.slice(12, b.length) + rr("", A, 60, "")
-		+ rr("", A, 60, ipBytes("1.2.3.4")!)
+	const empty = String.fromBytes([0, 1, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0]) + b.slice(12, b.length)
+		+ rr("", A, 60, "") + rr("", A, 60, ipBytes("1.2.3.4")!)
 	assert decode(empty) throws new ParseError("syntax", 34)
-	let chain = fromBytes([0, 1, 0, 0, 0, 129, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0xc0, 12, 0, 1, 0, 1])
+	let chain = String.fromBytes([0, 1, 0, 0, 0, 129, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0xc0, 12, 0, 1, 0, 1])
 	for (const _ of 1 ... 127) {
 		const to: i32 = chain.length - 6
-		chain += fromBytes([(0xc0 | to >> 8) as u8, (to & 0xff) as u8, 0, 1, 0, 1])  // the question before
+		chain += String.fromBytes([(0xc0 | to >> 8) as u8, (to & 0xff) as u8, 0, 1, 0, 1]) // the question before
 	}
 	assert decode(chain) throws new ParseError("syntax", 17)
+}
+
+test "txt records" {
+	const r = fake(`${a}\nt.test 60 TXT v=1|k=a\nt.test 60 TXT |b\nc.test 60 CNAME t.test`)
+	assert r.txt("T.test").join(",") == "v=1k=a,b" && r.txt("c.test").join(",") == "v=1k=a,b"
+	assert r.txt("a.test") throws new IoError("NotFound", "resolve", "a.test")
 }

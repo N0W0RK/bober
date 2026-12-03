@@ -1,10 +1,10 @@
 import { adler32, deflate } from "../compress/deflate"
 import { gunzip, gzip } from "../compress/gzip"
 import { Client, Request, Response, Server, get, text } from "../http"
+import { ParseError } from "../types"
 import { compress, decompress } from "./compress"
 import { Router } from "./router"
 import { Reader } from "../io"
-import { ParseError } from "../string"
 import { second } from "../time"
 
 class Pieces implements Reader {
@@ -48,6 +48,7 @@ test "a server gzips and a client ungzips" {
 	})
 	const s = new Server()
 	s.addr = "127.0.0.1:0"
+	s.listen()
 	const job = async s.serve(app.handle)
 	const base = `http://${s.addr}`
 	const raw = get(`${base}/page`)
@@ -102,11 +103,12 @@ test "closing a decompressed response frees its connection" {
 	})
 	const s = new Server()
 	s.addr = "127.0.0.1:0"
+	s.listen()
 	s.maxConns = 1
 	const job = async s.serve(app.handle)
 	const c = new Client()
 	c.use(decompress)
-	c.headerTimeout = 1 * second
+	c.headerTimeout = second
 	const res = c.send(new Request("GET", `http://${s.addr}/zipped`))
 	assert res.body.length == null
 	res.close()
@@ -117,7 +119,7 @@ test "closing a decompressed response frees its connection" {
 
 test "reading a deflated response to its end frees its connection" {
 	const a = adler32(page(), 1)
-	const trailer = fromBytes([(a >> 24) as u8, (a >> 16 & 0xff) as u8, (a >> 8 & 0xff) as u8, (a & 0xff) as u8])
+	const trailer = String.fromBytes([(a >> 24) as u8, (a >> 16 & 0xff) as u8, (a >> 8 & 0xff) as u8, (a & 0xff) as u8])
 	const app = new Router()
 	app.get("/deflated", (req, params) => {
 		const res = new Response(200, new Pieces([trailer, "\x78\x9c" + deflate(page())]))
@@ -126,11 +128,12 @@ test "reading a deflated response to its end frees its connection" {
 	})
 	const s = new Server()
 	s.addr = "127.0.0.1:0"
+	s.listen()
 	s.maxConns = 1
 	const job = async s.serve(app.handle)
 	const c = new Client()
 	c.use(decompress)
-	c.headerTimeout = 1 * second
+	c.headerTimeout = second
 	for (const i of 1 ... 2) {
 		assert c.send(new Request("GET", `http://${s.addr}/deflated`)).body.text() == page()
 	}

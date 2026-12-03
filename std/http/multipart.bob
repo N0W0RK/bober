@@ -4,10 +4,11 @@ import { indexOf, startsWith } from "../algo"
 import { bytes } from "../crypto/random"
 import { encode as hex } from "../encoding/hex"
 import { Headers, Request } from "../http"
+import { ParseError } from "../types"
 import { head } from "./h1"
 import { Reader } from "../io"
 import { backslash, cr, minus, quote as dq, semicolon, space, tab } from "../ascii"
-import { ParseError, lower, replace, split, trim } from "../string"
+import { lower, replace, split, trim } from "../string"
 import { Query } from "../url"
 
 /// A part of a multipart body.
@@ -62,7 +63,8 @@ export class Parts {
 		this.line()
 		const p = new Part(new Bytes(this, this.serial))
 		let head = 0
-		while (true) {
+		// Headers end at a blank line, or at the delimiter when the part has no body.
+		while (!this.atDelim()) {
 			const l = this.line()
 			if (l == "") {
 				break
@@ -116,6 +118,13 @@ export class Parts {
 			i = indexOf(this.buf, this.delim, i + 1)
 		}
 		return i
+	}
+
+	/// Whether a delimiter line starts buf, read until that tells.
+	private atDelim(): bool throws IoError {
+		while (startsWith(this.delim, this.buf) && this.fill()) {}
+		while (startsWith(this.buf, this.delim) && this.ends(0) == null && this.fill()) {}
+		return startsWith(this.buf, this.delim) && this.ends(0) == true
 	}
 
 	/// Whether the delimiter at i ends a delimiter line: `--` or padding, of at most 8 KiB, and then a CR follow it;
