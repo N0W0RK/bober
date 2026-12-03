@@ -5,8 +5,9 @@ import { colon, isAlphanumeric, isDigit, slash } from "../ascii"
 import { Middleware, Request, Response } from "../http"
 import { maxOf, minOf } from "../limits"
 import { min } from "../math"
-import { ParseError, lower, parseInt, replace, split, trim } from "../string"
+import { lower, parseInt, replace, split, trim } from "../string"
 import { Date, DateTime, httpDate, isValid, second, utc } from "../time"
+import { ParseError } from "../types"
 import { Url } from "../url"
 
 export type SameSite = "Strict" | "Lax" | "None"
@@ -172,12 +173,12 @@ export class Jar {
 		const path = if (startsWith(c.path, "/")) c.path else defaultPath(url.path)
 		const plain = url.scheme != "https"
 		const name = lower(c.name)
-		if (c.secure && plain
-			|| startsWith(name, "__secure-") && !c.secure
+		if (c.secure && plain || startsWith(name, "__secure-") && !c.secure
 			|| startsWith(name, "__host-") && (!c.secure || !hostOnly || c.path != "/")
 			|| !hostOnly && (!inDomain(host, domain) || domain != host && indexOf(domain, ".") < 0)
-			|| plain && this.stored.some(s => s.c.secure && s.c.name == c.name
-				&& (inDomain(domain, s.c.domain) || inDomain(s.c.domain, domain)) && inPath(path, s.c.path))) {
+			|| plain
+			&& this.stored.some(s => s.c.secure && s.c.name == c.name
+			&& (inDomain(domain, s.c.domain) || inDomain(s.c.domain, domain)) && inPath(path, s.c.path))) {
 			return
 		}
 		const age = c.maxAge
@@ -185,9 +186,10 @@ export class Jar {
 			else if (age == null) min(c.expires!, now() + ageLimit * second)
 			else if (age <= 0) 0 as i64
 			else now() + min(age, ageLimit) * second
-		this.stored = this.stored.filter(s => !(s.c.name == c.name && s.c.domain == domain && s.c.path == path)
-			&& (s.expiry == null || s.expiry! > now()))
+		this.stored = this.stored.filter(s => s.expiry == null || s.expiry! > now())
+		const old = this.stored.find(s => s.c.name == c.name && s.c.domain == domain && s.c.path == path)
 		if (expiry != null && expiry <= now()) {
+			this.stored = this.stored.filter(s => s != old)
 			return
 		}
 		// Copies, as slices of the header would keep all of it.
@@ -197,7 +199,13 @@ export class Jar {
 		kept.secure = c.secure
 		kept.httpOnly = c.httpOnly
 		kept.sameSite = c.sameSite
-		this.stored.push(new Stored(kept, hostOnly, expiry))
+		const stored = new Stored(kept, hostOnly, expiry)
+		if (old != null) {
+			// In its place, as it keeps the creation time of the one it replaces (§5.3), which orders those of a path length.
+			this.stored[this.stored.indexOf(old)] = stored
+			return
+		}
+		this.stored.push(stored)
 		// Past the least RFC 6265 §6.1 has a jar keep, 50 a domain and 3000 in all, the oldest go.
 		const same = this.stored.filter(s => s.c.domain == domain)
 		if (same.length > 50) {
@@ -258,9 +266,7 @@ function cookieDate(s: string): i64 | null {
 }
 
 /// Whether c separates the tokens of a cookie date.
-function delimiter(c: u8): bool {
-	return c == 9 || c >= 0x20 && c < 0x7f && !isAlphanumeric(c) && c != colon
-}
+function delimiter(c: u8): bool { return c == 9 || c >= 0x20 && c < 0x7f && !isAlphanumeric(c) && c != colon }
 
 /// How many digits t has from at on.
 function digits(t: string, at: i32): i32 {

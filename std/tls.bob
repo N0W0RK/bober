@@ -1,0 +1,275 @@
+//! TLS on a std/net Conn, as a client or a server, by Mbed TLS. A failure throws an IoError.
+
+// Mbed TLS has no TLS 1.3 KeyUpdate, so one fails the read; peers send it when asked to, or as rustls does near AEAD's
+// limit of 2^24 records.
+import { endsWith, indexOf } from "./algo"
+import { fromCString } from "./c"
+import { HashMap } from "./collections/hashmap"
+import { exists, readDir, readFile } from "./fs"
+import { Stream } from "./io"
+import { failure } from "../builtin/sys"
+import { Signal } from "../builtin/fiber"
+import * as net from "./net"
+import { env } from "./process"
+import { split } from "./string"
+import { free, malloc } from "../builtin/c"
+
+import { MBEDTLS_ERR_NET_RECV_FAILED, MBEDTLS_ERR_NET_SEND_FAILED, MBEDTLS_ERR_SSL_ALLOC_FAILED, bober_tls_alpn,
+	bober_tls_alpn_of, bober_tls_cert_parse, bober_tls_chain, bober_tls_close, bober_tls_errno, bober_tls_error,
+	bober_tls_free, bober_tls_handshake, bober_tls_hasten, bober_tls_new, bober_tls_own, bober_tls_read,
+	bober_tls_shutdown, bober_tls_trust, bober_tls_write } from "./tls/tls.h"
+
+export class Config {
+	/// PEM roots a client trusts; null is the system's, as Go's crypto/x509 finds them: the bundle SSL_CERT_FILE names,
+	/// else the first of the usual places, and the files of the directories SSL_CERT_DIR lists.
+	roots: string | null = null
+	/// A server's PEM chain and key.
+	cert: string | null = null
+	key: string | null = null
+	/// The protocols offered, or accepted, in order of preference.
+	alpn: string[] = []
+	/// Trusts any certificate.
+	insecure = false
+}
+
+export class Conn implements Stream {
+	/// The protocol agreed on, or null.
+	readonly alpn: string | null
+	/// For each read as a whole, and each record a write sends; the socket's at first.
+	timeout: i64
+	private c: net.Conn
+	private t: u64
+	private what: string
+	private busy = 0
+	private closed = false
+	private reads = new Lane()
+	private writes = new Lane()
+
+	constructor(c: net.Conn, t: u64, what: string) {
+		this.c = c
+		this.t = t
+		this.what = what
+		this.timeout = c.timeout
+		const p = bober_tls_alpn_of(t)
+		this.alpn = if (p == 0) null else fromCString(p)
+	}
+
+	/// Up to n > 0 bytes, or null once the peer has closed; a peer gone without saying so is ConnectionReset.
+	read(n: i32): string | null throws IoError {
+		const p = malloc(n as u64)
+		try {
+			const got = this.call(this.reads, t => bober_tls_read(t, p, n as u64, this.timeout), "read")
+			return if (got == 0) null else String.fromBytes(p, got as u64)
+		} finally {
+			free(p)
+		}
+	}
+
+	/// Has the read in flight end by then, a monotonic() time, if sooner, from its next wait on; nothing for 0.
+	hasten(by: i64) {
+		if (!this.closed) {
+			bober_tls_hasten(this.t, by)
+		}
+	}
+
+	/// Sends all of s. Once a write has failed, every one after fails the same, as Go's: the record it left is half sent.
+	write(s: string) throws IoError {
+		this.call(this.writes, t => bober_tls_write(t, s, s.length as u64, this.timeout), "write")
+	}
+
+	/// Ends the socket's reads and writes, waking those in flight, without telling the peer; nothing once closed.
+	end() { this.c.end() }
+	/// Tells the peer the connection is closing, after the writes in flight; it reads an end.
+	shutdown() throws IoError { this.call(this.writes, t => bober_tls_shutdown(t, this.timeout), "shutdown") }
+
+	/// Tells the peer, as shutdown does but within a second at most, then ends the reads and writes in flight, which
+	/// wake to an end or an error, and closes the socket once they have; again, nothing.
+	close() throws IoError {
+		if (!this.closed) {
+			this.closed = true
+			this.busy += 1 // the telling parks, and a read that wakes meanwhile must not free the context
+			bober_tls_close(this.t, this.timeout)
+			this.busy -= 1
+			this.release()
+		}
+	}
+
+	/// f's result on the context, in its turn on lane; close frees the context once no call is in it.
+	private call(lane: Lane, f: (t: u64) => i32, op: string): i32 throws IoError {
+		lane.take()
+		try {
+			if (this.closed) {
+				throw new IoError("BadResource", op, this.what)
+			}
+			this.busy += 1
+			const r = f(this.t)
+			const e = if (r < 0) fail(r, op, this.t, this.what) else null
+			this.busy -= 1
+			this.release()
+			if (e != null) {
+				throw e
+			}
+			return r
+		} finally {
+			lane.drop()
+		}
+	}
+
+	private release() throws IoError {
+		if (this.closed && this.busy == 0) {
+			bober_tls_free(this.t)
+			this.t = 0
+			this.c.close()
+		}
+	}
+}
+
+/// One fiber at a time in Mbed TLS's reads, and one in its writes: a second call while the first is parked in a BIO
+/// would go on from the record it left half sent, or half read.
+class Lane {
+	private held = false
+	private freed = new Signal()
+
+	take() {
+		while (this.held) {
+			this.freed.wait()
+		}
+		this.held = true
+	}
+
+	drop() {
+		this.held = false
+		this.freed.wake()
+	}
+}
+
+/// A client's connection over c to host, whose certificate is checked against cfg's roots; a trailing dot, which
+/// names the root, is neither sent nor checked.
+export function client(c: net.Conn, host: string, cfg: Config = new Config()): Conn throws IoError {
+	return context(c, false, cfg, host, "", t => {
+		bober_tls_trust(t, if (cfg.insecure) 0 else roots(cfg.roots, host))
+		return handshake(c, t, if (endsWith(host, ".")) host.slice(0, host.length - 1) else host, host)
+	})
+}
+
+/// A server's connection over c, with cfg's certificate; early is what was read of c already.
+export function server(c: net.Conn, cfg: Config, early = ""): Conn throws IoError {
+	const what = `${c.remote}`
+	return context(c, true, cfg, what, early, t => {
+		check(bober_tls_own(t, certificate(cfg, what)), "certificate", t, what)
+		return handshake(c, t, null, what)
+	})
+}
+
+/// Parses cfg's certificate and key as server will, so that a listener on what fails at once if they are unsound.
+export function load(cfg: Config, what: string) throws IoError { certificate(cfg, what) }
+
+/// What f makes of a context on c, which reads early first, with cfg's protocols; freed if f throws.
+function context(c: net.Conn, server: bool, cfg: Config, what: string, early: string,
+	f: (t: u64) => Conn throws IoError): Conn throws IoError {
+	const t = bober_tls_new(c.handle.raw(), if (server) 1 else 0, early, early.length as u64)
+	if (t == 0) {
+		throw new IoError("OutOfResources", "tls", what)
+	}
+	try {
+		for (const p of cfg.alpn) {
+			check(bober_tls_alpn(t, p), "alpn", t, what)
+		}
+		return f(t)
+	} catch (e: IoError) {
+		bober_tls_free(t)
+		throw e
+	}
+}
+
+function handshake(c: net.Conn, t: u64, host: string | null, what: string): Conn throws IoError {
+	check(bober_tls_handshake(t, host ?? (0 as u64), c.timeout), "handshake", t, what)
+	return new Conn(c, t, what)
+}
+
+/// The chains parsed, by their PEM, "" for the system's; a parse is slow, and a chain is read-only, so one serves
+/// every connection.
+let chains = new HashMap[string, u64]()
+
+function roots(pem: string | null, what: string): u64 throws IoError {
+	const key = pem ?? ""
+	const known = chains.get(key)
+	if (known != null) {
+		return known
+	}
+	const text = pem ?? system(env("SSL_CERT_FILE") ?? "", env("SSL_CERT_DIR") ?? "")
+	const out = new u64[](1)
+	check(bober_tls_chain(text, (text.length + 1) as u64, out), "roots", 0, what)
+	chains.set(key, out[0])
+	return out[0]
+}
+
+/// Where systems keep their bundle of roots, as Go's crypto/x509 looks: Debian's, Fedora's, OpenSUSE's, OpenELEC's,
+/// CentOS's, and Alpine's and macOS's.
+const bundles = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+	"/etc/pki/tls/cacert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"]
+
+/// The system's roots as PEM, as Go's crypto/x509 finds them on Linux: the bundle file names, SSL_CERT_FILE's, else
+/// the first of bundles that exists; and the files of each directory dirs, SSL_CERT_DIR's, lists by colons, else,
+/// without a bundle, those of /etc/ssl/certs and /etc/pki/tls/certs. A directory that does not exist is passed over, as
+/// is a file that is not text, a DER one, or that cannot be read, as a directory. None at all is an IoError.
+function system(file: string, dirs: string): string throws IoError {
+	let bundle = file
+	for (const f of bundles) {
+		if (bundle == "" && exists(f)) {
+			bundle = f
+		}
+	}
+	let pem = if (bundle == "") "" else readFile(bundle)
+	for (const dir of split(if (dirs != "" || bundle != "") dirs else "/etc/ssl/certs:/etc/pki/tls/certs", ":")) {
+		if (exists(dir)) {
+			for (const e of readDir(dir)) {
+				try {
+					const s = readFile(`${dir}/${e.name}`)
+					if (indexOf(s, "\0") < 0) {
+						pem += `${s}\n`
+					}
+				} catch (x: IoError) {} // As Go does.
+			}
+		}
+	}
+	if (pem == "") {
+		throw new IoError("NotFound", "roots", "SSL_CERT_FILE")
+	}
+	return pem
+}
+
+/// The certificate chains parsed with their keys, by their PEM; as with the roots, one serves every connection.
+let certs = new HashMap[string, u64]()
+
+function certificate(cfg: Config, what: string): u64 throws IoError {
+	const cert = cfg.cert ?? ""
+	const key = cfg.key ?? ""
+	const both = `${cert}\0${key}`
+	const known = certs.get(both)
+	if (known != null) {
+		return known
+	}
+	const out = new u64[](1)
+	const r = bober_tls_cert_parse(cert, (cert.length + 1) as u64, key, (key.length + 1) as u64, out)
+	check(r, "certificate", 0, what)
+	certs.set(both, out[0])
+	return out[0]
+}
+
+function check(r: i32, op: string, t: u64, what: string) throws IoError {
+	if (r < 0) {
+		throw fail(r, op, t, what)
+	}
+}
+
+/// What Mbed TLS's code r from op means: the socket's error, OutOfResources, or one of kind Tls.
+function fail(r: i32, op: string, t: u64, what: string): IoError {
+	if (t != 0 && (r == MBEDTLS_ERR_NET_RECV_FAILED || r == MBEDTLS_ERR_NET_SEND_FAILED)) {
+		return failure(-(bober_tls_errno(t) as i64), op, what)
+	}
+	if (r == MBEDTLS_ERR_SSL_ALLOC_FAILED) {
+		return new IoError("OutOfResources", op, what)
+	}
+	return new IoError("Tls", op, `${what}: ${fromCString(bober_tls_error(r))}`)
+}

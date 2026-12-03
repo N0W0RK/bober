@@ -1,10 +1,12 @@
 //! URLs as RFC 3986 parses them, not normalized, with the query as decoded pairs.
 
 import { indexOf, lastIndexOf, startsWith } from "./algo"
+
 import { ampersand, digit, dot, equal, isAlphabetic, isAlphanumeric, isHexDigit, minus, percent, plus, question, slash,
 	space, tilde, underscore } from "./ascii"
 
-import { ParseError, lower, parseInt } from "./string"
+import { lower, parseInt } from "./string"
+import { ParseError } from "./types"
 
 export class Url {
 	scheme = ""
@@ -72,7 +74,7 @@ export class Url {
 	/// empty // when the path starts with //, which would be taken for one; a path a:b with neither, as ./a:b.
 	toString(): string {
 		let s = if (this.scheme == "") "" else `${this.scheme}:`
-		if (this.user != null || this.host != "" || this.port != null || startsWith(this.path, "//")) {
+		if (this.hasAuthority() || startsWith(this.path, "//")) {
 			const user = if (this.user == null) "" else `${this.user}@`
 			s += `//${user}${this.host}${if (this.port == null) "" else `:${this.port}`}`
 		}
@@ -89,6 +91,9 @@ export class Url {
 		return if (this.fragment == null) s else `${s}#${this.fragment}`
 	}
 
+	/// Whether any of user, host and port is set.
+	private hasAuthority(): bool { return this.user != null || this.host != "" || this.port != null }
+
 	/// ref against this, as RFC 3986 §5.2 resolves it; what a redirect's Location means.
 	resolve(ref: string): Url throws ParseError {
 		const r = Url.parse(ref)
@@ -97,7 +102,8 @@ export class Url {
 			return r
 		}
 		r.scheme = this.scheme
-		if (startsWith(ref, "//")) { // An authority, though maybe empty.
+		if (startsWith(ref, "//")) {
+			// An authority, though maybe empty.
 			r.path = removeDots(r.path)
 			return r
 		}
@@ -113,7 +119,7 @@ export class Url {
 			}
 		} else if (startsWith(r.path, "/")) {
 			r.path = removeDots(r.path)
-		} else if (this.host != "" && this.path == "") {
+		} else if (this.hasAuthority() && this.path == "") {
 			r.path = removeDots(`/${r.path}`)
 		} else {
 			let cut = this.path.length
@@ -187,8 +193,11 @@ export class Query {
 	}
 }
 
-/// s with + a space, unless in a path, and each %XX its byte; a % not followed by two hex digits is kept, as WHATWG.
-export function unescape(s: string, path = false): string {
+/// Where an escaped string goes: a form's name or value, a path, or any other component, as RFC 3986 escapes one.
+export type Mode = "form" | "path" | "component"
+
+/// s with each %XX its byte, and + a space in a form; a % not followed by two hex digits is kept, as WHATWG.
+export function unescape(s: string, mode: Mode = "form"): string {
 	let out = ""
 	let i = 0
 	while (i < s.length) {
@@ -197,7 +206,7 @@ export function unescape(s: string, path = false): string {
 			out += chr(digit(s[i + 1])! << 4 | digit(s[i + 2])!)
 			i += 3
 		} else {
-			out += if (ch == plus && !path) " " else chr(ch)
+			out += if (ch == plus && mode == "form") " " else chr(ch)
 			i++
 		}
 	}
@@ -206,13 +215,15 @@ export function unescape(s: string, path = false): string {
 
 const hex = "0123456789ABCDEF"
 
-/// s with a space as + and each byte but the unreserved, letters, digits and -._~, as %XX.
-function escape(s: string): string {
+/// s with each byte but the unreserved, letters, digits and -._~, as %XX; in a form a space is + instead, in a path a /
+/// is kept.
+export function escape(s: string, mode: Mode = "form"): string {
 	let out = ""
 	for (const ch of s) {
-		if (ch == space) {
+		if (ch == space && mode == "form") {
 			out += "+"
-		} else if (isAlphanumeric(ch) || ch == minus || ch == dot || ch == underscore || ch == tilde) {
+		} else if (isAlphanumeric(ch) || ch == minus || ch == dot || ch == underscore || ch == tilde
+			|| ch == slash && mode == "path") {
 			out += chr(ch)
 		} else {
 			out += `%${chr(hex[ch >> 4])}${chr(hex[ch & 15])}`

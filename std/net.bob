@@ -1,5 +1,4 @@
-//! TCP, UDP and Unix sockets: a Conn reads and writes bytes, a Listener accepts Conns, a UdpConn sends and receives
-//! datagrams. A failure throws an IoError.
+//! TCP, UDP and Unix sockets. A failure throws an IoError.
 
 import { endsWith, indexOf, lastIndexOf, startsWith } from "./algo"
 import { remove } from "./fs"
@@ -7,8 +6,9 @@ import { Stream } from "./io"
 import { Handle } from "../builtin/sys"
 import { max, min } from "./math"
 import { resolve } from "./net/dns"
-import { ParseError, parseInt } from "./string"
+import { parseInt } from "./string"
 import { deadline, monotonic, second } from "./time"
+import { ParseError } from "./types"
 
 /// An IP and port, or a Unix socket's path and port 0.
 export class Addr {
@@ -210,5 +210,4 @@ function closing[T](h: Handle, make: (h: Handle) => T throws IoError): T throws 
 }
 
 function addrOf(a: [string, u16]): Addr { return new Addr(a[0], a[1]) }
-
 function bracketed(host: string): string { return if (indexOf(host, ":") >= 0) `[${host}]` else host }

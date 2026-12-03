@@ -1,20 +1,24 @@
 //! HTTP, shaped as fetch is: a Handler turns a Request into a Response; a Server runs one, a Client is one. HTTP/1.1,
-//! and HTTP/2 over TLS. A status is never an error; a message that is not HTTP, or past a limit, is an IoError.
+//! and HTTP/2 over TLS or, by prior knowledge, in the clear (h2c). A status is never an error; a message that is not
+//! HTTP, or past a limit, is an IoError.
 
-import { indexOf, startsWith } from "./algo"
+import { endsWith, indexOf, startsWith } from "./algo"
 import { HashMap } from "./collections/hashmap"
+import { Identity } from "./hash"
+import * as base64 from "./encoding/base64"
 import { EncodeError, decode, encode } from "./encoding/json"
 import { Signal } from "../builtin/fiber"
 import { ReadCloser, Reader, Stream, copy, readAll, stderr } from "./io"
 import { Buffered, Framed, Upgraded, chunk, head, isTarget, isToken, readHead } from "./http/h1"
 import * as h2 from "./http/h2"
-import { Conn, Listener, dial, listen } from "./net"
-import { isAlphanumeric, isDigit, toUpper } from "./ascii"
-import { ParseError, lower, parseInt, split, trim } from "./string"
+import { Addr, Conn, Listener, dial, listen } from "./net"
+import { env } from "./process"
+import { dot, isAlphanumeric, isDigit, toUpper } from "./ascii"
+import { lower, parseInt, split, trim } from "./string"
 import { deadline, httpDate, monotonic, second } from "./time"
 import * as tls from "./tls"
-import { Decodable } from "./types"
-import { Url } from "./url"
+import { Decodable, ParseError } from "./types"
+import { Url, unescape } from "./url"
 
 export class Headers {
 	/// Names lowercased, in order.
@@ -143,11 +147,152 @@ export class Request {
 	version: Version = "HTTP/1.1"
 	headers = new Headers()
 	body: Body
+	/// On a server, the connection's peer.
+	remote: Addr | null = null
 
 	constructor(method: string, url: string | Url, body: BodyInit = null) throws ParseError {
 		this.method = upper(method)
 		this.url = if (url instanceof Url) url else Url.parse(url)
 		this.body = new Body(body)
+	}
+}
+
+/// The registered status codes, by Go's names. A Response's status is an i32, any code these name or not.
+export class Status {
+	static readonly Continue: i32 = 100
+	static readonly SwitchingProtocols: i32 = 101
+	static readonly Processing: i32 = 102
+	static readonly EarlyHints: i32 = 103
+
+	static readonly OK: i32 = 200
+	static readonly Created: i32 = 201
+	static readonly Accepted: i32 = 202
+	static readonly NonAuthoritativeInfo: i32 = 203
+	static readonly NoContent: i32 = 204
+	static readonly ResetContent: i32 = 205
+	static readonly PartialContent: i32 = 206
+	static readonly MultiStatus: i32 = 207
+	static readonly AlreadyReported: i32 = 208
+	static readonly IMUsed: i32 = 226
+
+	static readonly MultipleChoices: i32 = 300
+	static readonly MovedPermanently: i32 = 301
+	static readonly Found: i32 = 302
+	static readonly SeeOther: i32 = 303
+	static readonly NotModified: i32 = 304
+	static readonly UseProxy: i32 = 305
+	static readonly TemporaryRedirect: i32 = 307
+	static readonly PermanentRedirect: i32 = 308
+
+	static readonly BadRequest: i32 = 400
+	static readonly Unauthorized: i32 = 401
+	static readonly PaymentRequired: i32 = 402
+	static readonly Forbidden: i32 = 403
+	static readonly NotFound: i32 = 404
+	static readonly MethodNotAllowed: i32 = 405
+	static readonly NotAcceptable: i32 = 406
+	static readonly ProxyAuthRequired: i32 = 407
+	static readonly RequestTimeout: i32 = 408
+	static readonly Conflict: i32 = 409
+	static readonly Gone: i32 = 410
+	static readonly LengthRequired: i32 = 411
+	static readonly PreconditionFailed: i32 = 412
+	static readonly RequestEntityTooLarge: i32 = 413
+	static readonly RequestURITooLong: i32 = 414
+	static readonly UnsupportedMediaType: i32 = 415
+	static readonly RequestedRangeNotSatisfiable: i32 = 416
+	static readonly ExpectationFailed: i32 = 417
+	static readonly Teapot: i32 = 418
+	static readonly MisdirectedRequest: i32 = 421
+	static readonly UnprocessableEntity: i32 = 422
+	static readonly Locked: i32 = 423
+	static readonly FailedDependency: i32 = 424
+	static readonly TooEarly: i32 = 425
+	static readonly UpgradeRequired: i32 = 426
+	static readonly PreconditionRequired: i32 = 428
+	static readonly TooManyRequests: i32 = 429
+	static readonly RequestHeaderFieldsTooLarge: i32 = 431
+	static readonly UnavailableForLegalReasons: i32 = 451
+
+	static readonly InternalServerError: i32 = 500
+	static readonly NotImplemented: i32 = 501
+	static readonly BadGateway: i32 = 502
+	static readonly ServiceUnavailable: i32 = 503
+	static readonly GatewayTimeout: i32 = 504
+	static readonly HTTPVersionNotSupported: i32 = 505
+	static readonly VariantAlsoNegotiates: i32 = 506
+	static readonly InsufficientStorage: i32 = 507
+	static readonly LoopDetected: i32 = 508
+	static readonly NotExtended: i32 = 510
+	static readonly NetworkAuthenticationRequired: i32 = 511
+}
+
+/// The reason phrase of a status code, Go's StatusText; "" for a code Status does not name.
+export function statusText(code: i32): string {
+	return switch (code) {
+		case Status.Continue: "Continue"
+		case Status.SwitchingProtocols: "Switching Protocols"
+		case Status.Processing: "Processing"
+		case Status.EarlyHints: "Early Hints"
+		case Status.OK: "OK"
+		case Status.Created: "Created"
+		case Status.Accepted: "Accepted"
+		case Status.NonAuthoritativeInfo: "Non-Authoritative Information"
+		case Status.NoContent: "No Content"
+		case Status.ResetContent: "Reset Content"
+		case Status.PartialContent: "Partial Content"
+		case Status.MultiStatus: "Multi-Status"
+		case Status.AlreadyReported: "Already Reported"
+		case Status.IMUsed: "IM Used"
+		case Status.MultipleChoices: "Multiple Choices"
+		case Status.MovedPermanently: "Moved Permanently"
+		case Status.Found: "Found"
+		case Status.SeeOther: "See Other"
+		case Status.NotModified: "Not Modified"
+		case Status.UseProxy: "Use Proxy"
+		case Status.TemporaryRedirect: "Temporary Redirect"
+		case Status.PermanentRedirect: "Permanent Redirect"
+		case Status.BadRequest: "Bad Request"
+		case Status.Unauthorized: "Unauthorized"
+		case Status.PaymentRequired: "Payment Required"
+		case Status.Forbidden: "Forbidden"
+		case Status.NotFound: "Not Found"
+		case Status.MethodNotAllowed: "Method Not Allowed"
+		case Status.NotAcceptable: "Not Acceptable"
+		case Status.ProxyAuthRequired: "Proxy Authentication Required"
+		case Status.RequestTimeout: "Request Timeout"
+		case Status.Conflict: "Conflict"
+		case Status.Gone: "Gone"
+		case Status.LengthRequired: "Length Required"
+		case Status.PreconditionFailed: "Precondition Failed"
+		case Status.RequestEntityTooLarge: "Request Entity Too Large"
+		case Status.RequestURITooLong: "Request URI Too Long"
+		case Status.UnsupportedMediaType: "Unsupported Media Type"
+		case Status.RequestedRangeNotSatisfiable: "Requested Range Not Satisfiable"
+		case Status.ExpectationFailed: "Expectation Failed"
+		case Status.Teapot: "I'm a teapot"
+		case Status.MisdirectedRequest: "Misdirected Request"
+		case Status.UnprocessableEntity: "Unprocessable Entity"
+		case Status.Locked: "Locked"
+		case Status.FailedDependency: "Failed Dependency"
+		case Status.TooEarly: "Too Early"
+		case Status.UpgradeRequired: "Upgrade Required"
+		case Status.PreconditionRequired: "Precondition Required"
+		case Status.TooManyRequests: "Too Many Requests"
+		case Status.RequestHeaderFieldsTooLarge: "Request Header Fields Too Large"
+		case Status.UnavailableForLegalReasons: "Unavailable For Legal Reasons"
+		case Status.InternalServerError: "Internal Server Error"
+		case Status.NotImplemented: "Not Implemented"
+		case Status.BadGateway: "Bad Gateway"
+		case Status.ServiceUnavailable: "Service Unavailable"
+		case Status.GatewayTimeout: "Gateway Timeout"
+		case Status.HTTPVersionNotSupported: "HTTP Version Not Supported"
+		case Status.VariantAlsoNegotiates: "Variant Also Negotiates"
+		case Status.InsufficientStorage: "Insufficient Storage"
+		case Status.LoopDetected: "Loop Detected"
+		case Status.NotExtended: "Not Extended"
+		case Status.NetworkAuthenticationRequired: "Network Authentication Required"
+		default: ""
 	}
 }
 
@@ -161,7 +306,7 @@ export class Response {
 	/// On a client, the connection a 101 handed over, with what the server sent after the head; else null.
 	stream: Stream | null = null
 
-	constructor(status: i32 = 200, body: BodyInit = null) {
+	constructor(status: i32 = Status.OK, body: BodyInit = null) {
 		this.status = status
 		this.body = new Body(body)
 	}
@@ -171,24 +316,24 @@ export class Response {
 }
 
 /// s as text/plain.
-export function text(s: string, status: i32 = 200): Response {
+export function text(s: string, status: i32 = Status.OK): Response {
 	const res = new Response(status, s)
 	res.headers.set("content-type", "text/plain; charset=utf-8")
 	return res
 }
 
 /// v as application/json; a 500 naming the value if JSON cannot hold it, a NaN or infinite float.
-export function json[T](v: T, status: i32 = 200): Response {
+export function json[T](v: T, status: i32 = Status.OK): Response {
 	try {
 		const res = new Response(status, encode(v))
 		res.headers.set("content-type", "application/json")
 		return res
 	} catch (e: EncodeError) {
-		return text(`json: ${e.value}`, 500)
+		return text(`json: ${e.value}`, Status.InternalServerError)
 	}
 }
 
-export function redirect(to: string, status: i32 = 303): Response {
+export function redirect(to: string, status: i32 = Status.SeeOther): Response {
 	const res = new Response(status)
 	res.headers.set("location", to)
 	return res
@@ -215,7 +360,7 @@ const whole: i64 = 1 << 16
 const idempotent = ["GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"]
 
 export class Client {
-	/// For connecting, and then for the TLS handshake; 0 for none.
+	/// For connecting, through a proxy's tunnel too, and then for the TLS handshake; 0 for none.
 	connectTimeout: i64 = 10 * second
 	/// For a response's status and headers as a whole, from the request's end; 0 for none. Over HTTP/2 it is checked
 	/// as frames come, timeout bounding a connection that sends none.
@@ -232,6 +377,15 @@ export class Client {
 	idleTimeout: i64 = 90 * second
 	/// For https, offering h2 and http/1.1.
 	tls = negotiating(new tls.Config())
+	/// Sends http requests over HTTP/2, as to a server known to take it (RFC 9113 §3.3), but an upgrade's and those
+	/// through a proxy; one that takes HTTP/1.1 alone fails them.
+	h2c = false
+	/// The proxy a request to url goes through, an http:// one, or null for none: an https request through a CONNECT
+	/// tunnel, an http one in absolute form, either with the proxy's user, user:password, as Basic credentials. By
+	/// default the environment's, as Go's ProxyFromEnvironment finds it: HTTPS_PROXY for https, HTTP_PROXY for http,
+	/// each uppercase or else lowercase, one without a scheme taken as http://, but to a host NO_PROXY names, as Go's
+	/// httpproxy reads it, localhost or a loopback address.
+	proxy: (url: Url) => Url | null throws ParseError = url => proxyOf(url, environment)
 	/// Idle connections, their origins and since when, oldest first.
 	private idle: [string, Stream, Conn, i64][] = []
 	/// HTTP/2 connections and their origins.
@@ -239,6 +393,7 @@ export class Client {
 	private mws: Middleware[] = []
 	/// once inside mws, built as each is added rather than per send.
 	private chain: Handler = req => this.once(req)
+	private closing = false
 
 	/// Wraps every send, inside those added before it.
 	use(mw: Middleware) {
@@ -259,9 +414,14 @@ export class Client {
 			const res = this.chain(r)
 			const to = res.headers.get("location")
 			const s = res.status
-			const get = s == 303 && r.method != "HEAD" || (s == 301 || s == 302) && r.method == "POST"
-			if (!(s == 301 || s == 302 || s == 303 || s == 307 || s == 308) || to == null || left == 0
-				|| !get && r.body.whole == null) {
+			const get = s == Status.SeeOther && r.method != "HEAD"
+				|| (s == Status.MovedPermanently || s == Status.Found) && r.method == "POST"
+			const redirected = s == Status.MovedPermanently
+				|| s == Status.Found
+				|| s == Status.SeeOther
+				|| s == Status.TemporaryRedirect
+				|| s == Status.PermanentRedirect
+			if (!redirected || to == null || left == 0 || !get && r.body.whole == null) {
 				return res
 			}
 			res.close()
@@ -278,6 +438,21 @@ export class Client {
 		}
 	}
 
+	/// Ends the idle connections, and those on HTTP/2 once their streams in flight have; one a response holds ends
+	/// once it is read or closed. A send after fails.
+	close() {
+		this.closing = true
+		const idle = this.idle
+		this.idle = [] // Before the drops, which may park.
+		for (const p of idle) {
+			drop(p[1])
+		}
+		for (const p of this.h2) {
+			const job = async p[1].close() // Each on a fiber of its own, as its GOAWAY may wait on a write.
+		}
+		this.h2 = []
+	}
+
 	/// One exchange; on a pooled connection found dead before any byte of the response, once more on another if the
 	/// method is idempotent; over HTTP/2 up to 3 times more, as over allows. One the peer has ended or written to
 	/// meanwhile is not taken.
@@ -290,7 +465,12 @@ export class Client {
 		if (u.host == "") {
 			throw new IoError("Protocol", "send", "host")
 		}
-		const origin = u.origin()
+		const proxy = this.proxy(u)
+		if (proxy != null && proxy.scheme != "http") {
+			throw new IoError("Unsupported", "proxy", proxy.origin())
+		}
+		// Connections through a proxy are pooled apart from those direct.
+		const origin = if (proxy == null) u.origin() else `${u.origin()} via ${proxy.origin()}`
 		const authority = `${u.host}${if (u.port == null) "" else `:${u.port}`}`
 		const query = `${u.query}`
 		const target = `${if (u.path == "") "/" else u.path}${if (query == "") "" else `?${query}`}`
@@ -298,7 +478,9 @@ export class Client {
 			throw new IoError("Protocol", "send", `${req.method} ${target}`)
 		}
 		const body = req.body.whole
-		const start = head(`${req.method} ${target} HTTP/1.1`, outgoing(req, [["host", authority]], false))
+		// Through a proxy, an http request names its origin too, and carries the proxy's credentials.
+		const start = head(`${req.method} ${if (proxy != null && !secure) u.origin() else ""}${target} HTTP/1.1`,
+			outgoing(req, [["host", authority], ...credentials(if (secure) null else proxy)], false))
 		// HTTP/2 has no upgrade.
 		const upgrade = req.headers.has("upgrade")
 		let retries = 3
@@ -307,7 +489,7 @@ export class Client {
 			const pooled = if (found != null) null else this.pooled(origin)
 			const reused = pooled != null
 			const fresh = if (found != null) found[1]
-				else pooled ?? this.connect(u.host, u.port ?? (if (secure) 443 else 80), secure, origin, upgrade)
+				else pooled ?? this.connect(u.host, u.port ?? (if (secure) 443 else 80), secure, origin, upgrade, proxy)
 			// One just connected is sent on though it may have ended already, so that its end counts as a try.
 			if (fresh instanceof h2.Conn) {
 				let res: Response | null = null
@@ -423,25 +605,34 @@ export class Client {
 		}
 	}
 
-	/// A new connection to host:port, through TLS if secure, offering http/1.1 alone for an upgrade, and its socket;
-	/// once it agreed on HTTP/2, the h2.Conn instead, kept in this.h2 unless another of origin is yet unsettled.
-	private connect(host: string, port: u16, secure: bool, origin: string,
-		upgrade: bool): [Stream, Conn] | h2.Conn throws IoError | ParseError {
-		const c = dial(`${host}:${port}`, this.connectTimeout)
-		if (!secure) {
-			return [c, c]
+	/// A new connection to host:port, or to proxy, by a tunnel through it if secure; through TLS if secure, offering
+	/// http/1.1 alone for an upgrade, and its socket; once it agreed on HTTP/2, or is h2c, the h2.Conn instead, kept in
+	/// this.h2 unless another of origin is yet unsettled or this closed meanwhile.
+	private connect(host: string, port: u16, secure: bool, origin: string, upgrade: bool,
+		proxy: Url | null): [Stream, Conn] | h2.Conn throws IoError | ParseError {
+		if (this.closing) {
+			throw new IoError("BadResource", "send", origin)
 		}
-		let s: Stream = c
+		const to = if (proxy == null) `${host}:${port}` else `${proxy.host}:${proxy.port ?? 80}`
+		const c = dial(to, this.connectTimeout)
+		let s: h2.Socket = c
 		try {
-			c.timeout = this.connectTimeout
-			const name = if (startsWith(host, "[")) host.slice(1, host.length - 1) else host
-			const t = tls.client(c, name, if (upgrade) upgrading(this.tls) else this.tls)
-			s = t
-			if (t.alpn != "h2") {
-				return [t, c]
+			if (secure) {
+				c.timeout = this.connectTimeout
+				if (proxy != null) {
+					tunnel(c, `${host}:${port}`, proxy, this.maxHeaders)
+				}
+				const name = if (startsWith(host, "[")) host.slice(1, host.length - 1) else host
+				const t = tls.client(c, name, if (upgrade) upgrading(this.tls) else this.tls)
+				s = t
+				if (t.alpn != "h2") {
+					return [t, c]
+				}
+			} else if (upgrade || !this.h2c || proxy != null) {
+				return [c, c]
 			}
-			t.timeout = this.timeout
-			const h = new h2.Conn(t, false, this.maxHeaders)
+			s.timeout = this.timeout
+			const h = new h2.Conn(s, false, this.maxHeaders)
 			h.idleTimeout = this.idleTimeout
 			const other = this.h2.find(p => p[0] == origin && p[1].free())
 			if (other != null) {
@@ -450,7 +641,7 @@ export class Client {
 			}
 			// One of a burst to a new origin, dialled before a connection knew the server's limit, is not kept, as a
 			// client keeps one per origin (RFC 9113 §9.1).
-			if (!this.h2.some(p => p[0] == origin && !p[1].closed && !p[1].settled)) {
+			if (!this.closing && !this.h2.some(p => p[0] == origin && !p[1].closed && !p[1].settled)) {
 				this.h2 = [...this.h2.filter(p => !p[1].closed), [origin, h]] // Those ended go.
 			}
 			return h
@@ -475,8 +666,10 @@ export class Client {
 			answer = h.request([[":method", req.method], [":scheme", req.url.scheme], [":authority", authority],
 				[":path", target], ...pairs], if (sent == "") null else if (sent != null) new Body(sent) else req.body)
 		} catch (e: IoError) {
-			if (again && sent != null && (e.op == "write" && e.what == "goaway" || e.what == "reset 7" || h.closed
-				&& idempotent.includes(req.method) && (e.kind == "ConnectionReset" || e.kind == "BrokenPipe"))) {
+			if (again && sent != null
+				&& (e.op == "write" && e.what == "goaway" || e.what == "reset 7"
+				|| h.closed && idempotent.includes(req.method)
+				&& (e.kind == "ConnectionReset" || e.kind == "BrokenPipe"))) {
 				return null
 			}
 			throw e
@@ -497,7 +690,7 @@ export class Client {
 			body.close()
 			throw e
 		}
-		if (req.method == "HEAD" || res.status == 204 || res.status == 304) {
+		if (req.method == "HEAD" || res.status == Status.NoContent || res.status == Status.NotModified) {
 			body.close() // Ends its stream, which the server may leave open.
 			return res
 		}
@@ -520,17 +713,17 @@ export class Client {
 		const version = versionOf(parts[0])!
 		const [length, chunked] = framing(res.headers, version)
 		const s = b.stream
-		const bare = req.method == "HEAD" || res.status == 204 || res.status == 304
+		const bare = req.method == "HEAD" || res.status == Status.NoContent || res.status == Status.NotModified
 		const last = closes(req.headers) || closes(res.headers) || version == "HTTP/1.0"
 			|| !bare && length == null && !chunked
 		const onEnd = (clean: bool) => {
-			if (sent() && clean && !last && !b.pending()) {
+			if (sent() && clean && !last && !b.pending() && !this.closing) {
 				this.release(origin, conn)
 			} else {
 				drop(s)
 			}
 		}
-		if (res.status == 101) {
+		if (res.status == Status.SwitchingProtocols) {
 			if (!req.headers.has("upgrade") || !sent()) {
 				throw new IoError("Protocol", "read", "101")
 			}
@@ -577,6 +770,71 @@ export class Client {
 	}
 }
 
+/// HTTP_PROXY, HTTPS_PROXY and NO_PROXY, each uppercase or else lowercase, "" if unset; read once.
+const environment = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"].map(n => {
+	const v = env(n) ?? ""
+	return if (v != "") v else env(lower(n)) ?? ""
+})
+
+/// The proxy for a request to u by vars, environment's values: HTTPS_PROXY's for https, else HTTP_PROXY's, as
+/// http:// if it has no scheme; null if that is empty or NO_PROXY's leaves u's host out.
+function proxyOf(u: Url, vars: string[]): Url | null throws ParseError {
+	const p = vars[if (u.scheme == "https") 1 else 0]
+	if (p == "" || !proxied(lower(u.host), u.port ?? (if (u.scheme == "https") 443 else 80), vars[2])) {
+		return null
+	}
+	return Url.parse(if (indexOf(p, "://") < 0) `http://${p}` else p)
+}
+
+/// Whether a request to host, lowercased, and port goes through a proxy by no, NO_PROXY's value, as Go's httpproxy
+/// reads it: never to localhost or a loopback address, else unless an entry of no, by commas, is * or names host:
+/// foo.com it and the hosts below it, .foo.com or *.foo.com those below alone, an IP that IP, a v6 one in brackets,
+/// an IPv4 range as 10.0.0.0/8 the addresses in it; one with a port, as foo.com:8080, on that port alone.
+function proxied(host: string, port: u16, no: string): bool {
+	if (host == "localhost" || host == "[::1]" || startsWith(host, "127.") && host.every(c => isDigit(c) || c == dot)) {
+		return false
+	}
+	for (const entry of split(no, ",")) {
+		const e = lower(trim(entry))
+		if (within(host, e)) {
+			return false
+		}
+		try {
+			const n = Url.parse(`//${e}`)
+			const name = if (startsWith(n.host, "*.")) n.host.slice(1, n.host.length) else n.host
+			if (name == "*" || name != "" && (n.port == null || n.port == port)
+				&& (host == name || endsWith(host, if (startsWith(name, ".")) name else `.${name}`))) {
+				return false
+			}
+		} catch (e: ParseError) {} // As Go, an entry it cannot read is passed over.
+	}
+	return true
+}
+
+/// Whether host is an IPv4 address in the range cidr names, as 10.0.0.0/8.
+function within(host: string, cidr: string): bool {
+	const parts = split(cidr, "/")
+	try {
+		const bits = if (parts.length == 2) parseInt[u8](parts[1]) else 33
+		return bits <= 32 && (ipv4(host) ^ ipv4(parts[0])) >> (32 - bits) == 0
+	} catch (e: ParseError) {
+		return false // As for a name.
+	}
+}
+
+/// The 32 bits of the IPv4 address s.
+function ipv4(s: string): i64 throws ParseError {
+	const bytes = split(s, ".")
+	let v: i64 = 0
+	for (const b of bytes) {
+		v = (v << 8) | (parseInt[u8](b) as i64)
+	}
+	if (bytes.length != 4) {
+		throw new ParseError("syntax", 0)
+	}
+	return v
+}
+
 /// The default Client, the isolate's own.
 let client = new Client()
 
@@ -590,10 +848,12 @@ export function post(url: string, body: BodyInit, contentType: string): Response
 }
 
 export class Server {
-	/// Where to listen, as net.listen takes it; port 0 is any free one, which addr then holds once serving.
+	/// Where to listen, as net.listen takes it; port 0 is any free one, which addr then holds once listening.
 	addr = ":8080"
 	/// Serves https with it, if given.
 	tls: tls.Config | null = null
+	/// With tls, serves http too on the same port, each connection as its first byte tells; else http there is a 400.
+	clear = false
 	/// For a request's head as a whole, so a byte every few seconds does not hold a fiber forever; 0 for none.
 	headerTimeout: i64 = 30 * second
 	/// For each read and write of a body.
@@ -608,23 +868,36 @@ export class Server {
 	private active = 0
 	private closing = false
 	private listener: Listener | null = null
-	/// Those between requests, or upgraded, each by itself.
-	private idle = new HashMap[Conn, Conn]()
+	/// Those between requests, or upgraded, each by itself; by identity, as a Conn's timeout changes.
+	private idle = new HashMap[Conn, Conn, Identity[Conn]]()
 	/// Those on HTTP/2, by their connection.
-	private h2s = new HashMap[Conn, h2.Conn]()
+	private h2s = new HashMap[Conn, h2.Conn, Identity[Conn]]()
 	/// Woken as a connection or a request ends.
 	private ended = new Signal()
 
-	/// Serves until close: each connection on a fiber of its own, each request through handler. One that throws is
-	/// logged to stderr and answered 500, or ends the connection if the response had begun or more than maxHeaders of
-	/// its body was left unread.
-	serve(handler: Handler) throws IoError | ParseError {
-		if (this.closing) {
+	/// Binds addr, so it takes connections once this returns; serve then serves them. Once is enough. Fails first if
+	/// tls's certificate or key is unsound.
+	listen() throws IoError | ParseError {
+		if (this.listener != null || this.closing) {
 			return
+		}
+		if (this.tls != null) {
+			tls.load(this.tls!, this.addr)
 		}
 		const l = listen(this.addr)
 		this.listener = l
 		this.addr = `${l.addr}`
+	}
+
+	/// Listens, and serves until close: each connection on a fiber of its own, each request through handler. One that
+	/// throws is logged to stderr and answered 500, or ends the connection if the response had begun or more than
+	/// maxHeaders of its body was left unread.
+	serve(handler: Handler) throws IoError | ParseError {
+		if (this.closing) {
+			return
+		}
+		this.listen()
+		const l = this.listener!
 		if (this.tls != null) {
 			this.tls = negotiating(this.tls!)
 		}
@@ -684,24 +957,44 @@ export class Server {
 		}
 	}
 
-	/// Serves c until it ends: its requests in order, or as streams if it agreed on HTTP/2.
+	/// Serves c until it ends: its requests in order, or as streams if it agreed on HTTP/2, or in the clear begins
+	/// with its preface.
 	private connection(c: Conn, handler: Handler) {
-		let s: Stream = c
+		let s: h2.Socket = c
 		let h: h2.Conn | null = null
 		try {
-			if (this.tls != null) {
-				c.timeout = this.headerTimeout
-				s = tls.server(c, this.tls!)
+			let b = new Buffered(c)
+			// The first byte, waited for as between requests, tells a TLS record of the handshake, 22, from HTTP, which
+			// begins with a letter; with none, the connection ends as a plain one.
+			if (this.tls != null && this.next(c, b)) {
+				if (b.starts("\x16")) {
+					c.timeout = this.headerTimeout
+					s = tls.server(c, this.tls!, b.read(1 << 16)!)
+					b = new Buffered(s)
+				} else if (!this.clear) {
+					// As Go answers it.
+					this.respond(c, "GET",
+						new Response(Status.BadRequest, "Client sent an HTTP request to an HTTPS server.\n"), true,
+						"HTTP/1.1")
+					linger(c)
+					throw new IoError("Protocol", "read", "not TLS")
+				}
 			}
-			if (s instanceof tls.Conn && s.alpn == "h2" && !this.closing) {
-				h = new h2.Conn(s, true, this.maxHeaders)
+			const secure = s instanceof tls.Conn
+			let two = s instanceof tls.Conn && s.alpn == "h2"
+			if (!secure && this.next(c, b)) {
+				b.deadline = deadline(this.headerTimeout) // The preface is a head.
+				two = b.starts(h2.preface)
+			}
+			if (two && !this.closing) {
+				h = new h2.Conn(s, true, this.maxHeaders, b)
 				h.timeout = this.timeout
 				h.idleTimeout = this.idleTimeout
 				this.h2s.set(c, h)
-				const handle: h2.Handle = (head, body) => this.stream(head, body, handler)
+				const handle: h2.Handle = (head, body) => this.stream(head, body, c.remote, secure, handler)
 				h.serve(handle)
 			} else {
-				this.requests(c, s, handler)
+				this.requests(c, b, handler)
 			}
 		} catch (e: IoError) {
 			// The connection is gone, past a timeout, or not TLS.
@@ -716,17 +1009,9 @@ export class Server {
 		this.ended.wake()
 	}
 
-	/// Serves the requests on s in order until it ends, the handler fails, or a message asks to close.
-	private requests(c: Conn, s: Stream, handler: Handler) throws IoError {
-		const b = new Buffered(s)
-		while (!this.closing) {
-			s.timeout = this.idleTimeout
-			this.idle.set(c, c)
-			const more = b.pending() || b.fill()
-			this.idle.delete(c)
-			if (!more || this.closing) {
-				break
-			}
+	/// Serves the requests on b, of c, in order until it ends, the handler fails, or a message asks to close.
+	private requests(c: Conn, b: Buffered, handler: Handler) throws IoError {
+		while (this.next(c, b)) {
 			this.active++
 			try {
 				if (!this.exchange(c, b, handler)) {
@@ -739,30 +1024,43 @@ export class Server {
 		}
 	}
 
-	/// handler's response to req; a 500 if it throws, logged to stderr. OPTIONS *, which asks of the server and of no
-	/// resource (RFC 9112 §3.2.4), is a 200 the handler is not asked for, as Go answers it.
-	private run(req: Request, handler: Handler): Response {
+	/// Whether bytes came on b, of c, within idleTimeout, and before close, which ends the wait.
+	private next(c: Conn, b: Buffered): bool throws IoError {
+		if (this.closing) {
+			return false
+		}
+		b.stream.timeout = this.idleTimeout
+		this.idle.set(c, c)
+		const more = b.pending() || b.fill()
+		this.idle.delete(c)
+		return more && !this.closing
+	}
+
+	/// handler's response to req, from remote; a 500 if it throws, logged to stderr. OPTIONS *, which asks of the
+	/// server and of no resource (RFC 9112 §3.2.4), is a 200 the handler is not asked for, as Go answers it.
+	private run(req: Request, remote: Addr, handler: Handler): Response {
+		req.remote = remote
 		if (req.url.path == "*") {
-			return new Response(200)
+			return new Response(Status.OK)
 		}
 		try {
 			return handler(req)
 		} catch (e: IoError | ParseError) {
-			stderr.write(`http: ${req.method} ${req.url.path}: ${if (e instanceof IoError) e.message() else `ParseError ${e.kind} at ${e.at}`}\n`)
-			return new Response(500)
+			stderr.write(`http: ${req.method} ${req.url.path}: ${e}\n`)
+			return new Response(Status.InternalServerError)
 		}
 	}
 
 	/// One HTTP/2 stream: its head and body as a Request through handler; a 400 if the head is not a request's, a 500
 	/// if a header of the response is malformed. h2 closes the body it is given to send.
-	private stream(pairs: [string, string][], body: h2.Body | null,
+	private stream(pairs: [string, string][], body: h2.Body | null, remote: Addr, secure: bool,
 		handler: Handler): [[string, string][], ReadCloser | null] {
 		this.active++
 		let req: Request | null = null
 		try {
-			req = this.request(pairs, body)
+			req = this.request(pairs, body, secure)
 		} catch (e: IoError | ParseError) {}
-		const got = if (req == null) new Response(400) else this.run(req, handler)
+		const got = if (req == null) new Response(Status.BadRequest) else this.run(req, remote, handler)
 		this.active--
 		this.ended.wake()
 		const [res, pairs, bare] = this.prepare(got, if (req == null) "" else req.method, "HTTP/2")
@@ -787,17 +1085,18 @@ export class Server {
 		try {
 			head("", r.headers.entries)
 		} catch (e: IoError) {
-			r = new Response(500)
+			r = new Response(Status.InternalServerError)
 		}
-		if (r.status < 200 && !(r.status == 101 && r.upgrade != null && version == "HTTP/1.1") || r.status > 999) {
-			r = new Response(500)
+		if (r.status < 200 && !(r.status == Status.SwitchingProtocols && r.upgrade != null && version == "HTTP/1.1")
+			|| r.status > 999) {
+			r = new Response(Status.InternalServerError)
 		}
 		const h2 = version == "HTTP/2"
 		const pairs = r.headers.entries.filter(p => !isFraming(p[0]) && !(h2 && isConnection(p[0], p[1])))
 		if (!r.headers.has("date")) {
 			pairs.push(["date", httpDate(now())])
 		}
-		const bare = r.status == 204 || r.status == 304 || r.status / 100 == 1
+		const bare = r.status == Status.NoContent || r.status == Status.NotModified || r.status / 100 == 1
 		// A HEAD's empty body keeps the handler's Content-Length, which may be a GET's (RFC 9110 §9.3.2).
 		const given = if (method == "HEAD" && r.body.length == 0) r.headers.get("content-length") else null
 		if (!bare && r.body.length != null) {
@@ -811,7 +1110,8 @@ export class Server {
 	/// The request an HTTP/2 head and body make, with one Host, from :authority or else Host, and its cookie fields
 	/// joined in one, as HTTP/1.1 has them (RFC 9113 §8.3.1, §8.2.3); null if the head is not a request's for a path
 	/// or OPTIONS *, or its Host and :authority differ.
-	private request(head: [string, string][], body: Reader | null): Request | null throws IoError | ParseError {
+	private request(head: [string, string][], body: Reader | null,
+		secure: bool): Request | null throws IoError | ParseError {
 		let method = ""
 		let path = ""
 		let authority = ""
@@ -842,7 +1142,7 @@ export class Server {
 			headers.append("cookie", cookies.join("; "))
 		}
 		headers.entries = [["host", authority], ...headers.entries]
-		const req = new Request(method, `https://${authority}${if (star) "" else path}`)
+		const req = new Request(method, `${if (secure) "https" else "http"}://${authority}${if (star) "" else path}`)
 		if (star) {
 			req.url.path = "*"
 		}
@@ -867,7 +1167,7 @@ export class Server {
 			if (e instanceof IoError && (e.kind == "TimedOut" || e.kind == "ConnectionReset")) {
 				return false
 			}
-			this.respond(c, "GET", new Response(400), true, "HTTP/1.1")
+			this.respond(c, "GET", new Response(Status.BadRequest), true, "HTTP/1.1")
 			linger(c)
 			return false
 		}
@@ -877,16 +1177,17 @@ export class Server {
 		const [req, framed, version] = got!
 		b.deadline = 0
 		c.timeout = this.timeout
-		const res = this.run(req, handler)
+		const res = this.run(req, conn.remote, handler)
 		const up = res.upgrade
-		if (res.status == 101 && up != null) {
+		if (res.status == Status.SwitchingProtocols && up != null) {
 			// For close to end, as an upgrade has no request to finish.
 			this.idle.set(conn, conn)
 			// The new protocol begins after the body, asked for first if held back for 100 Continue (RFC 9110 §7.8);
 			// past maxHeaders of it there is none, nor a response: it lingers.
 			if (!drained(framed, this.maxHeaders)) {
 				linger(c)
-			} else if (!this.closing && this.respond(c, req.method, res, false, version).status == 101) {
+			} else if (!this.closing
+				&& this.respond(c, req.method, res, false, version).status == Status.SwitchingProtocols) {
 				up(new Upgraded(b)) // None once closing, as close has passed it by.
 			}
 			return false
@@ -925,14 +1226,15 @@ export class Server {
 		const version = versionOf(parts[2])
 		// An HTTP/1.0 request may have none, its host then the connection's (RFC 9112 §3.3).
 		const host = if (hosts.length == 0 && version == "HTTP/1.0") local
-			else if (hosts.length == 1) hosts[0] else null
+			else if (hosts.length == 1) hosts[0]
+			else null
 		if (!isToken(parts[0]) || !isTarget(parts[1]) || host == null || !isHost(host) || version == null) {
 			throw new IoError("Protocol", "read", parts.join(" "))
 		}
 		const [given, chunked] = framing(headers, version)
 		// A request with neither header has no body, where a response's would run to the end.
 		const length = if (chunked) null else given ?? 0
-		const scheme = if (this.tls == null) "http" else "https"
+		const scheme = if (b.stream instanceof tls.Conn) "https" else "http"
 		const star = parts[0] == "OPTIONS" && parts[1] == "*"
 		const origin = star || startsWith(parts[1], "/")
 		const req = new Request(parts[0],
@@ -966,8 +1268,9 @@ export class Server {
 	private respond(c: Stream, method: string, got: Response, last: bool, version: Version): Response throws IoError {
 		try {
 			const [res, prepared, bare] = this.prepare(got, method, version)
-			const pairs = if (last) [...prepared.filter(p => p[0] != "connection"), ["connection", "close"]] else prepared
-			const start = head(`HTTP/1.1 ${res.status} `, pairs)
+			const pairs = if (last) [...prepared.filter(p => p[0] != "connection"), ["connection", "close"]]
+				else prepared
+			const start = head(`HTTP/1.1 ${res.status} ${statusText(res.status)}`, pairs)
 			const body = res.body
 			if (bare) {
 				c.write(start)
@@ -1167,6 +1470,32 @@ function upgrading(cfg: tls.Config): tls.Config {
 	c.insecure = cfg.insecure
 	c.alpn = ["http/1.1"]
 	return c
+}
+
+/// Opens a tunnel through the proxy p, which c is connected to, to authority, host:port, by CONNECT with p's
+/// credentials; an answer but 2xx is an IoError naming its status, PermissionDenied for 407, as the proxy then asks for
+/// credentials, else ConnectionRefused.
+function tunnel(c: Conn, authority: string, p: Url, limit: i64) throws IoError {
+	c.write(head(`CONNECT ${authority} HTTP/1.1`, [["host", authority], ...credentials(p)]))
+	const got = readHead(new Buffered(c), limit) // Nothing follows it before the TLS handshake.
+	if (got == null) {
+		throw new IoError("ConnectionReset", "CONNECT", authority)
+	}
+	const status = statusOf(got[0])
+	if (status / 100 != 2) {
+		throw new IoError(if (status == Status.ProxyAuthRequired) "PermissionDenied" else "ConnectionRefused",
+			"CONNECT", `${authority} ${status}`)
+	}
+}
+
+/// Proxy-Authorization for p's user, user:password, as Basic credentials; none without.
+function credentials(p: Url | null): [string, string][] {
+	const user = p?.user
+	if (user == null) {
+		return []
+	}
+	const pair = if (indexOf(user, ":") < 0) `${user}:` else user // As RFC 7617 has it, a password if empty.
+	return [["proxy-authorization", `Basic ${base64.encode(unescape(pair, "component"))}`]]
 }
 
 /// Closes s, whatever comes of it.

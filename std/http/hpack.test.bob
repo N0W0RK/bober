@@ -1,6 +1,6 @@
 import * as hex from "../encoding/hex"
+import { ParseError } from "../types"
 import { Decoder, Encoder } from "./hpack"
-import { ParseError } from "../string"
 
 type Head = [string, string][]
 
