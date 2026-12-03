@@ -1,0 +1,48 @@
+# Builds bober by the latest edge, the package dev last published (bootstrap.yml makes one anew), runs the tests and
+# packages it; on dev, once the tests pass everywhere, publishes the packages as the new edge.
+name: ci
+on: push
+
+jobs:
+  bober:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    concurrency: { group: "${{ github.ref }}-${{ matrix.os }}", cancel-in-progress: true }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: ./.github/actions/setup
+      - id: build
+        run: |
+          curl -fsSL https://github.com/bober-lang/bober/releases/download/edge/bober-$RUNNER_OS-$RUNNER_ARCH.tar.gz |
+            tar -xz -C $RUNNER_TEMP
+          $RUNNER_TEMP/bober/bin/bober run -release src/bober.bob help > /dev/null
+      - if: always() && !startsWith(env.CACHE_KEY, env.INPUTS)
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/musl
+            build/@bober-lang
+            build/ccache
+            !build/@bober-lang/*/*/src
+            !build/@bober-lang/*/*/src.tar
+            !build/@bober-lang/*/*/build
+          key: ${{ steps.build.outcome == 'success' && env.INPUTS || format('c-{0}-{1}-', runner.os, runner.arch) }}${{ github.run_id }}
+      - run: build/bober test
+      - run: ./dist.sh
+      - run: e2e/run.sh build/dist/bober/bin/bober
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bober-${{ runner.os }}-${{ runner.arch }}
+          path: build/dist/bober.tar.gz
+
+  publish:
+    needs: bober
+    if: github.ref == 'refs/heads/dev'
+    uses: ./.github/workflows/publish.yml
+    permissions: { contents: write }
+    secrets: inherit
