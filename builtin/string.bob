@@ -1,0 +1,299 @@
+//! string ([Strings]): its methods and what its operators are lowered to. A string is 24 bytes, the last 8 a ref: up to
+//! 15 bytes in place after a length byte, else 0xff, a 7-byte length and where its bytes are in the ref's buffer, or
+//! their address if the ref is null.
+
+import { elements } from "./array"
+import { Ref, addr, deref, get, load, memcmp, memcpy, set, store, strbuf, trap } from "./mem"
+import { BOBER_PAGE, bober_io_map, bober_unallocated } from "../src/rt.h"
+
+/// The methods of a string, which is this.
+///
+/// ## Strings
+///
+/// Strings are immutable sequences of code units: `u8` for `string`, `u16` for `string16`, `u32` for `string32`.
+/// `s.length` is the number of code units as an `i32`, `s[i]` is code unit `i` and traps out of range, `s.at(i)` is it
+/// or `null` out of range, `+` concatenates, and the comparison operators compare code units. A string literal is a
+/// `string`. Equal string literals are one value ([Literal types]).
+export class String {
+	/// How many code units it has, read from its header by the compiler.
+	readonly length: i32
+
+	/// The code unit at i, or null outside the string.
+	at(i: i32): u8 | null { return if (i >= 0 && i < this.length) this[i] else null }
+
+	/// Whether f holds for a code unit.
+	some[E](f: (x: u8) => bool throws E): bool throws E {
+		for (const x of this) {
+			if (f(x)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	/// Whether f holds for each code unit.
+	every[E](f: (x: u8) => bool throws E): bool throws E { return !this.some(x => !f(x)) }
+
+	/// It in bytes of its own, as a long slice shares those of the string it is of, keeping it alive.
+	copy(): string {
+		const p = addr(this)
+		if (load[u8](p) != 0xff) {
+			return this
+		}
+		const n = lenAt(p)
+		const buf = full(n)
+		memcpy(deref(buf) + 16, bytesAt(addr(this)), n as u64) // where they are once allocating may have moved them
+		return shared(buf, 16, n)
+	}
+
+	/// The code units from from up to to; a long piece shares this's bytes.
+	slice(from: i32, to: i32): string {
+		const p = addr(this)
+		if (from < 0 || from > to || (to as i64) > lenAt(p)) {
+			trap("slice out of range")
+		}
+		const n = (to - from) as i64
+		return if (n <= 15) copy(bytesAt(p) + (from as u64), n)
+			else shared(load[Ref](p + 16), load[u64](p + 8) + (from as u64), n)
+	}
+
+	/// The string of the bytes, copied, or of the n bytes at address bytes, which traps if 0 and n is not.
+	static fromBytes(bytes: u8[] | u64, n: u64 = 0): string {
+		if (bytes instanceof u64) {
+			if (bytes == 0 && n != 0) {
+				trap("null bytes")
+			}
+			return copy(bytes, n as i64)
+		}
+		const len = bytes.length as i64
+		const buf = full(len)
+		memcpy(deref(buf) + 16, elements(addr(bytes)), len as u64)
+		return shared(buf, 16, len)
+	}
+}
+
+/// The length of the string at p.
+export function lenAt(p: u64): i64 {
+	const h = load[u64](p)
+	return if ((h & 0xff) == 0xff) (h >> 8) as i64 else (h & 0xff) as i64
+}
+
+/// Where the bytes of the string at p are.
+export function bytesAt(p: u64): u64 {
+	return if (load[u8](p) == 0xff) deref(load[Ref](p + 16)) + load[u64](p + 8) else p + 1
+}
+
+/// A string of a copy of the n bytes at p, which the collector does not move: in place if they fit, else in a new buffer.
+export function copy(p: u64, n: i64): string {
+	if (n > 15) {
+		const buf = full(n)
+		memcpy(deref(buf) + 16, p, n as u64)
+		return shared(buf, 16, n)
+	}
+	let w: u64[3]
+	const q = addr(w)
+	store[u8](q, n as u8)
+	memcpy(q + 1, p, n as u64)
+	return load[string](q)
+}
+
+/// A long string of the n bytes at offset at in buf, or at address at if buf is null, which shall never change.
+export function shared(buf: Ref, at: u64, n: i64): string {
+	let w: u64[3]
+	w[0] = ((n as u64) << 8) | 0xff
+	w[1] = at
+	set[Ref, u64[3]](w, 16, buf)
+	return load[string](addr(w))
+}
+
+/// a + b: by their words if both are held in place and fit, else in a's buffer if that has the room, else b if a is
+/// empty, else in place if they fit, else b appended to the buffer reserve gives a, with twice the room needed, so that
+/// a string grown by += takes amortized constant time per append.
+export function concat(a: string, b: string): string {
+	if ((get[u64, string](a, 0) & 0xff) + (get[u64, string](b, 0) & 0xff) <= 15) {
+		return joined(a, b)
+	}
+	const r = room(a)
+	return if (r >= lenAt(addr(b))) extended(a, b, r)
+		else if (lenAt(addr(a)) == 0) b
+		else append(reserve(a, lenAt(addr(b)), true), b)
+}
+
+/// a + b as concat gives it, for a the local that q += b appends to, with l a ref to its room: how many bytes its
+/// buffer has after it (after), or 0 while not known, which the compiler keeps beside the local (src/emit.bob). By it a
+/// short b where 15 bytes fit takes one check of all that concat makes: that a still ends where its buffer is used up
+/// to, which another string of that buffer may have been appended to past.
+export function grown(a: string, b: string, l: Ref): string {
+	const r = get[i64, Ref](l, 0)
+	const bn = get[u8, string](b, 0)
+	if (r >= 15 && bn < 0xff && last(a)) {
+		set[i64, Ref](l, 0, r - (bn as i64))
+		return extended(a, b, r)
+	}
+	const s = concat(a, b)
+	set[i64, Ref](l, 0, after(s))
+	return s
+}
+
+/// a + b, with room after a in its buffer, or none if they fit in place.
+export function append(a: string, b: string): string {
+	const an = lenAt(addr(a))
+	const bn = lenAt(addr(b))
+	const r = room(a)
+	if (r < bn) {
+		let w: u8[15]
+		memcpy(addr(w), bytesAt(addr(a)), an as u64)
+		memcpy(addr(w) + (an as u64), bytesAt(addr(b)), bn as u64)
+		return copy(addr(w), an + bn)
+	}
+	return extended(a, b, r)
+}
+
+/// a + b in place, as both are and fit: b's two words stored after a's bytes, whose unused ones, 0, leave those of the
+/// sum 0 and its ref null; a fourth word takes what the second overhangs.
+function joined(a: string, b: string): string {
+	let w: u64[4]
+	w[0] = get[u64, string](a, 0)
+	w[1] = get[u64, string](a, 8)
+	const an = w[0] & 0xff
+	const bw = get[u64, string](b, 0)
+	store[u64](addr(w) + 1 + an, bw >> 8)
+	store[u64](addr(w) + 8 + an, get[u64, string](b, 8))
+	store[u8](addr(w), (an + (bw & 0xff)) as u8)
+	return load[string](addr(w))
+}
+
+/// a + b in a's buffer, which a ends where it is used up to, with room r for b. A b held in place is copied by its two
+/// words if all 15 bytes fit, which takes no address of it and no call. The sum is a with b's length added to its header,
+/// one add from it, as a loop that grows a string runs no faster than it makes each header from the last.
+function extended(a: string, b: string, r: i64): string {
+	const h = get[u64, string](a, 0) // 0xff and its length: a is long, as it has a buffer
+	const buf = get[Ref, string](a, 16)
+	const at = get[u64, string](a, 8)
+	const end = at + (h >> 8)
+	const to = deref(buf) + end
+	const w = get[u64, string](b, 0)
+	let bn = w & 0xff
+	if (bn < 0xff && r >= 15) {
+		store[u64](to, w >> 8)
+		store[u64](to + 7, get[u64, string](b, 8))
+	} else {
+		bn = lenAt(addr(b)) as u64
+		memcpy(to, bytesAt(addr(b)), bn)
+	}
+	set[u64, Ref](buf, 8, end + bn - 16)
+	let s: u64[3]
+	s[0] = h + (bn << 8)
+	s[1] = at
+	set[Ref, u64[3]](s, 16, buf)
+	return load[string](addr(s))
+}
+
+/// a, with room after it in its buffer for n more bytes unless a and they fit in place: a's own if it has the room,
+/// else a new one, of twice the room needed if twice or a ended its old one, else of just the room, as the compiler
+/// takes for a + b + c, appending b and c to it. A buffer is its capacity, how much is used and the bytes.
+export function reserve(a: string, n: i64, twice: bool): string {
+	const an = lenAt(addr(a))
+	const r = room(a)
+	if (an + n <= 15 || r >= n) {
+		return a
+	}
+	const c = if (twice || r >= 0) 2 * (an + n) + 16 else an + n
+	const buf = strbuf(16 + c)
+	const q = deref(buf)
+	store[i64](q, c)
+	store[i64](q + 8, an)
+	memcpy(q + 16, bytesAt(addr(a)), an as u64) // where they are once allocating may have moved them
+	return shared(buf, 16, an)
+}
+
+/// How many bytes are free after a in its buffer if it ends where that is used up, else -1.
+function room(a: string): i64 {
+	const r = after(a)
+	return if (r >= 0 && last(a)) r else -1
+}
+
+/// How many bytes a's buffer has after a, free or not, or -1 if it has none. Read, as last reads, of a itself, at no
+/// offset from its address, which the optimizer would not see through.
+function after(a: string): i64 {
+	const buf = get[Ref, string](a, 16)
+	return if (deref(buf) == 0) -1
+		else 16 + get[i64, Ref](buf, 0) - get[i64, string](a, 8) - (get[i64, string](a, 0) >> 8)
+}
+
+/// Whether a, which has a buffer, ends where that is used up to, so that the bytes after it are free, which no frozen
+/// buffer is (src/gc.c).
+function last(a: string): bool {
+	return get[u64, string](a, 8) + (get[u64, string](a, 0) >> 8) == 16 + get[u64, Ref](get[Ref, string](a, 16), 8)
+}
+
+/// A buffer as concat's for n bytes, all used, for the caller to put at 16 on. Every long string's buffer is one,
+/// lest concat take the first 16 of its bytes for a capacity and use with room to append in place.
+function full(n: i64): Ref {
+	const buf = strbuf(16 + n)
+	store[i64](deref(buf), n)
+	store[i64](deref(buf) + 8, n)
+	return buf
+}
+
+/// The n > 0 bytes fd has from its start, mapped read-only in a full buffer's pages after its first (src/rt.h); or the
+/// failure of mapping them, < 0.
+export function mapped(fd: i32, n: i64): string | i64 {
+	const at = BOBER_PAGE
+	bober_unallocated(n - n / 1024) // the file's bytes take the heap's addresses, but none of its memory
+	const buf = full(at - 16 + n)
+	const r = bober_io_map(fd, deref(buf) + (at as u64), n as u64)
+	return if (r < 0) r else shared(buf, at as u64, n)
+}
+
+/// a == b: by their words alone, unless one is long and their lengths match, as a short one's unused bytes are 0.
+export function strEq(a: string, b: string): bool {
+	const pa = addr(a)
+	const pb = addr(b)
+	const ha = load[u64](pa)
+	const hb = load[u64](pb)
+	if (ha == hb && load[u64](pa + 8) == load[u64](pb + 8) && load[u64](pa + 16) == load[u64](pb + 16)) {
+		return true
+	}
+	return ((ha & 0xff) == 0xff || (hb & 0xff) == 0xff) && lenAt(pa) == lenAt(pb)
+		&& memcmp(bytesAt(pa), bytesAt(pb), lenAt(pa) as u64) == 0
+}
+
+/// Word i, 0 or 1, of s as a short string holds it, which one of up to 15 bytes is first copied into if long: a longer
+/// one's word 0 has 0xff in byte 0, a short one's its length. What lowering compares with a literal's (src/lower.bob).
+export function strWord(s: string, i: u64): u64 {
+	const p = addr(s)
+	const n = lenAt(p)
+	const w = if (load[u8](p) == 0xff && n <= 15) copy(bytesAt(p), n) else s
+	return load[u64](addr(w) + 8 * i)
+}
+
+/// Below, at or above 0 as a is before, equal to or after b, by code units.
+export function strCompare(a: string, b: string): i32 {
+	const pa = addr(a)
+	const pb = addr(b)
+	const an = lenAt(pa)
+	const bn = lenAt(pb)
+	const c = memcmp(bytesAt(pa), bytesAt(pb), (if (an < bn) an else bn) as u64)
+	return if (c != 0) c else if (an < bn) -1 else if (an > bn) 1 else 0
+}
+
+/// The string of the code unit c.
+export function chr(c: u8): string {
+	let w: u64[3]
+	w[0] = ((c as u64) << 8) | 1
+	return load[string](addr(w))
+}
+
+/// n in decimal.
+export function showUint(n: u64): string {
+	let digits: u8[20]
+	let i = 20
+	let v = n
+	while (i == 20 || v > 0) {
+		i -= 1
+		digits[i] = ((v % 10) as u8) + 0x30
+		v /= 10
+	}
+	return copy(addr(digits) + (i as u64), (20 - i) as i64)
+}
