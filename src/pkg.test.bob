@@ -1,0 +1,101 @@
+import { Package, isLicense, isName, load, nearest } from "./pkg"
+import { CompileError } from "./error"
+import { decode, encode } from "../std/encoding/json"
+
+test "decode a bober.pkg" {
+	const p = decode[Package](`{
+		"name": "@janez/app",
+		"c": {
+			"mbedtls": {
+				"src": "vendor/mbedtls",
+				"sources": ["library/*.c"],
+				"exclude": ["library/net_sockets.c"],
+				"include": ["include"],
+				"private": ["library"],
+				"defines": { "MBEDTLS_CONFIG_FILE": "bober_config.h" }
+			},
+			"llvm": {
+				"src": ["https://example.com/llvm.tar.xz", "q9"],
+				"cmake": { "version": 6, "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } }
+			}
+		}
+	}`)
+	assert p.name == "@janez/app"
+	const [name, mbed] = p.c[0]
+	assert name == "mbedtls" && mbed.src == "vendor/mbedtls" && mbed.exclude == ["library/net_sockets.c"]
+	assert mbed.private == ["library"] && mbed.defines == [["MBEDTLS_CONFIG_FILE", "bober_config.h"]]
+	assert mbed.cmake.version == 0
+	const llvm = p.c[1][1]
+	assert llvm.src == ["https://example.com/llvm.tar.xz", "q9"]
+	assert llvm.cmake.version == 6
+		&& llvm.cmake.fields.length == 1
+		&& llvm.cmake.fields[0][0] == "cacheVariables"
+		&& llvm.cmake.fields[0][1].text == `{ "CMAKE_BUILD_TYPE": "Release" }`
+}
+
+test "load joins a C library's paths onto its directory" {
+	const p = load("std")
+	const mbed = p.c.find(e => e[0] == "mbedtls")![1]
+	assert mbed.src == "vendor/mbedtls" && mbed.include[0] == "vendor/mbedtls/include"
+	assert mbed.private[0] == "vendor/mbedtls/library" && mbed.exclude == ["vendor/mbedtls/library/net_sockets.c"]
+	const bober = load(".")
+	const tpde = bober.c.find(e => e[0] == "tpde")![1]
+	assert tpde.src == "vendor/tpde" && tpde.patches == ["src/backend/tpde/tpde.patch"]
+	assert tpde.toolchain == "src/backend/clang.cmake" && mbed.toolchain == ""
+	const lld = bober.c.find(e => e[0] == "lld-c")![1]
+	assert lld.include == ["src/backend/llvm"] && bober.c[0][1].include == ["build/@bober-lang/bober/llvm/include"]
+	assert bober.c[0][1].src instanceof [string, string]
+	assert nearest("std/tls/tls.h") == "std" && nearest("std") == "." && nearest("a/b.bob", p => null) == null
+}
+
+/// Why the bober.pkg of text in d does not load, or its deps if it does.
+function deps(text: string, d = "a"): string {
+	try {
+		return `${load(d, p => if (p == `${d}/bober.pkg`) text else null).deps}`
+	} catch (e: CompileError) {
+		return e.msg
+	}
+}
+
+test "load checks names and joins a dep's directory onto the package's" {
+	assert isName("@acme/x-1") && !isName("@Acme/x") && !isName("acme/x") && !isName("@/x") && !isName("@a/b/c")
+	assert isName("@acme.com/api") && !isName("@acme/a.b") && !isName("@.a/b") && !isName("@a./b") && !isName("@a..b/c")
+	assert deps(`{"name": "@a/app", "bober": "2026-12-01", "deps": {"@a/api": "../api", "@b/x": ["https://x/1.tgz", "h"]}}`)
+		== `[["@a/api", "api"], ["@b/x", ["https://x/1.tgz", "h"]]]`
+	assert deps(`{"name": "@a/App"}`)
+		== "a/bober.pkg: @a/App is not @namespace/name, of lowercase letters, digits and dashes"
+	assert deps(`{"name": "@a/app", "deps": {"a/b": "b"}}`)
+		== "a/bober.pkg: a/b is not @namespace/name, of lowercase letters, digits and dashes"
+	assert deps(`{"name": "@a/app", "deps": {"@a/app": "."}}`) == "a/bober.pkg: @a/app depends on itself"
+	assert deps(`{"name": "@a/app", "deps": {"@local/x": ["https://x/1.tgz", "h"]}}`)
+		== "a/bober.pkg: @local/x is @local, so a directory"
+	assert deps(`{"name": "@a/app", "deps": {"@local/x": "../x"}}`) == `[["@local/x", "x"]]`
+}
+
+test "load checks and joins devDeps as deps, a name in only one of the two" {
+	const dev = `{"name": "@a/app", "devDeps": {"@a/gen": "../gen", "@b/lint": ["https://x/1.tgz", "h"]}}`
+	assert `${load("a", p => dev).devDeps}` == `[["@a/gen", "gen"], ["@b/lint", ["https://x/1.tgz", "h"]]]`
+	assert deps(`{"name": "@a/app", "devDeps": {"@local/x": ["https://x/1.tgz", "h"]}}`)
+		== "a/bober.pkg: @local/x is @local, so a directory"
+	assert deps(`{"name": "@a/app", "deps": {"@a/x": "x"}, "devDeps": {"@a/x": "x"}}`)
+		== "a/bober.pkg: @a/x is in both deps and devDeps"
+}
+
+test "load checks description, license and keywords" {
+	const p = load("a",
+		path => `{"name": "@a/app", "description": "Fast tar", "license": "MIT", "keywords": ["tar", "gzip-2"]}`)
+	assert p.description == "Fast tar" && p.license == "MIT" && p.keywords == ["tar", "gzip-2"]
+	assert isLicense("MIT") && isLicense("MIT OR Apache-2.0") && isLicense("(MIT OR Apache-2.0) AND Zlib")
+	assert isLicense("GPL-2.0+ WITH Classpath-exception-2.0") && isLicense("LicenseRef-acme")
+	assert ["", "MIT OR", "OR MIT", "MIT Zlib", "(MIT", "MIT)", "(OR MIT)", "MIT/X11", "+", "AND+",
+		"( MIT )"].every(l => !isLicense(l))
+	const x = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" // 50
+	assert [`"${x}${x}${x}${x}x"`, `"a\\nb"`].every(d => deps(`{"name": "@a/app", "description": ${d}}`)
+		== "a/bober.pkg: description is not a line of at most 200 bytes")
+	assert ["MIT/X11", `${x} OR GPL-2.0-only`].every(l => deps(`{"name": "@a/app", "license": "${l}"}`)
+		== `a/bober.pkg: license ${l} is not an SPDX expression of at most 64 bytes`)
+	const keywords = "a/bober.pkg: keywords are at most 5, each of at most 20 lowercase letters, digits and dashes"
+	assert [`["a", "b", "c", "d", "e", "f"]`, `["abcdefghijklmnopqrstu"]`, `["Tar"]`,
+		`[""]`].every(k => deps(`{"name": "@a/app", "keywords": ${k}}`) == keywords)
+	assert deps(`{"name": "@a/app", "tags": ["tar"]}`) == "a/bober.pkg: syntax error at byte 19"
+}

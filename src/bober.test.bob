@@ -1,0 +1,1751 @@
+//! Tests of src/bober.bob's builds into the image, which keeps what it holds across them.
+
+import { endsWith, indexOf, sort, startsWith, unique } from "../std/algo"
+import { fromCString } from "../std/c"
+import { HashMap } from "../std/collections/hashmap"
+import { exists, mkdirAll, open, remove, stat } from "../std/fs"
+import { base } from "../std/fs/path"
+import { os } from "../std/os"
+import * as process from "../std/process"
+import { replace, split } from "../std/string"
+import { Build, Compile, Run, build, compileUnit, format, ignored, machine, monoKept, monoRead, onUnit, programs,
+	reconcile, toolchain, yamlOf } from "./bober"
+import { LLVM } from "./backend/llvm"
+import { decoding, writeUnit } from "./bc/file"
+import { checking } from "./check"
+import { CompileError } from "./error"
+import { Tune, emit } from "./emit"
+import { compilerId, compilerIdOf } from "./lift"
+import { Bytes } from "./link/bytes"
+import { elf } from "./link/elf"
+import { Format, Linker } from "./link/link"
+import { macho } from "./link/macho"
+import { Object } from "./link/object"
+import { lower } from "./lower"
+import { mono } from "./mono"
+import { CLib, dir } from "./pkg"
+import { builtinPath, root } from "./root"
+import { host } from "./target"
+import { getcwd } from "unistd.h"
+
+/// Where the running test builds, a directory of its own, by the number of its TMPDIR, that tests running at once do not
+/// build in each other's, and as deep in the package as the build directory, that "../../" is its root.
+function home(): string { return `build/image-test${base(process.env("TMPDIR")!)}` }
+
+/// The files of the program, main.bob's calling size of n types.
+function files(n: i32): [string, string][] {
+	return [["types.bob", types], ["own.bob", own], ["lib.bob", lib], ["main.bob", program(n)]]
+}
+
+/// The shape (shape) of each unit of home a build made, by name, the last made of it.
+let lastShape = new HashMap[string, string]()
+
+/// The command that runs main, built in home at level, with none given if "", with the files written first; of each unit
+/// of home it makes, its shape kept in lastShape.
+function built(files: [string, string][], level = "-O1", main = "main.bob"): string[] {
+	mkdirAll(home())
+	for (const [name, src] of files) {
+		writeFile(`${home()}/${name}`, src)
+	}
+	const f = new Compile()
+	f.O1 = level == "-O1"
+	f.O2 = level == "-O2"
+	f.release = level == "-release"
+	const was = dir // reconcile's, if it builds as reconcile runs
+	dir = `${home()}/build`
+	const outer = onUnit
+	onUnit = x => {
+		if (startsWith(x.name, home())) {
+			const [marks, rest] = shape(x)
+			lastShape.set(x.name, `${marks}\n${rest}`)
+		}
+		if (outer != null) {
+			outer!(x)
+		}
+	}
+	try {
+		return build(`${home()}/${main}`, false, f, false)
+	} finally {
+		dir = was
+		onUnit = outer
+	}
+}
+
+/// Has reconcile compile by LLVM the modules of the units home's builds left due.
+function reconciled() {
+	dir = `${home()}/build`
+	try {
+		reconcile()
+	} finally {
+		dir = "build"
+	}
+}
+
+/// The objects home's image holds.
+function held(): string[] {
+	const image = open(`${home()}/build/image.so`)
+	const names = new Linker(machine, format, new Bytes(image.map())).objects().map(o => o.copy()) // not the image's, which a later build may write in place
+	image.close()
+	return names
+}
+
+/// Removes home's image, that the next build starts anew rather than as an edit of the last run's.
+function anew() {
+	if (exists(`${home()}/build/image.so`)) {
+		remove(`${home()}/build/image.so`)
+	}
+}
+
+const types = `
+export class P {
+	x = 1
+
+	name(): string { return \`p\${this.x}\` }
+}
+
+export type Which = "a" | "b"
+export const which: Which = "a"
+`
+
+/// A module with a class of its own that it instances lib.bob's Box of.
+const own = `
+import { Box } from "./lib"
+
+class Q { v = 1 }
+
+export function boxed(): i32 { return new Box[Q](new Q()).get().v }
+`
+
+const lib = `
+export class Box[T] {
+	static made = 0
+	v: T
+
+	constructor(v: T) {
+		this.v = v
+		Box[T].made++
+	}
+
+	get(): T { return this.v }
+}
+
+export interface Named { name(): string }
+
+export function show[T extends Named](xs: T[]): string { return xs.map(x => x.name()).join(",") }
+export class Applied[T] {
+	v: T
+
+	constructor(f: (x: T) => T, x: T) { this.v = f(x) }
+}
+
+export function twice[T](f: (x: T) => T, x: T): T { return new Applied[T](y => f(f(y)), x).v }
+export function check[T](x: T, bad: T): T {
+	if (x == bad) {
+		throw "bad"
+	}
+	return x
+}
+interface AB extends "a" | "b" {}
+
+export function isA[T extends AB](v: T): bool { return v == "a" }
+export function described[T](): string { return named(t => \`\${t}\`) }
+export function size[T](): i32 { return 1 }
+
+function named(f: (t: Type) => string): string { return f(i32) }
+`
+
+/// main.bob, which calls size of n types and prints what the rest of lib.bob gives it.
+function program(n: i32): string {
+	let sizes = ""
+	let t = "i32"
+	for (const _ of 1 ... n) {
+		t += "[]"
+		sizes += `	k += size[${t}]()\n`
+	}
+	return `import { Box, check, described, isA, show, size, twice } from "./lib"
+import { P, Which, which } from "./types"
+import { boxed } from "./own"
+
+function main() {
+	let k = 0
+${sizes}	const b = new Box[i32](2)
+	new Box[string]("s").get()
+	let thrown = ""
+	try {
+		check("x", "x")
+	} catch (e: string) {
+		thrown = e
+	}
+	print(\`\${k} \${b.get()} \${Box[i32].made} \${Box[string].made} \${show([new P(), new P()])} \${twice(x => x * 3, 2)} \${boxed()}\`)
+	print(\`\${thrown} \${isA([which].join("") as Which)} \${described[f64]()}\`)
+}
+`
+}
+
+test "with no level a module is compiled by TPDE, once a build finds it unchanged by LLVM in reconcile, at -O2 at once" {
+	const units = () => held().filter(o => indexOf(o, "^O") >= 0)
+	const by = (level: string) => units().every(o => indexOf(o, level) >= 0)
+	const made: string[] = []
+	onUnit = x => {
+		made.push(x.name)
+	}
+	anew()
+	try {
+		built(files(1), "")
+		assert units().length > 0 && by("^O1@")
+		built([], "")
+		assert by("^O1@")
+		assert made.length > 0 && made.every(u => indexOf(u, "^O1@") > 0) // no LLVM in a build
+		reconciled()
+		assert by("^O2@")
+		built([], "")
+		built([["lib.bob", replace(lib, "return f(i32)", "return f(i64)")]], "")
+		assert units().some(o => startsWith(o, `${home()}/lib.bob^`) && indexOf(o, "^O1@") > 0)
+		reconciled() // of no unit due, as the edited one's build made it
+		assert !by("^O2@")
+		built([], "")
+		reconciled()
+		assert by("^O2@")
+		built([], "-O1")
+		assert by("^O1@") // of units apart, not -O2's of the module
+		built([["lib.bob", lib]], "-O2")
+		assert by("^O2@")
+	} finally {
+		onUnit = null
+	}
+}
+
+test "a program's command ends in the version of what it is linked from, which an edit of a module changes" {
+	const main = `import { one } from "./dep"\n\nfunction main() { print(\`\${one()}\`) }\n`
+	const version = (one: string) => {
+		const command = built([["dep.bob", `export function one(): i32 { return ${one} }\n`], ["main.bob", main]])
+		return command[command.length - 1]
+	}
+	const [first, again, edited] = [version("1"), version("1"), version("2")]
+	assert again == first && edited != first
+}
+
+test "programs that share a module, each of other instances of its generic and classes of its interface, built -O1" {
+	const lib = `export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n}\n
+export interface Named { name(): string }\n\nexport function named(x: Named): string { return x.name() }\n`
+	const main = (c: string, t: string, v: string) => `import { Box, named } from "./lib"\n
+class ${c} { name(): string { return "${c}" } }\n
+function main() { print(\`\${new Box[${t}](${v}).v} \${named(new ${c}())}\`) }\n`
+	anew()
+	built([["lib.bob", lib], ["a.bob", main("A", "i32", "1")], ["b.bob", main("B", "string", `"s"`)]], "-O1", "a.bob")
+	built([], "-O1", "b.bob")
+	built([], "-O1", "a.bob")
+	assert asAnew(["a.bob", "b.bob"])
+}
+
+test "programs that share a module each keep their unit of it, though each instances its generic of its own" {
+	const lib = `export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n}\n
+export class Made[T] {\n\tstatic made = 0\n\n\tconstructor() { Made[T].made++ }\n
+	count(): i32 { return Made[T].made }\n}\n
+export function made(): i32 { return new Box[Made[i32]](new Made[i32]()).v.count() }\n
+export interface Rose { v: i32; kids: Rose[] }\n
+export function sum(r: Rose): i32 { return r.v + (if (r.kids.length == 0) 0 else sum(r.kids[0])) }\n`
+	const main = (t: string, v: string) => `import { Box, Made, made, sum } from "./lib"\n
+function main() {
+	new Made[i32]()
+	print(\`\${new Box[${t}](${v}).v} \${made()} \${Made[i32].made} \${sum({ v: 1, kids: [{ v: 2, kids: [] }] })}\`)
+}\n`
+	anew()
+	built([["lib.bob", lib], ["a.bob", main("i32", "1")], ["b.bob", main("string", `"s"`)]], "-O1", "a.bob")
+	const units = held()
+	built([], "-O1", "b.bob")
+	const both = held()
+	assert units.filter(o => both.indexOf(o) < 0) == []
+	built([], "-O1", "a.bob")
+	assert held() == both
+	assert both.filter(o => startsWith(o, `${home()}/lib.bob^`) && indexOf(o, "^G@") > 0).length == 2 // its glue
+}
+
+test "programs of a package, each with a class of a module's interface, link the same units, its one for both" {
+	const lib = `export interface Named { name(): string }\n\nexport function named(x: Named): string { return x.name() }\n`
+	const main = (c: string) => `import { named } from "./lib"\n\nclass ${c} { name(): string { return "${c}" } }\n
+function main() { print(named(new ${c}())) }\n`
+	anew()
+	mkdirAll(`${home()}/pkg`)
+	built([
+		["pkg/bober.pkg", `{ "name": "@test/pkg" }\n`],
+		["pkg/lib.bob", lib],
+		["pkg/a.bob", main("A")],
+		["pkg/b.bob", main("B")]
+	], "-O1", "pkg/a.bob")
+	const units = held()
+	built([], "-O1", "pkg/b.bob")
+	assert held() == units
+}
+
+test "a class changed, a generic of another module instanced of it is compiled anew, monomorphized" {
+	const lib = `export interface HasV { v: i32 }\n\nexport function v[T extends HasV](x: T): i32 { return x.v }\n`
+	const main = (q: string) => `import { v } from "./lib"\n\nclass Q {${q}\n\tv = 1\n}\n
+function main() { print(\`\${v(new Q())}\`) }\n`
+	anew()
+	built([["lib.bob", lib], ["main.bob", main("")]], "-O1")
+	built([["main.bob", main("\n\ty = 5")]], "-O1")
+	assert asAnew()
+}
+
+test "a C library's toolchain file includes its own, of a package found by a rooted path or not" {
+	const c = new CLib()
+	c.toolchain = "/p/tc.cmake"
+	assert indexOf(toolchain(c, "/w"), `include("/p/tc.cmake")`) >= 0
+	c.toolchain = "tc.cmake"
+	assert indexOf(toolchain(c, "/w"), `include("/w/tc.cmake")`) >= 0
+}
+
+test "an option a build would ignore is an error, but -O1 where CI sets it" {
+	const r = new Run()
+	assert ignored(r) == null
+	r.compile.release = true
+	r.compile.O2 = true
+	assert ignored(r) == "-release ignores -O2"
+	r.compile.wasm = true
+	assert ignored(r) == "-wasm ignores -release"
+	const b = new Build()
+	b.args = ["main.bob"]
+	b.compile.baseline = true
+	assert ignored(b) == "a build but -release or -emit-llvm ignores -baseline"
+	b.emitLLVM = true
+	assert ignored(b) == null
+	b.compile.O2 = true
+	assert ignored(b) == "build ignores -O2"
+	b.args = []
+	assert ignored(b) == "build of the package ignores -emit-llvm"
+}
+
+test "-release holds the object LLVM made of each module in the image, and compiles anew only one that changed" {
+	const objects = () => held().filter(o => indexOf(o, "^R@") >= 0)
+	anew()
+	built(files(1), "-release")
+	const fresh = objects()
+	built([], "-release")
+	assert fresh.length > 0 && objects() == fresh
+	built([["lib.bob", replace(lib, "return f(i32)", "return f(i64)")]], "-release")
+	const now = objects()
+	assert now.length == fresh.length && now.some(o => !fresh.includes(o)) && now.some(o => fresh.includes(o))
+	built([])
+	built([], "-release")
+	const after = objects() // the same, in another order after the -O1 link
+	sort(after)
+	sort(now)
+	assert after == now
+}
+
+test "a C file imported by many names is built in a file named by a hash of them, which they would make too long" {
+	const names: string[] = []
+	let c = ""
+	for (const i of 0 ... 11) {
+		names.push(`store_function_named_${i}`)
+		c += `int store_function_named_${i}(void) { return ${i}; }\n`
+	}
+	const main = `import { ${names.join(", ")} } from "./store.c" @Deterministic\n
+function main() { print(\`\${store_function_named_11()}\`) }\n`
+	const was = root
+	root = fromCString(getcwd(0, 0)) // absolute, as run outside the repo, that store.c's relative path is not under it
+	try {
+		built([["store.c", c], ["main.bob", main]])
+	} finally {
+		root = was
+	}
+}
+
+test "a report shows the tests that failed, those that passed counted" {
+	assert yamlOf(`{"a":"ok","b":"x.bob:2:1: trap","c":{"1":"ok","2":{"odd":"no"}}}`)
+		== `b: "x.bob:2:1: trap"\nc:\n  "2":\n    odd: no\n# 1 of 3 tests passed\n`
+	assert yamlOf(`{"a":"ok"}`) == "# 1 of 1 tests passed\n"
+	assert yamlOf(`{"d":{"x.bob":{"a":"ok"}}}`, 2) == "d:\n  x.bob: {}\n# 1 of 1 tests passed\n"
+}
+
+test "programs of two packages, each with a class of a module's interface, keep its unit of each side by side" {
+	const lib = `export interface Named { name(): string }\n\nexport function named(x: Named): string { return x.name() }\n`
+	const main = (c: string) => `import { named } from "../lib"\n\nclass ${c} { name(): string { return "${c}" } }\n
+function main() { print(named(new ${c}())) }\n`
+	anew()
+	mkdirAll(`${home()}/a`)
+	mkdirAll(`${home()}/b`)
+	built([
+		["lib.bob", lib],
+		["a/bober.pkg", `{ "name": "@test/a" }\n`],
+		["a/main.bob", main("A")],
+		["b/bober.pkg", `{ "name": "@test/b" }\n`],
+		["b/main.bob", main("B")]
+	], "-O1", "a/main.bob")
+	built([], "-O1", "b/main.bob")
+	const units = held()
+	built([], "-O1", "a/main.bob")
+	assert held() == units
+	assert units.filter(o => startsWith(o, `${home()}/lib.bob^`) && indexOf(o, "^G@") > 0).length == 2 // its glue
+}
+
+test "a file is known by its time and size once older than a build, else read, as touched, edited or of a later time" {
+	const dep = `${home()}/dep.bob`
+	const one = (n: string) => `export function one(): i32 { return ${n} }\n`
+	const at = (n: string, time: string[]) => {
+		writeFile(dep, one(n))
+		process.run(["touch", ...time, dep])
+		return remade([])
+	}
+	built([
+		["dep.bob", one("1")],
+		["main.bob", `import { one } from "./dep"\n\nfunction main() { print(\`\${one()}\`) }\n`]
+	], "-O1")
+	assert at("1", []) == "" && at("2", []) == "dep.bob"
+	// of the same time and size, which a build started in that tick or before sees, as of one written again in it
+	assert at("3", ["-t", "209901010000"]) == "dep.bob" && at("4", ["-t", "209901010000"]) == "dep.bob"
+}
+
+/// Of a unit, the marks it defines and names, and the rest of it but its bytecode.
+function shape(x: Object): [string, string] {
+	const marks = x.symbols.filter(s => startsWith(s.name, "~")).map(s => `${s.name}${s.section >= 0}`)
+	sort(marks)
+	let rest = ""
+	for (const s of x.sections.filter(s => s.name != "bober_bc")) {
+		rest += `${s.name} ${s.kind} ${s.align} ${s.size} ${s.bytes}\n`
+		for (const f of s.fixups) {
+			rest += `${f.at} ${f.kind} ${x.symbols[f.symbol].name} ${f.addend}\n`
+		}
+	}
+	for (const s of x.symbols.filter(s => !startsWith(s.name, "~"))) {
+		rest += `${s.name} ${s.binding} ${s.section} ${s.value} ${s.size}\n`
+	}
+	return [marks.join(" "), rest]
+}
+
+/// The files of a program of a generic class and function, a class others lay out, an interface whose members grow, a
+/// closure and a const, and a function's doc, each as a choice of v makes it.
+function marked(v: i32[]): [string, string][] {
+	const cs: string[] = []
+	for (const i of 0 ... v[5]) {
+		cs.push(`C${i}`)
+	}
+	const lib = `${["", "\n", "\n\n"][v[0]]}export class Box[T] {
+	v: T
+
+	constructor(v: T) { this.v = v }
+
+	get(): T { ${["return this.v", "const v = this.v\n\t\treturn v"][v[1]]} }
+}
+
+export interface Shape {
+	area(): i32${["", "\n\tsides(): i32"][v[7]]}
+}
+
+export const K = ${v[2] + 2}
+
+${["", "/// Scales x.\n"][v[10]]}export function scale(x: i32): ${["i32", "i64"][v[3]]} { return (x * K) as ${["i32", "i64"][v[3]]} }
+
+export function apply[T](f: (x: T) => T, x: T): T { return f(x) }
+
+export class P {
+	x = 1${["", "\n\ty = 2"][v[4]]}
+}
+
+export interface HasN { n: i32 }
+
+export function nOf(h: HasN): i32 { return h.n }
+
+export function total(ss: Shape[]): i32 {
+	let t = 0
+	for (const s of ss) {
+		t += s.area()
+	}
+	return t
+}
+`
+	let shapes = ""
+	for (const i of 0 ... v[5]) {
+		shapes += `export class C${i} {\n\tarea(): i32 { return ${i + 1} }\n\n\tsides(): i32 { return ${i} }\n}\n`
+	}
+	const other = `import { Box, K, P } from "./m_lib"
+
+export function other(): string { return \`\${new Box[string]("${["o", "p"][v[8]]}").get()}\${new P().x}\${K}\` }
+`
+	const main = `import { Box, P, Shape, apply, nOf, scale, total } from "./m_lib"
+import { ${cs.join(", ")} } from "./m_shapes"
+import { other } from "./m_other"
+
+function main() {
+	const ss: Shape[] = [${cs.map(c => `new ${c}()`).join(", ")}]
+	print(\`\${total(ss)} \${new Box[i32](3).get()} \${new Box[P](new P()).get().x} \${apply(x => x + ${v[6] + 1}, 1)} \${scale(2)} \${other()} \${nOf({ n: 3 })}${["", " ${nOf({ n: 4, m: 1 })}"][v[9]]}\`)
+}
+`
+	return [["m_lib.bob", lib], ["m_shapes.bob", shapes], ["m_other.bob", other], ["m_main.bob", main]]
+}
+
+test "a unit made anew of the marks it defined and named before is the same, after a random small edit" {
+	const v = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+	const choices = [3, 2, 3, 2, 2, 3, 3, 2, 2, 2, 2]
+	let seed: i64 = 7
+	let before: [string, string, string][] = []
+	let same = 0
+	const differ: string[] = []
+	for (const edit of 0 ... 20) {
+		const now: [string, string, string][] = []
+		onUnit = x => {
+			const [marks, rest] = shape(x)
+			now.push([split(x.name, "@")[0], `${marks} ${split(x.name, "@")[1]}`, rest]) // and its version
+		}
+		anew()
+		try {
+			built(marked(v), "-O1", "m_main.bob")
+		} finally {
+			onUnit = null
+		}
+		for (const [m, marks, rest] of now) {
+			for (const u of before.filter(u => u[0] == m && u[1] == marks)) {
+				same++
+				if (rest != u[2]) {
+					differ.push(`${m} after edit ${edit} of ${v}`)
+				}
+			}
+		}
+		before = now
+		seed = (seed * 1103515245 + 12345) % 2147483648
+		const i = edit * 3 % v.length // each in turn, of all
+		v[i] = (v[i] + 1 + ((seed / 65536 % (choices[i] - 1)) as i32)) % choices[i]
+	}
+	assert differ == [] && same > 0
+}
+
+test "a unit kept calls another module's function as edited, though a union that module's functions take grew" {
+	const lib = (k: i32) => `export interface Shape { area(): i32 }\n
+export function area(s: Shape): i32 { return s.area() }\n\nexport function k(): i32 { return ${k} }\n`
+	const main = (c: string) => `import { area } from "./lib"\nimport { kb } from "./b"\n
+class A { area(): i32 { return 1 } }\n${c}
+function main() { print(\`\${area(new A())} \${kb()}\`) }\n`
+	anew()
+	built([
+		["lib.bob", lib(1)],
+		["b.bob", `import { k } from "./lib"\n\nexport function kb(): i32 { return k() }\n`],
+		["main.bob", main("")]
+	], "-O1")
+	const b = "\nclass B { area(): i32 { return 2 } }\n\nfunction b(): i32 { return area(new B()) }\n"
+	built([["lib.bob", lib(2)], ["main.bob", main(b)]], "-O1")
+	assert asAnew()
+}
+
+/// The files of home whose units a build of main, as built does, made, by name, and * if it made others.
+function remade(files: [string, string][], level = "-O1", main = "main.bob"): string {
+	const made: string[] = []
+	onUnit = x => {
+		const name = if (startsWith(x.name, home())) base(split(x.name, "^")[0]) else "*"
+		if (!made.includes(name)) {
+			made.push(name)
+		}
+	}
+	try {
+		built(files, level, main)
+		sort(made)
+		return made.join(" ")
+	} finally {
+		onUnit = null
+	}
+}
+
+test "a unit holding the statics of its generic class's instances is made anew once another module instances it anew" {
+	const lib = "export class Box[T] {\n\tstatic made = 0\n\n\tconstructor() { Box[T].made++ }\n}\n"
+	const main = (c: string) => `import { Box } from "./lib"\n${c}\nfunction main() {
+	new Box[i32]()
+	print(\`\${Box[i32].made}\${${if (c == "") "\"\"" else "b()"}}\`)\n}\n`
+	anew()
+	assert remade([["lib.bob", lib], ["main.bob", main("")]]) == "* lib.bob main.bob"
+	const b = "export function b(): string {\n\tnew Box[string]()\n\tnew Box[string]()\n\treturn `${Box[string].made}`\n}\n"
+	assert remade([["b.bob", `import { Box } from "./lib"\n\n${b}`], ["main.bob", main(`import { b } from "./b"\n`)]])
+		== "b.bob lib.bob main.bob"
+}
+
+test "units copying a generic class's instance, whose method a spread binds, are made anew once that method changed" {
+	const lib = (get: string) => `export class Box[T] {\n\tv: T | null = null\n\n\tget(): T | null { return ${get} }\n}\n`
+	const u = "import { Box } from \"./lib\"\n\nexport function u(): i32 | null { return new Box[i32]().get() }\n"
+	const main = (w: string) => `import { Box } from "./lib"\nimport { u } from "./u"\n
+function main() {${w}\n\tprint(\`\${u()}\`)\n}\n`
+	anew()
+	assert remade([["lib.bob", lib("this.v")], ["u.bob", u], ["main.bob", main("")]]) == "* lib.bob main.bob u.bob"
+	const w = "\n\tconst b = new Box[i32]()\n\tb.v = 2\n\tconst g: { get: () => i32 | null } = { ...b }\n\tprint(\`\${g.get()}\`)"
+	assert remade([["main.bob", main(w)]]) == "main.bob"
+	assert remade([["lib.bob", lib("null")]]) == "lib.bob main.bob u.bob"
+}
+
+test "a unit kept is made anew once the body of a generic it copies changed, not that of a plain function beside it" {
+	const lib = (id: string,
+		k: i32) => `export function id[T](x: T): T { ${id} }\n
+export function k(): i32 { return ${k} }\n`
+	const u = "import { id } from \"./lib\"\n\nexport function u(): i32 { return id(2) }\n"
+	const main = "import { k } from \"./lib\"\nimport { u } from \"./u\"\n\nfunction main() { print(`${u()} ${k()}`) }\n"
+	anew()
+	assert remade([["lib.bob", lib("return x", 1)], ["u.bob", u], ["main.bob", main]]) == "* lib.bob main.bob u.bob"
+	assert remade([["lib.bob", lib("return x", 3)]]) == "lib.bob"
+	assert remade([["lib.bob", lib("const y = x\n\treturn y", 3)]]) == "lib.bob u.bob"
+}
+
+/// Of each object of the program in home's image, its name and the marks it names, in order.
+function units(): string {
+	const image = open(`${home()}/build/image.so`)
+	const bytes = new Bytes(image.map())
+	const all = new Linker(machine, format, bytes)
+	const names = all.objects().map(o => o.copy())
+	for (const n of names) {
+		all.remove(n)
+	}
+	const defined = all.defined("~")
+	sort(defined)
+	const marks = unique(defined)
+	const l = new Linker(machine, format, bytes)
+	const out = names.filter(n => startsWith(n, home())).map(n => `${n}: ${marks.filter(k => l.naming(k).includes(n))}`)
+	image.close()
+	sort(out)
+	return out.join("\n")
+}
+
+/// Whether home's image holds the units a build anew of mains at -O1 holds, built as built does, in turn: by name, which
+/// holds the version of what each was made of, and each it makes again of the shape it was made of before.
+function asAnew(mains = ["main.bob"]): bool {
+	const continued = units()
+	const was = held().map(n => [n, lastShape.get(n) ?? ""] as [string, string])
+	anew()
+	for (const main of mains) {
+		built([], "-O1", main)
+	}
+	return units() == continued && was.every(x => x[1] == "" || x[1] == lastShape.get(x[0]))
+}
+
+test "a build continued after a spread copies a generic class's method, then binds it, holds the units a build anew does" {
+	const lib = "export class Box[T] {\n\tv: T | null = null\n\n\tget(): T | null { return this.v }\n}\n"
+	const u = "import { Box } from \"./lib\"\n\nexport function u(): i32 | null { return new Box[i32]().get() }\n"
+	const main = (w: string) => `import { Box } from "./lib"\nimport { u } from "./u"\n
+function main() {\n\tconst b = new Box[i32]()\n\tb.v = 2${w}\n\tprint(\`\${u()}\`)\n}\n`
+	const copied = "\n\tconst h: { get: () => i32 | null } = { ...b }\n\tprint(`${h.get()}`)"
+	const bound = `${copied}\n\tconst s: { get: () => i32 | null } = b\n\tconst g: { get: () => i32 | null } = { ...s }
+\tprint(\`\${g.get()}\`)`
+	anew()
+	built([["lib.bob", lib], ["u.bob", u], ["main.bob", main("")]], "-O1")
+	for (const w of [copied, bound]) {
+		built([["main.bob", main(w)]], "-O1")
+		assert asAnew()
+	}
+}
+
+test "a build continued, monomorphizing only the modules whose units it makes, makes and holds the units a build anew does" {
+	const lib = (get: string, k: i32) => `export interface Shape { area(): i32 }\n
+export class Box[T] {\n\tstatic made = 0\n\tv: T\n\n\tconstructor(v: T) {\n\t\tthis.v = v\n\t\tBox[T].made++\n\t}\n
+\tget(): T { ${get} }\n}\n\nexport function area(s: Shape): i32 { return s.area() }\n
+export function k(): i32 { return ${k} }\n\nexport interface One { one(): i32 }\n
+export class O { one(): i32 { return 1 } }\n\nexport class Q {\n\tf: One | null = new O()\n\ta = 5\n}\n
+export function q(): Q { return new Q() }\n\nexport function o(): One | null { return new O() }\n
+export function ones(n: i32, x: One | null): i32 { return if (x == null) n else n + x!.one() }\n
+export const two = [1, 1].length\n`
+	const u = (body: string) => `import { Box, Shape, area } from "./lib"\n\nclass U { area(): i32 { return 2 } }\n
+export function u(): string { ${body} }\n`
+	const v = "import { o, ones, q } from \"./lib\"\n\nexport function v(): string { return `${ones(10, o())} ${q().a}` }\n"
+	const main = (w: string, c = "") => `import { Box, area, k, ones, two } from "./lib"\nimport { u } from "./u"\nimport { v } from "./v"\n
+class A { area(): i32 { return 1 } }\n${c}\nfunction main() {${w}\n\tprint(\`\${area(new A())} \${k()} \${u()} \${v()} \${two}\`)\n}\n`
+	const box = "return `${new Box[i32](2).get()}`"
+	const spread = "\n\tconst s: { get: () => string } = new Box[string](\"s\")\n\tconst g: { get: () => string } = { ...s }"
+	const steps: [string, string][][] = [
+		[["lib.bob", lib("return this.v", 1)], ["u.bob", u(box)], ["v.bob", v], ["main.bob", main("")]],
+		[["lib.bob", lib("return this.v", 2)]], // a plain function's body
+		[["lib.bob", lib("const v = this.v\n\t\treturn v", 2)]], // a generic's body, which u copies
+		[["main.bob", main("\n\tprint(`${new Box[string](\"s\").v}`)")]], // statics of an instance lib holds
+		[["u.bob", u("return `${area(new U())} ${new Box[string](\"t\").v}`")]], // a union lib lowers grown
+		[["main.bob", main(`${spread}\n\tprint(g.get())`)]], // a method bound of an instance u holds
+		// a union of one ref a function of lib takes and a field of its class holds, which v passes and reads, grown
+		[["main.bob", main("\n\tprint(`${ones(1, new P())}`)", "\nclass P { one(): i32 { return 2 } }\n")]]
+	]
+	anew()
+	for (const files of steps) {
+		built(files, "-O1")
+		assert (files.length > 1 || monoKept > 0) && asAnew()
+	}
+}
+
+test "a build continued with no level given monomorphizes only the modules whose units it makes, reconcile LLVM's too" {
+	const lib = (k: i32) => `export function k(): i32 { return ${k} }\n`
+	const main = (k: i32) => `import { k } from "./lib"\n\nfunction main() {\n\tprint(\`\${k()} ${k}\`)\n}\n`
+	anew()
+	built([["lib.bob", lib(1)], ["main.bob", main(1)]], "")
+	built([["lib.bob", lib(2)]], "") // of the units of a command before, due, of all but lib
+	assert monoKept > 0
+	reconciled() // monomorphizing those
+	built([["main.bob", main(2)]], "") // of lib, unchanged, due; the others kept
+	assert monoKept > 0
+	built([["lib.bob", lib(3)]], "")
+	assert monoKept > 0
+}
+
+test "a class of builtin/ is laid out with all its fields, though only a module kept sets those the code made reads not" {
+	const main = (f: string) => `import { stat } from "std/fs"\n\nfunction main() {\n\tprint(\`\${stat("${home()}/main.bob").${f}}\`)\n}\n`
+	anew()
+	built([["main.bob", main("isFile")]], "-O1")
+	built([["main.bob", main("isDirectory")]], "-O1")
+	assert monoKept > 0 && asAnew()
+}
+
+test "a build continued after a module whose decls the facts of a unit name was deleted builds" {
+	const main = `import { e } from "./u"\n\nfunction main() { print(\`\${e[i32]()}\`) }\n`
+	anew()
+	built([
+		["extra.bob", "export class E { n = 1 }\n"],
+		["u.bob", "import { E } from \"./extra\"\n\nexport function e[T](): i32 { return new E().n }\n"],
+		["main.bob", main]
+	], "-O1")
+	remove(`${home()}/extra.bob`)
+	built([["u.bob", "class E { n = 2 }\n\nexport function e[T](): i32 { return new E().n }\n"]], "-O1")
+	assert asAnew()
+}
+
+test "a unit kept is made anew once a union of one ref that the functions it calls take and return grew" {
+	const lib = `export interface One { one(): i32 }\n\nexport class O { one(): i32 { return 1 } }\n
+export function o(): One | null { return new O() }\n
+export function ones(n: i32, x: One | null): i32 { return if (x == null) n else n + x!.one() }\n`
+	const v = "import { o, ones } from \"./lib\"\n\nexport function v(): i32 { return ones(10, o()) }\n"
+	const main = (c: string, x: string) => `import { v } from "./v"\n${c}\nfunction main() { print(\`\${v()}${x}\`) }\n`
+	anew()
+	assert remade([["lib.bob", lib], ["v.bob", v], ["main.bob", main("", "")]]) == "* lib.bob main.bob v.bob"
+	const p = "import { ones } from \"./lib\"\n\nclass P { one(): i32 { return 2 } }\n\nconst three = ones(1, new P())\n"
+	assert remade([["main.bob", main(p, " ${three}")]]) == "lib.bob main.bob v.bob"
+}
+
+test "with no level given, a unit made anew as a mark it names is gone is TPDE's, whichever was held" {
+	const lib = (k: i32) => `export function k[T](): i32 { return ${k} }\n`
+	const main = "import { k } from \"./lib\"\n\nfunction main() { print(`${k[i32]()}`) }\n"
+	const mains = () => held().filter(h => startsWith(h, `${home()}/main.bob^`)).map(h => split(h, "^")[2].slice(0, 2))
+	anew()
+	built([["lib.bob", lib(1)], ["main.bob", main]], "")
+	built([], "") // unchanged since the command before: due, then LLVM's
+	reconciled()
+	assert mains() == ["O2"]
+	built([["lib.bob", lib(2)]], "")
+	assert mains() == ["O1"]
+	built([["lib.bob", lib(3)]], "")
+	assert mains() == ["O1"]
+}
+
+/// The files of home a build at -O1, as built does, checked, by name.
+function rechecked(files: [string, string][]): string {
+	const names: string[] = []
+	checking = path => {
+		if (startsWith(path, home())) {
+			names.push(base(path))
+		}
+	}
+	try {
+		built(files, "-O1")
+		sort(names)
+		return names.join(" ")
+	} finally {
+		checking = path => {}
+	}
+}
+
+test "a leaf edited, only it is checked again, and each unit made is as a build anew makes it" {
+	const lib = (k: i32) => `export function k(): i32 { return ${k} }\n\nconst unused${k} = ${k}\n`
+	const mid = "import { k } from \"./lib\"\n\nexport function m(): i32 { return k() + 1 }\n"
+	const main = "import { m } from \"./mid\"\n\nfunction main() { print(`${m()}`) }\n"
+	anew()
+	const first = rechecked([["lib.bob", lib(1)], ["mid.bob", mid], ["main.bob", main]])
+	const whole = (x: Object) => `${shape(x)[0]}\n${shape(x)[1]}`
+	const units = new HashMap[string, string]()
+	onUnit = x => units.set(x.name, whole(x))
+	let edited = ""
+	try {
+		edited = rechecked([["lib.bob", lib(2)]])
+	} finally {
+		onUnit = null
+	}
+	const made = units.size
+	let [same, differ] = [0, 0]
+	onUnit = x => {
+		const u = units.get(x.name)
+		same += if (u != null && u == whole(x)) 1 else 0
+		differ += if (u != null && u != whole(x)) 1 else 0
+	}
+	anew()
+	try {
+		built([], "-O1")
+	} finally {
+		onUnit = null
+	}
+	assert first == "lib.bob main.bob mid.bob" && edited == "lib.bob" && made > 0 && same == made && differ == 0
+}
+
+test "a signature changed, the modules importing it are checked again, of each whose ABI that changed too, and no others" {
+	const lib = (t: string) => `export type Num = ${t}\n\nexport function k(): Num { return 1 }\n`
+	const mid = "import { Num, k } from \"./lib\"\n\nexport function m(): Num { return k() + 1 }\n"
+	const top = "import { m } from \"./mid\"\n\nexport function t(): i64 { return m() + 1 }\n"
+	const solo = "export function s(): i32 { return 5 }\n"
+	const main = "import { t } from \"./top\"\nimport { s } from \"./solo\"\n\nfunction main() { print(`${t()} ${s()}`) }\n"
+	anew()
+	const first = rechecked([
+		["lib.bob", lib("i32")],
+		["mid.bob", mid],
+		["top.bob", top],
+		["solo.bob", solo],
+		["main.bob", main]
+	])
+	const edited = rechecked([["lib.bob", lib("i64")]])
+	assert first == "lib.bob main.bob mid.bob solo.bob top.bob" && edited == "lib.bob mid.bob top.bob"
+}
+
+test "a test file importing a private function is compiled anew once its type changed" {
+	const lib = (t: string, v: string) => `function hidden(): ${t} { return ${v} }\n`
+	const main = "import { hidden } from \"./lib\"\n\nfunction main() { print(`${hidden()}${1}`) }\n"
+	anew()
+	built([["lib.bob", lib("i32", "1")], ["main.test.bob", main]], "-O1", "main.test.bob")
+	built([["lib.bob", lib("string", "\"a\"")]], "-O1", "main.test.bob")
+	assert asAnew(["main.test.bob"])
+}
+
+test "a module embedding a test file's class that embeds a private class of another is compiled anew once that class grew" {
+	const lib = (f: string) => `class Hidden {\n${f}\ta = 1\n}\n\nexport function k(): i32 { return 2 }\n`
+	const w = "import { Hidden } from \"./lib\"\n\nexport class W {\n\th: ...Hidden\n}\n"
+	const mid = "import { W } from \"./w.test.bob\"\n\nexport class M {\n\tw: ...W\n\tb = 7\n}\n"
+	const main = "import { M } from \"./mid\"\n\nfunction main() { print(`${new M().b}`) }\n"
+	anew()
+	built([["lib.bob", lib("")], ["w.test.bob", w], ["mid.bob", mid], ["main.bob", main]], "-O1")
+	built([["lib.bob", lib("\tz = 5\n\ty = 6\n")]], "-O1")
+	assert asAnew()
+}
+
+test "a leaf edited at -O1, no code of a module unchanged is read of its file" {
+	const lib = (k: i32) => `export function k(): i32 { return ${k} }\n\nconst unused${k} = ${k}\n`
+	const mid = "import { k } from \"./lib\"\n\nexport function m(): i32 { return k() + 1 }\n"
+	const main = "import { m } from \"./mid\"\n\nfunction main() { print(`${m()}`) }\n"
+	anew()
+	built([["lib.bob", lib(1)], ["mid.bob", mid], ["main.bob", main]], "-O1")
+	const read: string[] = []
+	decoding = path => {
+		if (startsWith(path, home())) {
+			read.push(base(path))
+		}
+	}
+	try {
+		built([["lib.bob", lib(2)]], "-O1")
+	} finally {
+		decoding = path => {}
+	}
+	assert unique(read) == []
+}
+
+const shapes = (k = 0) => `export interface Sh { n(): i32 }
+
+export function pass(x: Sh): Sh { return x }
+
+export function bind(x: Sh): () => i32 { return x.n }
+
+export function k(): i32 { return ${k} }
+
+export class H {
+	a = 1 as u8
+	s: Sh | null = null
+	b = 2 as u8
+}
+`
+
+const total = `import { H, Sh, bind } from "./lib"
+
+export function total(xs: Sh[]): i32 {
+	let t = 0
+	for (const x of xs) {
+		const h = new H()
+		h.s = x
+		t += h.s!.n() + bind(x)() + h.a + h.b
+	}
+	return t
+}
+`
+
+/// main of k classes of Sh, which totals them, after the imports `head` and with the Sh values `first` before.
+function summed(k: i32, head = "", first = ""): string {
+	let [classes, xs] = ["", first]
+	for (const i of 1 ... k) {
+		classes += `class C${i} { n(): i32 { return ${i} } }\n`
+		xs += `pass(new C${i}()), `
+	}
+	return `import { Sh, k, pass } from "./lib"\nimport { total } from "./total"\n${head}\n${classes}
+function main() {\n\tconst xs: Sh[] = [${xs}]\n\tprint(\`\${total(xs) + k()}\`)\n}\n`
+}
+
+test "a union growing from none to three members is seen by the units that pass it, bind its methods and hold it packed" {
+	const other = "import { o } from \"./other\"\n"
+	anew()
+	built([
+		["lib.bob", shapes()],
+		["total.bob", total],
+		["other.bob", "export function o(): i32 { return 0 }\n"],
+		["main.bob", summed(0, other)]
+	], "-O1")
+	const one = remade([["main.bob", summed(1, other)]])
+	const two = remade([["main.bob", summed(2, other)]])
+	const three = remade([["main.bob", summed(3, other)]])
+	const all = "lib.bob main.bob total.bob" // each lowers Sh, its members changed, other.bob not
+	assert [one, two, three] == [all, all, all]
+}
+
+test "a union shrinks once the module whose cast was its only source of a member is deleted" {
+	anew()
+	const extra = "import { Sh } from \"./lib\"\n\nclass E { n(): i32 { return 7 } }\n\nexport const e: Sh = new E()\n"
+	built([
+		["lib.bob", shapes()],
+		["total.bob", total],
+		["extra.bob", extra],
+		["main.bob", summed(1, "import { e } from \"./extra\"\n", "e, ")]
+	], "-O1")
+	remove(`${home()}/extra.bob`)
+	assert remade([["main.bob", summed(1)]]) == "lib.bob main.bob total.bob"
+}
+
+test "a build continued after a body-only edit makes only the edited module's unit" {
+	anew()
+	built([["lib.bob", shapes(1)], ["total.bob", total], ["main.bob", summed(2)]], "-O1")
+	const out = remade([["lib.bob", shapes(2)]])
+	const kept = monoKept
+	built([], "-O1")
+	const all = monoKept
+	assert out == "lib.bob" && kept == all - 1
+}
+
+test "a unit kept reads a field of a class another holds at its offset, once the union of a field before it grew" {
+	const lib = `export interface I { v(): i32 }
+
+export class A { v(): i32 { return 1 } }
+
+export class D {
+	s: I | null = null
+	k = 7
+}
+
+export class C { d = new D() }
+`
+	const m = "import { C } from \"./lib\"\n\nexport function k(c: C): i32 { return c.d.k }\n"
+	const main = (set: string) => `import { A, C } from "./lib"\nimport { k } from "./m"\n
+function main() {\n\tconst c = new C()\n${set}\tprint(\`\${k(c)} \${c.d.k}\`)\n}\n`
+	anew()
+	built([["lib.bob", lib], ["m.bob", m], ["main.bob", main("")]], "-O1")
+	built([["main.bob", main("\tc.d.s = new A()\n")]], "-O1")
+	assert asAnew()
+}
+
+test "units kept read a field of an object type at its offset, each lowering one that holds it, once a union of it grew" {
+	const lib = `export interface I { v(): i32 }
+
+export class A { v(): i32 { return 1 } }
+
+export type O = { s: I | null, k: i32 }
+export type T = { k: i32 }
+export type U = { s: I | null }
+
+export function make(): O { return { s: null, k: 7 } }
+`
+	const x1 = "import { T } from \"./lib\"\n\nexport function k1(t: T): i32 { return t.k }\n"
+	const x2 = "import { O } from \"./lib\"\n\nexport function k2(o: O): i32 { return o.k }\n"
+	const main = (set: string) => `import { A, make } from "./lib"\nimport { k1 } from "./x1"\nimport { k2 } from "./x2"\n
+function main() {\n\tconst o = make()\n${set}\tprint(\`\${k1(o)} \${k2(o)} \${o.k}\`)\n}\n`
+	anew()
+	built([["lib.bob", lib], ["x1.bob", x1], ["x2.bob", x2], ["main.bob", main("")]], "-O1")
+	built([["main.bob", main("\to.s = new A()\n")]], "-O1")
+	assert asAnew()
+}
+
+test "a program of a package with a file that does not compile keeps the units of the package's other programs" {
+	const main = (lib: string, f: string) => `import { ${f} } from "./${lib}"\n\nfunction main() { print(${f}()) }\n`
+	anew()
+	mkdirAll(`${home()}/broken`)
+	built([
+		["broken/bober.pkg", `{ "name": "@test/broken" }\n`],
+		["broken/lib1.bob", `export function one(): string { return "1" }\n`],
+		["broken/lib2.bob", `export function two(): string { return "2" }\n`],
+		["broken/a.bob", main("lib1", "one")],
+		["broken/b.bob", main("lib2", "two")]
+	], "-O1", "broken/a.bob")
+	built([], "-O1", "broken/b.bob")
+	const lib2 = () => held().filter(o => startsWith(o, `${home()}/broken/lib2.bob^`) && indexOf(o, "^O1@") > 0)
+	const units = lib2()
+	built([["broken/c.bob", "const c: i32 = nope\n"]], "-O1", "broken/a.bob")
+	const kept = lib2()
+	assert units.length == 1 && kept == units
+}
+
+test "a world whose union grew keeps the units of another world holding it as it was" {
+	const cls = "export class C1 { n(): i32 { return 1 } }\n\nexport class C2 { n(): i32 { return 2 } }\n"
+	const main = (xs: string) => `import { Sh, pass } from "./lib"\nimport { C1, C2 } from "./cls"\nimport { total } from "./total"\n
+function main() {\n\tconst xs: Sh[] = [${xs}]\n\tprint(\`\${total(xs)}\`)\n}\n`
+	anew()
+	built([
+		["lib.bob", shapes()],
+		["total.bob", total],
+		["cls.bob", cls],
+		["a.bob", main("pass(new C1())")],
+		["b.bob", main("pass(new C1())")]
+	], "-O1", "a.bob")
+	built([], "-O1", "b.bob")
+	built([["b.bob", main("pass(new C1()), pass(new C2())")]], "-O1", "b.bob")
+	assert remade([], "-O1", "a.bob") == ""
+}
+
+test "units reading fields of an interface holding itself, whose union of a field grew, are as made anew" {
+	const lib = `export interface I { v(): i32 }
+
+export class A { v(): i32 { return 1 } }
+
+export class B { v(): i32 { return 2 } }
+
+export interface T {
+	f: I | null
+	g: i32
+	next: T | null
+}
+
+export class N {
+	f: I | null = null
+	g = 5
+	next: T | null = null
+}
+
+export class H { t: T = new N() }
+`
+	const rf = "import { H } from \"./lib\"\n\nexport function rf(h: H): i32 { return h.t.f?.v() ?? 0 }\n"
+	const rg = "import { H } from \"./lib\"\n\nexport function rg(h: H): i32 { return h.t.g }\n"
+	const main = (set: string) => `import { A, B, H, N } from "./lib"\nimport { rf } from "./rf"\nimport { rg } from "./rg"\n
+function main() {\n\tconst h = new H()\n\th.t.next = new N()\n${set}\tprint(\`\${rf(h)} \${rg(h)} \${h.t.next!.g}\`)\n}\n`
+	const files: [string, string][] = [["lib.bob", lib], ["rf.bob", rf], ["rg.bob", rg], ["main.bob", main("")]]
+	anew()
+	built(files, "-O1")
+	const one = remade([["main.bob", main("\th.t.f = new A()\n")]])
+	const two = remade([["main.bob", main("\th.t.f = new A()\n\th.t.f = new B()\n")]])
+	const all = "lib.bob main.bob rf.bob rg.bob"
+	assert [one, two] == [all, all] && asAnew()
+}
+
+test "two programs of a package, one instancing a generic whose body gains and loses a cast, continued are as made anew" {
+	const gen = (cast: bool) => `import { I } from "./i"\n\nexport function use[T extends I](x: T): i32 {\n${if (cast) "\tconst i: I = x\n\treturn i.v()\n" else "\treturn 0\n"}}\n`
+	const i = "export interface I { v(): i32 }\n\nclass A { v(): i32 { return 1 } }\n\nexport function a(): I { return new A() }\n"
+	const other = "import { use } from \"./gen\"\n\nclass C { v(): i32 { return 30 } }\n\nexport function o(): i32 { return use(new C()) }\n"
+	const main1 = "import { a } from \"./i\"\n\nfunction main() { print(`${a().v()}`) }\n"
+	const main2 = "import { o } from \"./other\"\n\nfunction main() { print(`${o()}`) }\n"
+	mkdirAll(`${home()}/two`)
+	const both = (files: [string, string][]) => [remade(files, "-O1", "two/main1.bob"),
+		remade([], "-O1", "two/main2.bob")]
+	const mains = ["two/main1.bob", "two/main2.bob"]
+	anew()
+	both([
+		["two/bober.pkg", `{ "name": "@test/two" }\n`],
+		["two/gen.bob", gen(false)],
+		["two/i.bob", i],
+		["two/other.bob", other],
+		["two/main1.bob", main1],
+		["two/main2.bob", main2]
+	])
+	const gained = both([["two/gen.bob", gen(true)]])
+	assert asAnew(mains)
+	const lost = both([["two/gen.bob", gen(false)]])
+	assert asAnew(mains)
+	assert [gained, lost]
+		== [["gen.bob i.bob main1.bob other.bob", ""], ["i.bob main1.bob", "gen.bob main2.bob other.bob"]]
+}
+
+test "a program of a package builds while another file of it does not compile, and again after an edit" {
+	const main = "import { one } from \"./lib\"\n\nfunction main() { print(one()) }\n"
+	const lib = (v: string) => `export function one(): string { return "${v}" }\n`
+	anew()
+	mkdirAll(`${home()}/bad`)
+	built([
+		["bad/bober.pkg", `{ "name": "@test/bad" }\n`],
+		["bad/lib.bob", lib("1")],
+		["bad/main.bob", main],
+		["bad/bad.bob", "const c: i32 = nope\n"]
+	], "-O1", "bad/main.bob")
+	assert remade([["bad/lib.bob", lib("2")]], "-O1", "bad/main.bob") == "lib.bob"
+}
+
+test "an importer's unit is kept after a body-only edit of a module it imports, and made anew after a layout or value" {
+	const lib = (field: string, k: i32, one: i32) => `export class P {\n${field}\tx = 1\n}\n\nexport const K = ${k}\n\nexport function f(): i32 { return ${one} }\n`
+	const main = "import { K, P, f } from \"./lib\"\n\nfunction main() { print(`${new P().x + K + f()}`) }\n"
+	anew()
+	built([["lib.bob", lib("", 3, 1)], ["main.bob", main]], "-O1")
+	const body = remade([["lib.bob", lib("", 3, 2)]])
+	const layout = remade([["lib.bob", lib("\tprivate y = 0\n", 3, 2)]])
+	const value = remade([["lib.bob", lib("\tprivate y = 0\n", 4, 2)]])
+	assert [body, layout, value] == ["lib.bob", "lib.bob main.bob", "lib.bob main.bob"]
+}
+
+test "a unit reading a field of an interface held as one class is made anew as that class, or one it embeds, is laid out anew" {
+	const lib = `export interface I { v(): i32 }
+
+export class A { v(): i32 { return 1 } }
+
+export interface T { g: i32 }
+
+export class H {
+	t: T
+
+	constructor(t: T) { this.t = t }
+}
+`
+	const n = (pre: string) => `import { I } from "./lib"
+
+export class W { f: I | null = null }
+
+export class N {
+	w: ...W
+${pre}	g = 5
+}
+`
+	const rg = "import { H } from \"./lib\"\n\nexport function rg(h: H): i32 { return h.t.g }\n"
+	const main = (set: string) => `import { A, H } from "./lib"\nimport { N } from "./n"\nimport { rg } from "./rg"\n
+function main() {\n\tconst n = new N()\n${set}\tprint(\`\${rg(new H(n))}\`)\n}\n`
+	anew()
+	built([["lib.bob", lib], ["n.bob", n("")], ["rg.bob", rg], ["main.bob", main("")]], "-O1")
+	const grown = remade([["main.bob", main("\tn.w.f = new A()\n")]])
+	const laid = remade([["n.bob", n("\ty = 7\n")]])
+	const all = "lib.bob main.bob n.bob rg.bob"
+	assert [grown, laid] == [all, all]
+}
+
+test "a unit reading a field of an interface held as one object type holding itself is made anew as a field's union grew" {
+	const lib = `export interface I { v(): i32 }
+
+export class A { v(): i32 { return 1 } }
+
+export interface T {
+	f: I | null
+	g: i32
+	next: T | null
+}
+
+export type O = { f: I | null, g: i32, next: T | null }
+
+export function make(): O { return { f: null, g: 5, next: null } }
+
+export class H { t: T = make() }
+`
+	const rg = "import { H } from \"./lib\"\n\nexport function rg(h: H): i32 { return h.t.g }\n"
+	const main = (set: string) => `import { A, H, make } from "./lib"\nimport { rg } from "./rg"\n
+function main() {\n\tconst h = new H()\n\tconst o = make()\n${set}\th.t = o\n\tprint(\`\${rg(h)}\`)\n}\n`
+	anew()
+	built([["lib.bob", lib], ["rg.bob", rg], ["main.bob", main("")]], "-O1")
+	const grown = remade([["main.bob", main("\to.f = new A()\n")]])
+	assert grown == "lib.bob main.bob rg.bob"
+}
+
+test "builtin/'s modules, as the image holds their files, are linked from those, not checked again" {
+	const main = (k: i32) => `function main() { print(\`\${[${k}].length}\`) }\n`
+	anew()
+	built([["main.bob", main(1)]], "-O1")
+	const names: string[] = []
+	checking = path => names.push(path)
+	try {
+		built([["main.bob", main(2)]], "-O1")
+	} finally {
+		checking = path => {}
+	}
+	assert !names.includes(builtinPath("array"))
+}
+
+test "an object's unit is named by its file's time and size, which a link reads it for only when they change" {
+	anew()
+	built([["main.bob", "function main() { print(\"hi\") }\n"]], "-O1")
+	const objects = held().filter(o => indexOf(o, ".o@") >= 0)
+	const info = stat(split(objects[0], "@")[0])
+	assert objects.length > 0 && endsWith(objects[0], `@${info.modified}.${info.size}`)
+}
+
+test "an edited module reaching a kept module's class, method and var and a class of builtin/ makes the units a build anew does" {
+	const lib = "export class C {\n\tn: i32\n\n\tconstructor(n: i32) { this.n = n }\n\n\tget(): i32 { return this.n }\n\n\ttwice(): i32 { return 2 * this.n }\n}\n\nexport let count = 3\n\nexport function f(c: C): i32 { return c.get() + count }\n"
+	const main = (w: string) => `import { C, count, f } from "./lib"\n\nfunction main() {\n\tconst c = new C(2)\n\tprint(\`\${f(c)}\`)${w}\n}\n`
+	anew()
+	built([["lib.bob", lib], ["main.bob", main("")]], "-O1")
+	for (const w of ["\n\tprint(`${c.twice()} ${count} ${c.n}`)",
+		"\n\tprint(`${f(new C(c.n + 1))} ${new IoError(\"NotFound\", \"open\", \"x\")}`)"]) {
+		built([["main.bob", main(w)]], "-O1")
+		assert monoKept > 0 && asAnew()
+	}
+}
+
+test "a program copying a generic class's instance of a module it does not import, read through an object type, links that one" {
+	const other = (set: string) => `class Holder[T] {\n\tf: (x: T) => T\n\n\tconstructor(f: (x: T) => T) { ${set} }\n}\n
+export function view(): { f: (x: i32) => i32 } { return new Holder[i32](x => x + 1) }\n`
+	const a = "function main() {\n\tconst p = { x: 1, f: (a: i32): i32 => a }\n\tconst r: { f: (a: i32) => i32 } = p\n\tprint(`${r.f(4)}`)\n}\n"
+	anew()
+	mkdirAll(`${home()}/apart`)
+	built([
+		["apart/bober.pkg", `{ "name": "@test/apart" }\n`],
+		["apart/other.bob", other("this.f = f")],
+		["apart/a.bob", a]
+	], "-O1", "apart/a.bob")
+	assert remade([["apart/other.bob", other("const g = f\n\t\tthis.f = g")]], "-O1", "apart/a.bob")
+		== "a.bob other.bob"
+	assert asAnew(["apart/a.bob"])
+}
+
+/// Of a build at -O1 of files and main, the units of home it made, each as its module, and that of the decl it copies,
+/// and the decl, if any; the build continued as a build anew (asAnew).
+function apart(files: [string, string][], main = "main.bob"): string {
+	const made: string[] = []
+	onUnit = x => {
+		const ps = split(replace(x.name, `${home()}/`, ""), "^")
+		const at = (s: string) => indexOf(s, ":") + 1 // past the world
+		const of = ps.slice(1, ps.length - 1).filter(s => at(s) > 0).map(s => s.slice(at(s), s.length))
+		if (startsWith(x.name, home())) {
+			made.push([ps[0], ...of].join(":"))
+		}
+	}
+	try {
+		built(files, "-O1", main)
+	} finally {
+		onUnit = null
+	}
+	assert asAnew([main])
+	sort(made)
+	return made.join(" ")
+}
+
+test "at -O1 an edit makes anew the units of only the functions and copies it changed, and unlinks those unused" {
+	const lib = (f: string, get: string) => `export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n
+\tget(): T { ${get} }\n}\n\nexport function f(): i32 { return ${f} }\n\nexport function g(): i32 { return 2 }\n`
+	const main = (more: string) => `import { Box, f, g } from "./lib"\n
+function main() {\n\tprint(\`\${f()} \${g()} \${new Box[i32](3).get()}\`)${more}\n}\n`
+	anew()
+	apart([["lib.bob", lib("1", "return this.v")], ["main.bob", main("")]])
+	const body = apart([["lib.bob", lib("5", "return this.v")]])
+	const generic = apart([["lib.bob", lib("5", "const v = this.v\n\t\treturn v")]])
+	const string = apart([["main.bob", main("\n\tprint(new Box[string](\"s\").get())")]])
+	const unused = apart([["main.bob", main("")]])
+	const copied = held().filter(o => indexOf(o, "/main.bob^") >= 0 && indexOf(o, "/lib.bob^") > 0)
+	assert body == "lib.bob lib.bob:f"
+	// main's unit of the copies of the generic decl
+	assert generic == "lib.bob main.bob:lib.bob:Box.get"
+	assert split(string, " ").includes("main.bob:lib.bob:Box.get") && !split(string, " ").includes("lib.bob")
+	// of Box, its constructor and get
+	assert copied.length == 3
+}
+
+test "at -O1 the glue holding a closure reading an interface's field is made anew once the union of it grew" {
+	const g = "export interface HasN { n: i32 }\n\nexport const fOf = (h: HasN): i32 => h.n\n"
+	const main = (more: string) => `import { A } from "./a"\nimport { fOf } from "./g"\n${more}
+function main() {\n\tprint(\`\${fOf(new A())}\`)\n}\n`
+	anew()
+	apart([["g.bob", g], ["a.bob", "export class A { n = 1 }\n"], ["main.bob", main("")]])
+	apart([["main.bob", main("\nclass B {\n\tm = 7\n\tn = 2\n}\n\nconst b = fOf(new B())\n")]])
+}
+
+test "at -O1 the units of an instance, and those naming it, are made anew once a class it is of is laid out anew" {
+	const lib = "export class In[T] {\n\theld: ...T\n\ttail = 9\n\n\ttl(): i32 { return this.tail }\n}\n"
+	const p = (more: string) => `export class Pt {\n${more}\tx = 1\n\ty = 7\n}\n`
+	const main = `import { In } from "./lib"\nimport { Pt } from "./p"\n
+function main() {\n\tconst i = new In[Pt]()\n\tprint(\`\${i.tl()}\`)\n}\n`
+	anew()
+	apart([["lib.bob", lib], ["p.bob", p("")], ["main.bob", main]])
+	apart([["p.bob", p("\tw = 30\n\tz = 18\n")]])
+}
+
+test "at -O1 a special of a function taking a Type is made anew once the class given is laid out anew in another module" {
+	const lib = "export function count(t: Type): i32 { return t.fields.length }\n"
+	const p = (more: string) => `export class P {\n\tx = 1\n${more}}\n`
+	const main = `import { count } from "./lib"\nimport { P } from "./p"\n\nfunction main() {\n\tprint(\`\${count(P)}\`)\n}\n`
+	anew()
+	apart([["lib.bob", lib], ["p.bob", p("")], ["main.bob", main]])
+	apart([["p.bob", p("\ty = 2\n")]])
+}
+
+test "at -O1 a class that implements an interface anew makes anew only the units that use the interface" {
+	const lib = `export interface I { n(): i32 }\n\nexport function f(): i32 { return 1 }\n
+export function h(i: I): i32 { return i.n() }\n`
+	const main = (more: string) => `import { I, f, h } from "./lib"\n\nclass A { n(): i32 { return 3 } }\n${more}
+function main() {\n\tprint(\`\${f()} \${h(new A())}\`)\n}\n`
+	anew()
+	apart([["lib.bob", lib], ["main.bob", main("")]])
+	const grown = apart([["main.bob", main("\nclass B { n(): i32 { return 4 } }\n\nconst b = h(new B())\n")]])
+	// lib's glue, h and the method dispatch of I; main's glue, B, and main, which passes an A as I
+	assert grown == "lib.bob lib.bob:h lib.bob:lib.bob:.n()[I] main.bob main.bob:B main.bob:B.n main.bob:main"
+}
+
+test "at -O1 reordering a module's functions makes anew none of its units of copies" {
+	const lib = "export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n\n\tget(): T { return this.v }\n}\n"
+	const one = "function one(): i32 { return new Box[i32](1).get() }\n"
+	const two = "function two(): string { return new Box[string](\"2\").get() }\n"
+	const main = (fs: string) => `import { Box } from "./lib"\n\n${fs}\nfunction main() {\n\tprint(\`\${one()} \${two()}\`)\n}\n`
+	anew()
+	apart([["lib.bob", lib], ["main.bob", main(`${one}\n${two}`)]])
+	const reordered = apart([["main.bob", main(`${two}\n${one}`)]])
+	assert reordered == "main.bob" // of its glue, which defines where each function is
+}
+
+test "at -O1 a generic's edited body makes anew its units and the copies of it, not its users' glue nor other copies" {
+	const lib = (get: string) => `export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n
+\tget(): T { ${get} }\n}\n\nexport function id[T](v: T): T { return v }\n\nexport function n(): i32 { return new Box[i32](1).get() }\n`
+	const main = `import { Box, id, n } from "./lib"\n
+function main() {\n\tprint(\`\${n()} \${new Box[string]("s").get()} \${id(2)}\`)\n}\n`
+	anew()
+	apart([["lib.bob", lib("return this.v")], ["main.bob", main]])
+	const edited = apart([["lib.bob", lib("const v = this.v\n\t\treturn v")]])
+	assert edited == "lib.bob lib.bob:lib.bob:Box.get main.bob:lib.bob:Box.get"
+}
+
+test "at -O1 a private edit of a module makes anew none of the units of a test file importing it" {
+	const lib = (more: string) => `export function f(): i32 { return g() }\n\nfunction g(): i32 { return 1 }\n${more}`
+	const main = `import { f } from "./lib"\n\nfunction main() {\n\tprint(\`\${f()}\`)\n}\n`
+	anew()
+	apart([["lib.bob", lib("")], ["main.test.bob", main]], "main.test.bob")
+	const edited = apart([["lib.bob", lib("\nconst k = 7\n\nfunction dead(x: string): i32 { return k }\n")]],
+		"main.test.bob")
+	assert edited == "lib.bob lib.bob:dead"
+}
+
+test "at -O1 the copies of a generic of a module main does not import go with that module's glue, also once its body is edited" {
+	const lib = (get: string) => `export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n\n\tget(): T { ${get} }\n}\n`
+	const mid = "import { Box } from \"./lib\"\n\nexport function boxed[T](v: T): T { return new Box[T](v).get() }\n"
+	const main = "import { boxed } from \"./mid\"\n\nfunction main() {\n\tprint(`${boxed(7)}`)\n}\n"
+	anew()
+	apart([["lib.bob", lib("return this.v")], ["mid.bob", mid], ["main.bob", main]])
+	const edited = apart([["lib.bob", lib("const v = this.v\n\t\treturn v")]])
+	assert edited == "lib.bob main.bob:lib.bob:Box.get"
+}
+
+test "at -O1 the units of a class embedding one of a third module by value are made anew once that one grows" {
+	const foo = (more: string) => `export class Foo {\n${more}\ta = 1\n}\n`
+	const bar = `import { Foo } from "./foo"\n\nexport class Bar {\n\tfoo: ...Foo\n\tt = 9\n}\n
+export function mk(): Bar { return new Bar() }\n`
+	const main = `import { mk } from "./bar"\n\nfunction main() {\n\tprint(\`\${mk().t}\`)\n}\n`
+	anew()
+	apart([["foo.bob", foo("")], ["bar.bob", bar], ["main.bob", main]])
+	const grown = apart([["foo.bob", foo("\tz = 4\n\tw = 5\n")]])
+	assert grown == "bar.bob bar.bob:Bar bar.bob:mk foo.bob foo.bob:Foo main.bob:main"
+}
+
+test "at -O1 a new implementer of an interface, in a module its caller does not import, makes its dispatch anew" {
+	const i = "export interface I { n(): i64 }\n\nexport function h(i: I): i64 { return i.n() }\n"
+	const c = (more: string) => `import { h } from "./i"\n${more}`
+	const main = `import { h } from "./i"\nimport { A } from "./a"\nimport { useC } from "./c"\n
+function main() {\n\tprint(\`\${h(new A())} \${useC()}\`)\n}\n`
+	const a = "export class A {\n\tn(): i64 { return 3 }\n}\n"
+	anew()
+	apart([
+		["i.bob", i],
+		["a.bob", a],
+		["c.bob", c("\nexport function useC(): i64 { return 0 }\n")],
+		["main.bob", main]
+	])
+	const grown = apart([["c.bob",
+		c("\nclass C { n(): i64 { return 9 } }\n\nexport function useC(): i64 { return h(new C()) }\n")]])
+	assert grown == "c.bob c.bob:C c.bob:C.n c.bob:useC i.bob i.bob:h i.bob:i.bob:.n()[I] main.bob main.bob:main"
+}
+
+test "at -O1 an interface and its dispatch removed leave no unit of the dispatch" {
+	const lib = "export interface I { n(): i32 }\n\nexport function h(i: I): i32 { return i.n() }\n"
+	const main = (a: string, shown: string) => `import { h } from "./lib"\n\nclass A { ${a} }\n
+function main() {\n\tprint(\`${shown}\`)\n}\n`
+	anew()
+	apart([["lib.bob", lib], ["main.bob", main("n(): i32 { return 3 }", "\${h(new A())}")]])
+	const gone = apart([
+		["lib.bob", "export function h(): i32 { return 5 }\n"],
+		["main.bob", main("m(): i32 { return 4 }", "\${h()} \${new A().m()}")]
+	])
+	assert gone == "lib.bob lib.bob:h main.bob main.bob:A main.bob:A.m main.bob:main" // and none held of I
+}
+
+test "a program reading an interface of a module holding only that, which main does not import, links at -O1 and as is" {
+	const mid = `import { N } from "./lib"\n\nclass B { n(): string { return "b" } }\n
+export function all(): N[] { return [new B()] }\n`
+	anew()
+	apart([
+		["lib.bob", "export interface N { n(): string }\n"],
+		["mid.bob", mid],
+		["main.bob", "import { all } from \"./mid\"\n\nfunction main() {\n\tprint(`${all().map(x => x.n())}`)\n}\n"]
+	])
+	built([], "")
+}
+
+test "at -O1 a module gone leaves none of its units, nor its bytecode's, as a build anew" {
+	anew()
+	apart([
+		["gone.bob", "export function g(): i32 { return 1 }\n"],
+		["main.bob", "import { g } from \"./gone\"\n\nfunction main() {\n\tprint(`${g()}`)\n}\n"]
+	])
+	remove(`${home()}/gone.bob`)
+	apart([["main.bob", "function main() {\n\tprint(\"2\")\n}\n"]])
+}
+
+/// Of package part/ with files written, or removed if "", its programs main.bob and o.bob continued: how many modules
+/// main's read, of which builds anew hold the same units; and how many those read.
+function parted(files: [string, string][]): [i32, i32] {
+	const d = `${home()}/part`
+	mkdirAll(d)
+	writeFile(`${d}/bober.pkg`, `{ "name": "@test/part" }\n`)
+	for (const [name, src] of files) {
+		if (src != "") {
+			writeFile(`${d}/${name}`, src)
+		} else if (exists(`${d}/${name}`)) {
+			remove(`${d}/${name}`)
+		}
+	}
+	built([], "-O1", "part/main.bob")
+	const read = monoRead
+	built([], "-O1", "part/o.bob")
+	const continued = units()
+	anew()
+	built([], "-O1", "part/main.bob")
+	const whole = monoRead
+	built([], "-O1", "part/o.bob")
+	assert units() == continued
+	return [read, whole]
+}
+
+test "a build continued reads but the modules its program needs of its world, and holds the units a build anew does" {
+	const o = "import { one } from \"./lib\"\n\nfunction main() { print(`o${one()}`) }\n"
+	const main = (k: i32) => `import { one } from "./lib"\n\nconst k = ${k}\n\nfunction main() { print(\`\${one()}\`) }\n`
+	anew()
+	parted([["lib.bob", "export function one(): i32 { return 1 }\n"], ["o.bob", o], ["main.bob", main(1)]])
+	const [read, whole] = parted([["main.bob", main(2)]])
+	assert read < whole
+}
+
+test "a build continued of part of its world holds the units a build anew does, of what modules it did not read decide" {
+	const lib = (body: string, get: string) => `export interface Named { name(): string }\n\nexport interface Shape {\n\tname(): string\n\tarea(): i32\n}\n
+export function area(s: Shape): i32 { return s.area() }\n\nexport function twice[T](x: T): T[] { ${body} }\n
+export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n\n\tget(): T { ${get} }\n}\n`
+	const o = `import { Box, Named, Shape, area, twice } from "./lib"\n\nclass Sq {\n\tname(): string { return \"sq\" }\n\tarea(): i32 { return 4 }\n}\n
+export function size(n: Named): i32 { return if (n instanceof Shape) (n as Shape).area() else 0 }\n
+function main() { print(\`\${area(new Sq())} \${twice("o")} \${new Box[string]("b").get()}\`) }\n`
+	const main = (p: string, c = "", w = "", u = "") => `import { Named, area, twice } from "./lib"\n${u}
+class P {\n\tname(): string { return "p" }${p}\n}\n\nclass R { name(): string { return "r" } }\n${c}
+function main() {\n\tconst ns: Named[] = [new P(), new R()]\n\tprint(\`\${ns.map(n => n.name())} \${twice(1)}${w}\`)\n}\n`
+	const steps: [string, string][][] = [
+		[["lib.bob", lib("return [x, x]", "return this.v")], ["o.bob", o], ["main.bob", main("")]],
+		[["main.bob", main("\n\n\tarea(): i32 { return 2 }")]], // a private class fits an interface o casts into
+		[["lib.bob", lib("const y = x\n\t\treturn [y, x]", "const v = this.v\n\t\treturn v")]], // generics' bodies, which o copies
+		[["main.bob",
+			main("", "\nclass Tri {\n\tname(): string { return \"tri\" }\n\tarea(): i32 { return 3 }\n}\n",
+				" ${area(new Tri())}")]], // o dispatches over
+		[
+			["two.bob", "export function two(): i32 { return 2 }\n"], // a file new
+			["main.bob", main("", "", " ${two()}", "import { two } from \"./two\"\n")]
+		],
+		[["two.bob", ""], ["main.bob", main("")]] // a file deleted
+	]
+	anew()
+	for (const files of steps) {
+		parted(files)
+	}
+}
+
+test "a build continued after an exported signature edit, of an importer its program lacks, holds the units a build anew does" {
+	const lib = (more: string) => `export function one(): i32 { return 1 }\n${more}`
+	const o = "import { one } from \"./lib\"\n\nfunction main() { print(`o${one()}`) }\n"
+	const main = "import { one } from \"./lib\"\n\nfunction main() { print(`${one()}`) }\n"
+	anew()
+	parted([["lib.bob", lib("")], ["o.bob", o], ["main.bob", main]])
+	parted([["lib.bob", lib("\nexport function two(): i32 { return 2 }\n")]])
+}
+
+test "a build continued fails as a build anew does once a module its program imports no longer compiles" {
+	const lib = (t: string) => `export function one(): ${t} { return 1 }\n`
+	const mid = "import { one } from \"./lib\"\n\nexport function two(): i32 { return one() + 1 }\n"
+	const main = "import { two } from \"./mid\"\n\nfunction main() { print(`${two()}`) }\n"
+	const failed = () => {
+		try {
+			built([], "-O1", "part/main.bob")
+			return ""
+		} catch (e: CompileError) {
+			return e.msg
+		}
+	}
+	anew()
+	parted([["lib.bob", lib("i32")], ["mid.bob", mid], ["o.bob", main], ["main.bob", main]])
+	writeFile(`${home()}/part/lib.bob`, lib("i64"))
+	const continued = failed()
+	anew()
+	const again = failed()
+	assert continued == again && indexOf(again, "mid.bob") >= 0
+}
+
+test "test files of a world continued in turns, then together, hold the units a build anew does" {
+	const d = `${home()}/part`
+	const f = new Compile()
+	f.O1 = true
+	anew()
+	mkdirAll(d)
+	writeFile(`${d}/bober.pkg`, `{ "name": "@test/part" }\n`)
+	writeFile(`${d}/a.test.bob`, "import { one } from \"./lib\"\n\ntest \"a\" { assert one() == 1 }\n")
+	writeFile(`${d}/b.test.bob`, "import { Box } from \"./lib\"\n\ntest \"b\" { assert new Box[i32](2).get() == 2 }\n")
+	const lib = (k: i32) => `const k = ${k}\n\nexport function one(): i32 { return 1 }\n
+export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n\n\tget(): T { return this.v }\n}\n`
+	const tested = (k: i32, tests: string[]) => {
+		writeFile(`${d}/lib.bob`, lib(k))
+		const command = programs(tests.map(t => `${d}/${t}`), true, f, false)
+		for (const t of tests) {
+			command(`${d}/${t}`)
+		}
+	}
+	dir = `${home()}/build`
+	try {
+		tested(1, ["a.test.bob"])
+		tested(2, ["b.test.bob"])
+		tested(3, ["a.test.bob"])
+		tested(4, ["a.test.bob", "b.test.bob"])
+		const continued = units()
+		anew()
+		tested(4, ["a.test.bob", "b.test.bob"])
+		assert units() == continued
+	} finally {
+		dir = "build"
+	}
+}
+
+test "a build continued after one continued of part of its world reads but the modules its program needs" {
+	const o = "import { one } from \"./lib\"\n\nfunction main() { print(`o${one()}`) }\n"
+	const main = (k: i32) => `import { one } from "./lib"\n\nconst k = ${k}\n\nfunction main() { print(\`\${one()}\`) }\n`
+	anew()
+	const whole = parted([
+		["lib.bob", "export function one(): i32 { return 1 }\n"],
+		["o.bob", o],
+		["main.bob", main(1)]
+	])[1]
+	writeFile(`${home()}/part/main.bob`, main(2))
+	built([], "-O1", "part/main.bob")
+	writeFile(`${home()}/part/main.bob`, main(3))
+	built([], "-O1", "part/main.bob")
+	assert monoRead < whole
+}
+
+test "a build continued, once a module its program lacks no longer compiles, lowers its mains alone as a build anew does" {
+	const lib = (t: string) => `export function one(): ${t} { return 1 }\n`
+	const o = "import { one } from \"./lib\"\n\nconst x: i32 = one()\n\nfunction main() { print(`o${x}`) }\n"
+	const main = "import { one } from \"./lib\"\n\nfunction main() { print(`${one()}`) }\n"
+	anew()
+	parted([["lib.bob", lib("i32")], ["o.bob", o], ["main.bob", main]])
+	writeFile(`${home()}/part/lib.bob`, lib("i64"))
+	built([], "-O1", "part/main.bob")
+	const kept = monoKept
+	anew()
+	built([], "-O1", "part/main.bob")
+	assert kept == monoKept
+}
+
+test "a build continued after an edit of a file embedded or a C header imported holds the units a build anew does" {
+	const lib = "import d from \"./d.txt\" @Embed\nimport { K } from \"./k.h\"\n\nexport function n(): string { return `${d.length} ${K}` }\n"
+	const main = "import { n } from \"./lib\"\n\nfunction main() { print(n()) }\n"
+	const o = "import e from \"./e.txt\" @Embed\n\nfunction main() { print(`o${e.length}`) }\n"
+	anew()
+	parted([
+		["d.txt", "ab"],
+		["k.h", "#define K 1\n"],
+		["e.txt", "a"],
+		["lib.bob", lib],
+		["o.bob", o],
+		["main.bob", main]
+	])
+	for (const files of [[["d.txt", "abc"]], [["k.h", "#define K 2\n"]], [["e.txt", "ab"]]] as [string, string][][]) {
+		parted(files)
+	}
+}
+
+test "a build continued after a body edit of a generic another program copies holds the units a build anew does" {
+	const lib = (s: string) => `export function show[T](x: T): string { return \`${s}\${x}\` }\n\nexport function k(): i32 { return 2 }\n`
+	const main = "import { k } from \"./lib\"\n\nfunction main() { print(`${k()}`) }\n"
+	const o = "import { show } from \"./lib\"\n\nclass Mine { toString(): string { return \"mine\" } }\n\n"
+		+ "function main() { print(`${show(new Mine())} ${show(3)}`) }\n"
+	anew()
+	parted([["lib.bob", lib("<")], ["o.bob", o], ["main.bob", main]])
+	parted([["lib.bob", lib(">")]])
+}
+
+test "a build continued after a class of the module edited is added, changed or removed reads its world once, whole" {
+	const o = "import { one } from \"./lib\"\n\nfunction main() { print(`o${one()}`) }\n"
+	const main = (c: string, k: i32) => `import { one } from "./lib"\n${c}\nfunction main() {\n\tconst k = [${k}]\n\tprint(\`\${one()}\`)\n}\n`
+	anew()
+	parted([["lib.bob", "export function one(): i32 { return 1 }\n"], ["o.bob", o], ["main.bob", main("", 1)]])
+	const steps = [main("\nclass C { x = 1 }\n", 1), main("\nclass C { x = \"a\" }\n", 1),
+		main("\nclass C { x = \"a\" }\n", 2), main("", 2)]
+	const reads = steps.map(m => parted([["main.bob", m]]))
+	assert reads.map(r => if (r[0] == r[1]) "whole" else if (r[0] < r[1]) "part" else "twice")
+		== ["whole", "whole", "part", "whole"]
+}
+
+test "a private edit of a module, of which a test file imports only exports, leaves a build continued in part" {
+	const lib = (more: string) => `export function one(): i32 { return 1 }\n${more}`
+	const t = "import { one } from \"./lib\"\n\ntest \"t\" { assert one() == 1 }\n"
+	const main = "import { one } from \"./lib\"\n\nfunction main() { print(`${one()}`) }\n"
+	anew()
+	parted([["lib.bob", lib("")], ["t.test.bob", t], ["o.bob", main], ["main.bob", main]])
+	const [read, whole] = parted([["lib.bob", lib("\nconst k = 7\n")]])
+	assert read < whole
+}
+
+test "a build continued, of which a union holds a generic class only a module it lacks makes, stays in part" {
+	const s = "export class Stream[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n\n\tsize(): i32 { return 2 }\n}\n"
+	const o = `import { Body } from "./lib"\nimport { Stream } from "./s"\n
+function main() {\n\tconst b: Body = new Stream[string]("s")\n\tprint(\`o\${b.size()}\`)\n}\n`
+	const main = (k: i32) => `import { Body } from "./lib"\n\nclass P { size(): i32 { return 1 } }\n
+function main() {\n\tconst k = [${k}]\n\tconst bs: Body[] = [new P()]\n\tprint(\`\${bs.length}\`)\n}\n`
+	anew()
+	parted([["lib.bob", "export interface Body { size(): i32 }\n"], ["s.bob", s], ["o.bob", o], ["main.bob", main(1)]])
+	const [read, whole] = parted([["main.bob", main(2)]])
+	assert read < whole
+}
+
+test "at -O1 a class cast anew into an interface leaves the units of a function that only passes along a holder of it" {
+	const lib = `export interface I { n(): i32 }\n\nexport class Holder {\n\tk = 5\n\ti: I | null = null\n}\n
+export function k(h: Holder): i32 { return h.k }\n\nexport function pass(h: Holder): i32 { return k(h) }\n`
+	const main = (more: string) => `import { Holder, I, pass } from "./lib"\n\nclass A { n(): i32 { return 1 } }\n${more}
+function main() {\n\tconst h = new Holder()\n\th.i = new A()\n\tprint(\`\${pass(h)}\`)\n}\n`
+	anew()
+	apart([["lib.bob", lib], ["main.bob", main("")]])
+	const grown = apart([["main.bob", main("\nclass B { n(): i32 { return 2 } }\n\nconst b: I = new B()\n")]])
+	// lib's glue and Holder, whose field holds B now; main's glue, B and main: not pass nor k, which only lay out a Holder
+	assert grown == "lib.bob lib.bob:Holder main.bob main.bob:B main.bob:B.n main.bob:main"
+}
+
+test "a class cast into an interface renamed makes anew the units of a module whose facts name it, not of all" {
+	const lib = "export interface I { n(): i32 }\n\nexport class Holder { i: I | null = null }\n"
+	const has = "import { Holder } from \"./lib\"\n\nexport function has(h: Holder): bool { return h.i != null }\n"
+	const main = (c: string) => `import { Holder } from "./lib"\nimport { has } from "./has"\n\nclass ${c} { n(): i32 { return 1 } }\n
+function main() {\n\tconst h = new Holder()\n\th.i = new ${c}()\n\tprint(\`\${has(h)} \${h.i!.n()}\`)\n}\n`
+	anew()
+	built([["lib.bob", lib], ["has.bob", has], ["main.bob", main("A")]], "-O1")
+	built([["main.bob", main("B")]], "-O1")
+	assert monoKept > 0 && asAnew()
+}
+
+test "-release builds a closure in a branch mono folds away, which nothing makes" {
+	const main = `function h(g: (x: i32) => bool): bool { return g(1) }\n
+function f(k: i32): bool { return false && h(x => x == k) }\n\nfunction main() { print(\`\${f(1)}\`) }\n`
+	built([["main.bob", main]], "-release")
+}
+
+test "the cache's modules of a cycle, as builtin/show, std/float and std/string, are linked from their files, not checked" {
+	const main = (k: i32) => `function main() { print(\`\${${k}.5}\`) }\n`
+	anew()
+	built([["main.bob", main(1)]], "-O1")
+	const names: string[] = []
+	checking = path => names.push(base(path))
+	try {
+		built([["main.bob", main(2)]], "-O1")
+	} finally {
+		checking = path => {}
+	}
+	assert names == ["main.bob"]
+}
+
+test "a module's unit compiles alone into the object -O2 makes of it" {
+	const at = `${home()}/unit`
+	mkdirAll(at)
+	const trap: [string, string] = ["trap.bob", "export function at(xs: i32[]): i32 { return xs[1] }\n"]
+	for (const [name, src] of [...files(1), trap]) {
+		writeFile(`${at}/${name}`, src)
+	}
+	const p = lower(["main.bob", "trap.bob"].map(x => `${at}/${x}`))
+	mono(p, p.module(`${at}/main.bob`), true)
+	const paths = ["main.bob", "lib.bob", "own.bob", "types.bob", "trap.bob"].map(x => `${at}/${x}`)
+	const ms = [...paths, builtinPath("equal")].map(path => p.module(path))
+	const units = ms.map(m => writeUnit(p, m, compilerId()))
+	for (const i of 0 ... ms.length - 1) {
+		const b = new LLVM(p.modules[ms[i]].path)
+		emit(p, ms[i], b, { main: -1, tests: false, tune: new Tune() })
+		b.verify()
+		assert compileUnit(units[i]) == b.object()
+	}
+}
+
+test "compile-unit compiles a unit for the target it was lowered for, or another if naming no C but rt.h's functions" {
+	const at = `${home()}/target`
+	mkdirAll(at)
+	writeFile(`${at}/free.bob`, "export function id(xs: i32[]): u64 { return idOf(xs) }\n") // rt.h's bober_id
+	writeFile(`${at}/c.bob`, "import { getpid } from \"unistd.h\"\n\nexport function pid(): i32 { return getpid() }\n")
+	const p = lower(["free.bob", "c.bob"].map(x => `${at}/${x}`))
+	mono(p, p.module(`${at}/free.bob`), true)
+	const bober = "build/bober" // which runs the tests
+	for (const x of ["free", "c"]) {
+		writeFile(`${at}/${x}.unit`, writeUnit(p, p.module(`${at}/${x}.bob`), compilerIdOf(bober)))
+	}
+	const unit = (x: string, target: string) => process.run([bober, "compile-unit", "-target", target,
+		`${at}/${x}.unit`, "-o", `${at}/${x}.o`], `${at}/out`)
+	assert unit("c", "") == 0 && unit("c", host) == 0 // "" for none, so the target it was lowered for
+	for (const [target, format] of [["x86_64-linux", elf], ["arm64-macos", macho]] as [string, Format][]) {
+		assert unit("free", target) == 0
+		assert format.read("free.o", readFile(`${at}/free.o`)!).arch == split(target, "-")[0]
+		if (target != host) {
+			assert unit("c", target) == 1
+			assert readFile(`${at}/out`)
+				== `a unit that names C compiles only for ${host}, which it was lowered for, not ${target}\n`
+		}
+	}
+	// The same lowered for each target, the unit naming no C relabelled as of another, one its name's length, compiles
+	// for that with none, as if lowered for it, which a test cannot: BOBER_TARGET sets the target as bober starts.
+	const arch = split(host, "-")[0]
+	const other = `${arch}-${if (os == "linux") "macos" else "linux"}`
+	const format: Format = if (os == "linux") macho else elf
+	writeFile(`${at}/free.unit`, replace(readFile(`${at}/free.unit`)!, host, other))
+	assert unit("free", "") == 0 && format.read("free.o", readFile(`${at}/free.o`)!).arch == arch
+}
+
+test "reconcile drops LLVM's units of the modules an edit replaced as it compiled them, swapping in the others'" {
+	const fast = () => held().filter(o => indexOf(o, "^O1@") > 0)
+	anew()
+	built(files(1), "")
+	built([], "")
+	const due = fast()
+	let left: string[] = [] // of the units due, those the edit left
+	onUnit = x => {
+		if (startsWith(x.name, `${home()}/lib.bob^`) && indexOf(x.name, "^O2@") > 0) {
+			onUnit = null
+			built([["lib.bob", replace(lib, "return f(i32)", "return f(i64)")]], "")
+			left = fast().filter(u => due.includes(u))
+		}
+	}
+	try {
+		reconciled()
+	} finally {
+		onUnit = null
+	}
+	assert left.length > 0 && left.length < due.length
+	// of those, main's names marks of lib's the edit changed: dropped, the others swapped in still
+	const missed = left.filter(u => !held().includes(replace(u, "^O1@", "^O2@")))
+	assert missed.length == 1 && startsWith(missed[0], `${home()}/main.bob^`)
+	assert fast().some(u => startsWith(u, `${home()}/lib.bob^`))
+	built([], "")
+	reconciled()
+	assert held().filter(o => indexOf(o, "^O") >= 0).every(o => indexOf(o, "^O2@") > 0)
+}
+
+test "reconcile swaps in nothing in an image another compiler stored, which builds continue" {
+	const units = () => held().filter(o => indexOf(o, "^O") >= 0)
+	anew()
+	built(files(1), "")
+	built([], "")
+	const image = open(`${home()}/build/image.so`, "r+")
+	image.writeAt(format.headers + 24, "an other") // the compiler's id after the stamp
+	image.close()
+	reconciled()
+	assert units().every(o => indexOf(o, "^O1@") > 0)
+	built([], "")
+}
+
+test "reconcile does nothing while another holds the build directory's image.reconcile" {
+	anew()
+	built(files(1), "")
+	built([], "")
+	const lock = open(`${home()}/build/image.reconcile`, "w")
+	assert lock.lock(false, false)
+	try {
+		reconciled()
+	} finally {
+		lock.close()
+	}
+	assert held().filter(o => indexOf(o, "^O") >= 0).every(o => indexOf(o, "^O1@") > 0)
+	reconciled()
+	assert held().filter(o => indexOf(o, "^O") >= 0).every(o => indexOf(o, "^O2@") > 0)
+}
+
+test "a text form's member of the wrong type is a compile error where an encoding is instanced of its class" {
+	const main = `import * as encoding from "std/encoding"\nimport { encode } from "std/encoding/json"\n
+class V {\n\ttext(): i32 @encoding.Marshal { return 1 }\n}\n\nfunction main() { print(encode(new V())) }\n`
+	try {
+		built([["main.bob", main]], "-O1")
+		assert false
+	} catch (e: CompileError) {
+		assert indexOf(e.msg, "text of V is () => i32, which does not fit () => string (marshal[V], instanced at") > 0
+	}
+}

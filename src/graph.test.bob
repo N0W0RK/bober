@@ -1,0 +1,132 @@
+import { endsWith } from "../std/algo"
+import { fromCString } from "../std/c"
+import { HashMap } from "../std/collections/hashmap"
+import * as fs from "../std/fs"
+import { join } from "../std/fs/path"
+import * as process from "../std/process"
+import { replace } from "../std/string"
+import { treeHash } from "./cache"
+import { CompileError } from "./error"
+import { graph } from "./graph"
+import { getcwd } from "unistd.h"
+
+/// The directories of packages names in the build of the package in app, of files, each a path and its source, by
+/// bober built, with app's devDeps dev; or why there is no build.
+function dirs(names: string[], files: string[], built = "bober dev", dev: string[] = []): string {
+	const fs = new HashMap[string, string]()
+	for (const i of 0 ... files.length / 2 - 1) {
+		fs.set(files[2 * i], files[2 * i + 1])
+	}
+	try {
+		const g = graph("app", p => fs.get(p), dev, built)
+		return names.map(n => g.get(n) ?? "-").join(" ")
+	} catch (e: CompileError) {
+		return e.msg
+	}
+}
+
+const app = ["app/bober.pkg", `{"name": "@a/app", "bober": "2026-12-01", "deps": {"@a/api": "../api"}}`]
+const api = ["api/bober.pkg", `{"name": "@a/api", "deps": {"@a/lib": "../lib", "@a/app": "../app"}}`]
+const lib = ["lib/bober.pkg", `{"name": "@a/lib"}`]
+
+test "the build holds the packages home depends on, and theirs, each in its directory" {
+	assert dirs(["@a/app", "@a/api", "@a/lib", "@a/x"], [...app, ...api, ...lib]) == "app api lib -"
+	assert dirs([], [...app, "api/bober.pkg", `{"name": "@a/other"}`]) == "api is @a/other, not @a/api"
+	assert dirs([], [...app]) == "api has no bober.pkg"
+	assert dirs([], [...app, "api/bober.pkg", `{"name": "@a/api", "deps": {"@b/x": ["https://x/1.tgz", "h"]}}`])
+		== "https://x/1.tgz: h is not a hash of 64 lowercase hex digits"
+}
+
+test "a package has one directory, home's choice if two list it differently" {
+	const x = ["x/bober.pkg", `{"name": "@a/x", "deps": {"@a/lib": "../lib2"}}`]
+	const two = `{"name": "@a/app", "deps": {"@a/api": "../api", "@a/x": "../x"}}`
+	assert dirs([], ["app/bober.pkg", two, ...api, ...lib, ...x])
+		== "@a/lib is pinned twice: by @a/api (lib) and @a/x (lib2)"
+	const pinned = `{"name": "@a/app", "deps": {"@a/api": "../api", "@a/x": "../x", "@a/lib": "../lib3"}}`
+	assert dirs(["@a/lib"], ["app/bober.pkg", pinned, ...api, ...x, "lib3/bober.pkg", `{"name": "@a/lib"}`]) == "lib3"
+	const dev = `{"name": "@a/app", "deps": {"@a/api": "../api"}, "devDeps": {"@a/x": "../x", "@b/y": ["https://y", "h"]}}`
+	assert dirs(["@a/lib", "@a/x", "@b/y"], ["app/bober.pkg", dev, ...api, ...lib, ...x]) == "lib - -" // neither loaded
+}
+
+test "a package needing a newer bober, or a dependency with a CMake project, is an error" {
+	assert dirs([], [...app, ...api, ...lib], "bober 1234abc 2026-11-30")
+		== "@a/app needs bober from 2026-12-01 or later: bober update"
+	assert dirs(["@a/app"], [...app, ...api, ...lib], "bober 1234abc 2026-12-01") == "app"
+	const cmake = `{"name": "@a/lib", "c": {"z": {"src": ["https://z/1.tgz", "h"], "cmake": {"version": 6}}}}`
+	assert dirs([], [...app, ...api, "lib/bober.pkg", cmake])
+		== "@a/lib: z is a CMake project, which only the main package builds yet"
+}
+
+/// [url, hash] of an archive in t of directory name of t, made of files, each a path and its content.
+function archive(t: string, name: string, files: string[]): [string, string] {
+	for (const i of 0 ... files.length / 2 - 1) {
+		fs.mkdirAll(join(t, name, files[2 * i], ".."))
+		fs.writeFile(join(t, name, files[2 * i]), files[2 * i + 1])
+	}
+	assert process.run(["tar", "-czf", `${t}/${name}.tar.gz`, "-C", t, name]) == 0
+	return [`file://${replace(t, "%", "%25")}/${name}.tar.gz`, treeHash(join(t, name))]
+}
+
+test "a fetched package's directories are in its archive's tree, and it lists no file:// url" {
+	const t = fs.makeTempDir("bober-graph-")
+	const json = (src: [string, string]) => `["${src[0]}", "${src[1]}"]`
+	const lib = archive(t, "lib", ["bober.pkg", `{"name": "@b/lib"}`])
+	const https: [string, string] = ["https://x/lib.tgz", lib[1]] // what home's file:// url pins
+	const api = archive(t, "api",
+		["bober.pkg", `{"name": "@b/api", "deps": {"@b/lib": ${json(https)}, "@b/util": "util"}}`, "util/bober.pkg",
+			`{"name": "@b/util"}`])
+	const up = archive(t, "up",
+		["pkg/bober.pkg", `{"name": "@b/up", "deps": {"@b/util": "../util", "@b/x": "../../x"}}`, "util/bober.pkg",
+			`{"name": "@b/util"}`])
+	const local = archive(t, "local", ["bober.pkg", `{"name": "@b/local", "deps": {"@b/lib": ${json(lib)}}}`])
+	fs.mkdirAll(`${t}/app`)
+	const got = (deps: string) => {
+		fs.writeFile(`${t}/app/bober.pkg`, `{"name": "@a/app", "deps": {${deps}}}`)
+		try {
+			const g = graph(`${t}/app`, p => readFile(p), [], "bober dev", `${t}/cache`)
+			return replace(["@b/api", "@b/util", "@b/lib"].map(n => g.get(n) ?? "-").join(" "), t, "~")
+		} catch (e: CompileError) {
+			return replace(e.msg, t, "~")
+		}
+	}
+	assert got(`"@b/api": ${json(api)}, "@b/lib": ${json(lib)}`)
+		== `~/cache/p/${api[1]} ~/cache/p/${api[1]}/util ~/cache/p/${lib[1]}`
+	assert got(`"@b/up": ["${up[0]}#pkg", "${up[1]}"]`) == `@b/up: @b/x at ~/cache/p/x is outside its archive's tree`
+	assert got(`"@b/local": ${json(local)}`)
+		== "@b/local: @b/lib is at a file:// url, which a fetched package does not list"
+	fs.removeAll(t)
+}
+
+test "run and install of @ns/name build a fetched dep's main.bob as its own root, the program run where bober started" {
+	const t = join(fromCString(getcwd(0, 0)), "build/tool-test") // no % in it, which lld takes for a random character
+	if (fs.exists(t)) {
+		fs.removeAll(t) // of a run that failed
+	}
+	const main = "import { fromCString } from \"std/c\"\nimport { getcwd } from \"unistd.h\"\n\n"
+		+ "function main(): u8 {\n\tprint(fromCString(getcwd(0, 0)))\n\treturn 3\n}\n"
+	const tool = archive(t, "tool", ["bober.pkg", `{"name": "@b/tool"}`, "main.bob", main])
+	fs.mkdirAll(`${t}/home/sub`)
+	fs.writeFile(`${t}/home/bober.pkg`, `{"name": "@b/home", "devDeps": {"@b/tool": ["${tool[0]}", "${tool[1]}"]}}`)
+	fs.mkdirAll(`${t}/far/cache`)
+	assert process.run(["ln", "-s", "far/cache", `${t}/cache`]) == 0 // up from the tool in it is not t
+	const bober = join(t, "../bober") // which runs the tests
+	const run = (command: string) => process.run(["sh", "-c",
+		`cd ${t}/home/sub && BOBER_CACHE=${t}/cache exec ${bober} ${command}`], `${t}/out`)
+	assert run("run -O1 @b/tool") == 3
+	assert endsWith(fs.readFile(`${t}/out`)!, "/home/sub\n")
+	assert run("install @b/tool") == 0 && process.run([`${t}/home/build/bin/tool`], `${t}/out`) == 3
+	fs.removeAll(t)
+}
+
+test "home's devDeps a test file imports join last, as home lists them, moving no package of its deps" {
+	const dev = `{"name": "@a/app", "deps": {"@a/api": "../api"}, "devDeps": {"@a/kit": "../kit", "@a/w": "../w2", `
+		+ `"@a/lib": "../lib2", "@b/y": ["https://y", "h"]}}`
+	const files = ["app/bober.pkg", dev, ...api, ...lib, "kit/bober.pkg",
+		`{"name": "@a/kit", "deps": {"@a/w": "../w"}}`, "w2/bober.pkg",
+		`{"name": "@a/w", "deps": {"@a/kit": "../kit2"}}`]
+	const names = ["@a/kit", "@a/w", "@a/lib", "@b/y"]
+	assert dirs(names, files, "bober dev", ["@a/kit"]) == "kit w2 lib -" // w where home lists it, before a test imports it
+	assert dirs(names, files, "bober dev", ["@a/w", "@a/kit"]) == "kit w2 lib -"
+	assert dirs([], files, "bober dev", ["@a/kit", "@a/lib"])
+		== "@a/lib is pinned twice: by @a/api (lib) and @a/app (lib2)"
+}

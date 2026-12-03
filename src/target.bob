@@ -1,0 +1,13 @@
+//! The OS and CPU bober compiles for: its own, or BOBER_TARGET's, which -target sets; those it runs on are std/os's.
+
+import { Arch, Os, arch as hostArch, os as hostOs } from "../std/os"
+import * as process from "../std/process"
+import { split } from "../std/string"
+
+/// The target BOBER_TARGET names, <arch>-<os> as x86_64-linux, or "" for bober's own.
+export const cross = process.env("BOBER_TARGET") ?? ""
+const named = split(cross, "-")
+export const arch = if (cross == "") hostArch else named[0] as Arch
+export const os = if (cross == "") hostOs else named[1] as Os
+/// The target bober runs on, as BOBER_TARGET names it.
+export const host = `${hostArch}-${hostOs}`
