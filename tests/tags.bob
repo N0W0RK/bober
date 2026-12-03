@@ -1,0 +1,322 @@
+import { HashMap } from "../std/collections/hashmap"
+import { has } from "../std/types"
+
+class Short[S extends string] {}
+class Alias[S extends string, V extends string] {}
+
+class Build @Alias["b", "build"] {
+	target: "debug" | "release" @Alias["rel", "release"] = "debug"
+	jobs: i32 | null @Short["j"]
+	verbose: bool @Short["v" | "V"] @Alias["loud", "verbose"]
+
+	run(): i32 @Short["r"] { return 1 }
+}
+
+function describe[T](v: T): string {
+	let s = ""
+	for (const f of T.fields) {
+		s += `${f.name}:`
+		for (const A of f.tags) {
+			s += ` ${A.name}`
+			for (const a of A.args) {
+				s += `[${a.name}]`
+			}
+		}
+		s += "\n"
+	}
+	for (const A of T.tags) {
+		s += `class: ${A.name}\n`
+	}
+	return s
+}
+
+test "tags are reflected on fields and on the type, with their args" {
+	assert describe(new Build())
+		== `target: Alias["rel", "release"]["rel"]["release"]
+jobs: Short["j"]["j"]
+verbose: Short["V" | "v"]["V" | "v"] Alias["loud", "verbose"]["loud"]["verbose"]
+class: Alias["b", "build"]
+`
+}
+
+type UserId @Distinct = i64
+type Name @Distinct = string
+type Id[T] @Distinct = i64
+
+test "a distinct type has its base's values and operations" {
+	const u: UserId = 5
+	const w = u + 1
+	assert u < w && (w as i64) == 6 && `${w}` == "6"
+	const n: Name = "ann"
+	const both = n + n
+	assert both.length == 6 && (both as string) == "annann"
+	const ids = new HashMap[Name, UserId]()
+	ids.set(n, w)
+	ids.set("bob", 7)
+	assert ids.get(n) == w && ids.get("bob" as Name) == 7
+	const b: Id[Build] = 3
+	assert (b as i64) + 1 == 4
+}
+
+type PostId @Distinct = i64
+type Ids @Distinct = i64[]
+
+function which(x: Name | string): string {
+	return switch (x) {
+		case Name: "name"
+		case string: "string"
+	}
+}
+
+function owner(x: UserId | PostId): string {
+	return switch (x) {
+		case UserId: "user"
+		case PostId: "post"
+	}
+}
+
+function either[T](x: T | string): string { return if (x instanceof string) "string" else T.name }
+function build(x: Id[Build] | Id[Name]): bool { return x instanceof Id[Build] }
+function same(x: Name | string, y: Name | string): bool { return x == y }
+function plain(x: UserId | i64): bool { return x instanceof i64 }
+function listed(x: Ids | string): bool { return x instanceof Ids }
+
+test "a distinct type is its own at run time, which a union tells apart from its base's" {
+	const n: Name = "ann"
+	assert which(n) == "name" && which("ann") == "string"
+	assert owner(5 as UserId) == "user" && owner(5 as PostId) == "post"
+	const u: Name | string = n
+	assert u instanceof Name && `${u}` == "ann" && same(u, n) && !same(u, "ann") && same("ann", "ann")
+	assert either[Name](n) == "Name" && either[Name]("ann") == "string"
+	let caught = ""
+	try {
+		try {
+			throw n
+		} catch (e: string) {
+			caught = "string"
+		}
+	} catch (e: Name) {
+		caught = e as string
+	}
+	assert caught == "ann"
+	const xs: (Name | i64)[] = [n, 1, "bob" as Name]
+	assert xs[0] instanceof Name && xs[1] == 1 && xs[2] == ("bob" as Name)
+	const names = new HashMap[Name, i64]()
+	const strings = new HashMap[string, i64]()
+	names.set(n, 1)
+	strings.set("ann", 2)
+	assert names.get(n) == 1 && strings.get("ann") == 2
+	assert !plain(5 as UserId) && plain(5)
+	const mixed = new HashMap[Name | string, i64]()
+	mixed.set(n, 1)
+	mixed.set("ann", 2)
+	assert mixed.size == 2 && mixed.get(n) == 1 && mixed.get("ann") == 2
+	assert build(3 as Id[Build]) && !build(3 as Id[Name])
+	const ids: Ids | i64[] = [1, 2] as Ids
+	let sum: i64 = 0
+	for (const i of ids as Ids) {
+		sum += i
+	}
+	assert ids instanceof Ids && sum == 3 && `${ids}` == "[1, 2]"
+	const more: Ids = [sum, sum]
+	const lists: Name[] | string[] = [n]
+	assert more[1] == 3 && more.length == 2 && lists instanceof Name[] && `${lists}` == "[\"ann\"]"
+	const spread: i64[] = [0, ...more]
+	const kept: (Name | string)[] = [...[n]]
+	assert listed([1, 2]) && !listed("a") && spread.length == 3 && spread[2] == 3 && kept[0] instanceof Name
+}
+
+function isId[T](x: Id[T] | i64): bool { return x instanceof Id[T] }
+function wrap[T](x: Id[T]): Id[T] | i64 { return x }
+function idName[T](): string { return Id[T].name }
+
+test "a distinct type of a type param is its own at run time, the type of its arg's" {
+	const u = 5 as Id[Build]
+	assert isId[Build](u) && !isId[Build](5 as i64)
+	const w = wrap[Build](u)
+	assert w instanceof Id[Build] && isId[Build](w) && !isId[Name](5 as i64) && idName[Build]() == "Id[Build]"
+}
+
+function kept[K](k: K): bool {
+	const m = new HashMap[K, i64]()
+	m.set(k, 1)
+	return m.get(k) == 1
+}
+
+function isName[T](x: Name | T): bool { return x instanceof Name }
+
+test "a distinct type passes a type param as its own" {
+	const n: Name = "ann"
+	assert kept[Name](n) && isName[i64](n) && !isName[string]("ann")
+}
+
+type Tags[T] @Distinct = T[]
+
+function elemName[T](): string { return T.elem.name }
+function tagsElem[T](): string { return elemName[Tags[T]]() }
+
+test "a distinct type's base keeps its literal type args" {
+	const t: Tags["a"] = ["a"]
+	assert t[0] == "a" && Tags["a"].elem.name == "\"a\"" && elemName[Tags["a"]]() == "\"a\""
+	assert tagsElem["a"]() == "\"a\"" && tagsElem["c"]() == "\"c\""
+}
+
+function made[T](): T {
+	switch (T.kind) {
+		case "string": return "x"
+		case "int": return 1
+		default: throw "none"
+	}
+}
+
+function member[T](name: string): T {
+	for (const M of T.members) {
+		if (M.name == name) {
+			return made[M]()
+		}
+	}
+	throw "none"
+}
+
+test "a value of its base made for a type param is of the distinct type it is bound to" {
+	assert member[Name | null]("Name") instanceof Name && member[UserId | Name]("UserId") instanceof UserId
+	assert member[string | null]("string") instanceof string
+}
+
+test "a distinct type casts into the type its base is stored as" {
+	const t: Tags["a"] = ["a"]
+	const a: "a"[] = ["a"]
+	assert (t as string[])[0] == "a" && (a as string[]).length == 1
+}
+
+type Flag @Distinct = bool
+
+function flagged(x: Flag | bool | null): string {
+	return switch (x) {
+		case Flag: "flag"
+		case bool: "bool"
+		default: "null"
+	}
+}
+
+function negated(f: Flag): Flag { return !f }
+
+test "a distinct type of bool is its own at run time, which a condition takes" {
+	const f: Flag = true
+	const g = negated(f) || false
+	let n = 0
+	let c = f
+	while (c) {
+		n++
+		c = (n < 3) as Flag
+	}
+	assert f && !g && n == 3 && (if (g) 1 else 2) == 2 && `${f} ${g}` == "true false" && f == true && g != f
+	assert flagged(f) == "flag" && flagged(true) == "bool" && flagged(null) == "null" && flagged(g) == "flag"
+	assert flagged(!g) == "flag" && flagged(f || false) == "flag" && flagged(f && 1 < 2) == "bool"
+	const x: Flag | null = if (n > 0) f else null
+	const xs: (Flag | bool)[] = [g, false]
+	assert x != null && x && xs[0] instanceof Flag && !(xs[1] instanceof Flag) && kept[Flag](f) && Flag.name == "Flag"
+}
+
+class Marshal {}
+class Unmarshal {}
+class Bad {}
+
+class Version {
+	major = 0
+	minor = 0
+
+	/// Parses "x.y", its major its length.
+	static parse(s: string): Version throws Bad @Unmarshal {
+		if (s == "") {
+			throw new Bad()
+		}
+		const v = new Version()
+		v.major = s.length
+		return v
+	}
+
+	static zero(): Version { return new Version() }
+	text(): string @Marshal { return `${this.major}.${this.minor}` }
+
+	bumped(n: i32): Version {
+		const v = new Version()
+		v.major = this.major + n
+		return v
+	}
+}
+
+function members[T](): string {
+	let s = ""
+	for (const m of T.statics) {
+		s += `static ${m.name}${if (has(m.tags, Unmarshal)) " @Unmarshal" else ""} ${m.type.kind}\n`
+	}
+	for (const m of T.methods) {
+		s += `${m.name}${if (has(m.tags, Marshal)) " @Marshal" else ""}: ${m.doc}\n`
+	}
+	return s
+}
+
+function decoded[T](s: string): T throws Bad {
+	for (const m of T.statics) {
+		if (has(m.tags, Unmarshal)) {
+			const parse: (s: string) => T throws Bad = T[m.name]
+			return parse(s)
+		}
+	}
+	throw new Bad()
+}
+
+function encoded[T](v: T): string {
+	for (const m of T.methods) {
+		if (has(m.tags, Marshal)) {
+			const text: () => string = v[m.name]
+			return text()
+		}
+	}
+	return ""
+}
+
+function ints[T](v: T): i32 {
+	let n = 0
+	for (const f of T.fields) {
+		if (f.type == i32) {
+			const x: i32 = v[f.name]
+			n += x
+		}
+	}
+	return n
+}
+
+test "a class's statics and methods are reflected, and a member by its name converts to the type wanted" {
+	assert members[Version]() == "static parse @Unmarshal function\nstatic zero function\ntext @Marshal: \nbumped: \n"
+	const v = decoded[Version]("1.2")
+	v.minor = 4
+	assert v.major == 3 && encoded(v) == "3.4" && ints(v) == 7 && members[Bad]() == ""
+	assert decoded[Version]("") throws new Bad()
+}
+
+class Each {
+	kind: "each" = "each"
+
+	each(f: () => void throws Bad): void throws Bad { f() }
+}
+
+function kinds[T](v: T): string {
+	let s = ""
+	for (const f of T.fields) {
+		const k: "each" = v[f.name]
+		s += k
+	}
+	for (const m of T.methods) {
+		const each: (f: () => void throws Bad) => void throws Bad = v[m.name]
+		each(() => {
+			s += "!"
+		})
+	}
+	return s
+}
+
+test "a member by its name converts to its exact type, a literal or one that throws in a param" {
+	assert kinds(new Each()) == "each!"
+}

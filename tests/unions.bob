@@ -1,0 +1,554 @@
+import { addr, sizeOf, zero } from "../builtin/mem"
+
+class Square {
+	side: f64
+
+	constructor(side: f64) { this.side = side }
+}
+
+class Circle {
+	r: f64
+
+	constructor(r: f64) { this.r = r }
+}
+
+class Link {
+	v = 1
+	info = { w: 2 }
+	next: Link | null = null
+}
+
+class Pt {
+	x: i32
+	y: i32
+
+	constructor(x: i32, y: i32) {
+		this.x = x
+		this.y = y
+	}
+}
+
+interface PtOrCircle extends Pt | Circle | null {}
+
+function narrow[T extends PtOrCircle](x: T): Circle | null {
+	return if (x instanceof (Circle | null)) x else new Circle(2.0)
+}
+
+interface HasSide { side: f64 }
+
+type Shape = Square | Circle
+type Ev = { kind: "key", code: i32 } | { kind: "move", x: i32, y: i32 }
+
+interface Leaf {
+	k: "leaf"
+	v: i32
+}
+
+interface Neg {
+	k: "neg"
+	a: Leaf | Neg
+}
+
+interface HasV { v: i32 }
+interface HasW { w: i32 }
+
+function area(s: Shape): f64 {
+	return switch (s) {
+		case Square: s.side * s.side
+		case Circle: 3.0 * s.r * s.r
+	}
+}
+
+function size(v: i32 | string | null): i32 {
+	return switch (v) {
+		case null: -1
+		case string: v.length
+		case i32: v
+	}
+}
+
+/// A literal member is of its base's label.
+function size2(v: "ab" | "c" | i32): i32 {
+	return switch (v) {
+		case string: v.length
+		case i32: v
+	}
+}
+
+function weight(e: Ev): i32 {
+	return switch (e.kind) {
+		case "key": e.code
+		case "move": e.x + e.y
+	}
+}
+
+test "instanceof on primitive members matches the kind exactly" {
+	const text = (v: i32 | string) => v instanceof (string | bool)
+	assert text("one") && !text(1)
+	const narrow = (u: i32 | i64) => u instanceof i32
+	const x: i64 = 5
+	assert narrow(1) && !narrow(x)
+}
+
+test "instanceof on classes and interfaces" {
+	const kinds = (s: Shape) => [s instanceof Circle, s instanceof Square, s instanceof HasSide]
+	assert kinds(new Circle(1.0)) == [true, false, false]
+	assert kinds(new Square(2.0)) == [false, true, true]
+}
+
+interface Sides {
+	side: f64
+	sides: i32
+}
+
+class Hexagon {
+	side = 1.0
+	sides = 6
+}
+
+function sides[T extends HasSide](s: T): i32 { return if (s instanceof Sides) s.sides else (s as Square).side as i32 }
+
+test "instanceof and as of a type param's value take what its constraint holds" {
+	const h: HasSide = new Hexagon()
+	assert sides(h) == 6 && sides(new Hexagon()) == 6 && sides(new Square(4.0)) == 4
+}
+
+function sidesOf(h: Hexagon): i32 {
+	switch (h) {
+		case HasSide: return h.sides
+	}
+	return 0
+}
+
+test "a type label narrows as instanceof does, to the members that fit it" {
+	assert sidesOf(new Hexagon()) == 6
+}
+
+function typeName[T](t: T): string { return T.name }
+
+test "after a test, a binding is of its type where it may be any of it" {
+	const h: HasSide = new Hexagon()
+	if (h instanceof Hexagon) {
+		assert h.sides == 6
+	}
+	assert typeName(h) == "HasSide"
+}
+
+test "a member path is narrowed for its local, not for an earlier one of its name" {
+	{
+		const x: { v: i32 } = { v: 5 }
+		assert x.v == 5
+	}
+	const x: { v: string | null } = { v: "ab" }
+	assert x.v != null && x.v.length == 2
+}
+
+test "switch on type labels" {
+	assert area(new Square(2.0)) == 4.0
+	assert area(new Circle(1.0)) == 3.0
+	assert size(null) == -1
+	assert size("abc") == 3
+	assert size(7) == 7
+	assert size2("ab") == 2 && size2(5) == 5
+}
+
+test "switch on a discriminating field" {
+	assert weight({ kind: "key", code: 4 }) == 4
+	assert weight({ kind: "move", x: 2, y: 3 }) == 5
+}
+
+test "an object literal nested in a tagged union takes the member its tag selects" {
+	const e: Leaf | Neg = { k: "neg", a: { k: "neg", a: { k: "leaf", v: 7 } } }
+	assert e.k == "neg" && e.a.k == "neg" && e.a.a.k == "leaf" && e.a.a.v == 7
+}
+
+interface Num {
+	k: "num"
+	v: i32
+}
+
+interface Var {
+	k: "var"
+	name: string
+}
+
+interface Ret {
+	k: "ret"
+	v: Num | Var | Ret
+}
+
+/// Of a Ret, which no test makes, so that mono holds n.v as Num's, an i32, cast into Num | Var.
+function depth(n: Num | Var | Ret): i32 {
+	return switch (n.k) {
+		case "ret": depth(n.v) + 1
+		default: 0
+	}
+}
+
+test "a case no value reaches compiles, its field read as of the types held" {
+	assert depth({ k: "num", v: 1 }) + depth({ k: "var", name: "a" }) == 0
+}
+
+test "an object literal of a union of interfaces is an object of the one it fits" {
+	const x: HasV | HasW = { v: 3 }
+	assert x instanceof HasV && x.v == 3
+}
+
+type Rect = { corner: Square, area: f64 }
+
+test "an object literal converting to a member of a union keeps its order of fields" {
+	const x: HasV | Rect = { area: 4.0, corner: new Square(2.0) }
+	assert (x as Rect).area == 4.0 && (x as Rect).corner.side == 2.0
+}
+
+test "?? and ??=" {
+	const ns: (i32 | null)[] = [null, 5]
+	ns[0] ??= 7
+	ns[1] ??= 7
+	assert ns == [7, 5]
+	let calls = 0
+	function f(): i32 {
+		calls += 1
+		return 1
+	}
+	assert (ns[1] ?? f()) == 5 && calls == 0 && (ns[0] ?? f()) == 7
+	const k: i64 = 7
+	const a = (if (calls == 0) 3 else null) ?? k
+	const b = ((if (calls == 1) 3 else null) ?? 4) + k
+	assert a + b == 14
+}
+
+test "?. skips the rest of the chain" {
+	const none: Link | null = null
+	assert none?.v == null
+	assert none?.info.w == null
+	const some: Link | null = new Link()
+	assert some?.v == 1
+	assert some?.next?.v == null
+}
+
+test "?.[ and ?.(" {
+	const xs: i32[] | null = null
+	assert xs?.[0] == null
+	const ys: i32[] | null = [7]
+	assert ys?.[0] == 7
+	let calls = 0
+	function bump(): i32 {
+		calls += 1
+		return 1
+	}
+	const f: ((x: i32) => i32) | null = null
+	assert f?.(bump()) == null
+	assert calls == 0
+	const g: ((x: i32) => i32) | null = (x: i32) => x + 1
+	assert g?.(bump()) == 2
+}
+
+test "postfix ! and as unwrap" {
+	const n: i32 | null = 5
+	assert n! == 5
+	const l: Link | null = new Link()
+	assert l!.v == 1
+	const v: i32 | string = 4
+	assert (v as i32) + 1 == 5
+	const s: HasSide | null = new Square(3.0)
+	const o: HasSide | null = { side: 4.0 }
+	assert s!.side + o!.side == 7.0 // checked, as null is no HasSide
+}
+
+test "stores convert to the declared type, not the current kind" {
+	let wide: i64 | null = null
+	wide = 0
+	wide = wide! + 2147483647
+	wide = wide! + 1
+	assert wide! > 0
+	const o: { b: u8 | null } = { b: null }
+	o.b = 255
+	o.b = o.b! + 1
+	assert o.b == 0
+	const xs = new (i64 | null)[](1)
+	xs[0] = 2147483647
+	xs[0] = xs[0]! + 1
+	assert xs[0]! > 0
+	const y: f64 | null = 1.0
+	assert y! / 2.0 == 0.5
+}
+
+test "a union converts to a type each member fits" {
+	const u: i32 | i64 = 5 as i32
+	const w: i64 = u
+	assert w == 5
+}
+
+interface IntOrString extends i32 | string {}
+
+function held[T extends IntOrString](v: T): i64 | string { return v }
+
+test "a type param's number converts to a union of a wider one" {
+	const w = held[i32](3)
+	assert w instanceof i64 && w == 3
+}
+
+function next[T extends IntOrString](v: T): string { return if (v instanceof i32) `${v + 1}` else v }
+
+test "a type set's param not of a type is the one member left" {
+	assert next(1) == "2" && next("a") == "a"
+}
+
+class Short { f(a: i32): i32 { return a * 100 } }
+class Long { f(a: i64, b: i32 = 10): i64 { return a + b } }
+
+test "a union of functions, or of methods, is called as the function each fits" {
+	const h: ((a: i32) => i32) | ((a: i32, b: i32 = 3) => i32) = (a: i32, b: i32 = 3): i32 => a + b
+	const ms: (Short | Long)[] = [new Short(), new Long()]
+	const u: ((x: i32) => i32) | ((s: string) => string) = (x: i32): i32 => x * 2
+	assert h(4) == 7 && ms.map(m => m.f(2) as i64) == [200, 12] && (u as ((x: i32) => i32))(5) == 10
+}
+
+test "a type refers to itself through a class, not an alias" {
+	class List {
+		v = 0
+		next: List | null = null
+	}
+	const l = new List()
+	l.next = new List()
+	l.next.v = 2
+	assert l.next.v == 2 && l.next.next == null
+}
+
+test "a literal union reflects its members and their values" {
+	type Mode = "fast" | "safe"
+	let s = ""
+	for (const m of Mode.members) {
+		s += m.value
+	}
+	assert s == "fastsafe" || s == "safefast" // in the canonical order, unspecified (4.9)
+}
+
+test "a union of int literals tests and shows its value" {
+	const Lo: u8 = 19
+	const Hi: u8 = 20
+	type Level = Lo | Hi
+	function show(l: Level): string { return `${l} ${l instanceof Lo}` }
+	assert show(Hi) == "20 false" && show(Lo) == "19 true"
+}
+
+test "a field of a literal type reflects as that literal" {
+	class Add { kind: "add" = "add" }
+	const f = Add.fields[0]
+	assert f.type.kind == "literal" && f.type.value == "add" && new Add().kind == "add"
+}
+
+test "a union is packed: its refs in one word, its tag in that word's top byte, else appended" {
+	if (targetOs() == "wasm") {
+		return // of the native layout
+	}
+	assert sizeOf[i32[] | null]() == 8 // null is the zero ref
+	assert sizeOf[Square | Circle]() == 8
+	assert sizeOf[i32 | i32[]]() == 8 // the tag in the top byte of the ref
+	assert sizeOf[string | null]() == 24 // in that of a string's ref
+	assert sizeOf[f64 | string | null]() == 24
+	assert sizeOf[string | Square]() == 24 // Square in the string's ref
+	assert sizeOf[i32 | null]() == 8
+	assert sizeOf[i64 | i32[]]() == 16
+	assert sizeOf[bool | null]() == 2
+	assert sizeOf[i8 | i16]() == 4
+	assert sizeOf[i32 | i32[2]]() == 24 // as a union of any type
+}
+
+/// Its v held where a type param decides its layout, as src/type.c packs it then.
+class Held[T] {
+	v: T
+
+	constructor(v: T) { this.v = v }
+
+	swap(v: T): T {
+		const w = this.v
+		this.v = v
+		return w
+	}
+}
+
+test "a field of what a union's members hold at other types is read by name" {
+	const hs: (Held[Square] | Held[HasSide])[] = [new Held(new Square(2.0)), new Held[HasSide]({ side: 3.0 })]
+	const sides = hs[0].v.side + hs[1].v.side
+	assert sides == 5.0
+}
+
+/// Its v of a union whose members' hashes put the string first, so its zero is a string's.
+class Item {
+	v: string | Item
+
+	constructor(v: string | Item) { this.v = v }
+}
+
+test "packed unions hold their members in fields and elements" {
+	const o: { a: i32 | i32[], s: string | null, w: i64 | string } = { a: 1, s: null, w: 2 }
+	assert o.a == 1 && o.s == null && o.w == 2
+	o.a = [3, 4]
+	o.s = "a string longer than fifteen bytes"
+	o.w = "short"
+	assert (o.a as i32[])[1] == 4 && o.s == "a string longer than fifteen bytes" && o.w == "short"
+	const p: { c: string | Square, f: i64 | Square } = { c: new Square(3.0), f: 4 }
+	assert (p.c as Square).side == 3.0 && p.f == 4
+	p.c = "a string longer than fifteen bytes"
+	p.f = new Square(5.0)
+	assert p.c == "a string longer than fifteen bytes" && (p.f as Square).side == 5.0
+	const h = new Held[string | Square](new Square(3.0))
+	assert (h.swap("a string longer than fifteen bytes") as Square).side == 3.0
+	assert h.v == "a string longer than fifteen bytes"
+	const k = new Held[i64 | Square](4)
+	assert k.swap(new Square(5.0)) == 4 && (k.v as Square).side == 5.0
+	assert (new Item(new Item("a")).v as Item).v == "a" && new Held[string | Item]("b").v == "b"
+	const xs: (string | i32[] | null)[] = []
+	for (const i of 0 ... 9999) {
+		xs.push(if (i % 3 == 0) null else if (i % 3 == 1) `string ${i} that is long` else [i])
+	}
+	for (const i of 0 ... 9999) {
+		const x = xs[i]
+		assert if (i % 3 == 0) x == null else if (i % 3 == 1) x == `string ${i} that is long` else (x as i32[])[0] == i
+	}
+}
+
+test "a packed union's number is not taken for a ref" {
+	if (targetOs() == "wasm") {
+		return // of the native layout
+	}
+	const squares: Square[] = []
+	const xs: (i64 | Square)[] = []
+	const was: i64[] = []
+	for (const i of 0 ... 99) {
+		squares.push(new Square(1.0))
+		was.push(addr(squares[i]) as i64)
+		xs.push(was[i])
+	}
+	for (const i of 0 ... 1999999) {
+		squares[i % 100] = new Square(2.0) // until a collection moves them
+	}
+	for (const i of 0 ... 99) {
+		assert xs[i] == was[i]
+	}
+}
+
+test "a union of null and one class is spread, and cast to that of another" {
+	const ps = [new Pt(1, 2)]
+	const qs: (Pt | null)[] = [null, ...ps]
+	assert qs[0] == null && qs[1]!.y == 2
+	const a: { p: Pt | null, k: i32 } = { p: new Pt(3, 4), k: 5 }
+	const b: { p: Pt | null, k: i32 } = { ...a }
+	assert b.p!.x == 3 && b.k == 5
+	const p: Pt | null = ps[0]
+	const c: Circle | null = null
+	assert narrow[Pt | null](p)!.r == 2.0 && narrow[Circle | null](c) == null
+}
+
+test "a function into a union of a function of fewer params is converted to it, as is a union's member" {
+	type Wide = ((a: i32, b: i32 = 2) => i32) | string | null
+	type Narrow = ((a: i32) => i32) | string | null
+	function fewer(w: Wide): Narrow { return w }
+	function thin(f: ((a: i32, b: i32 = 1) => i32) | null): ((a: i32) => i32) | null { return f }
+	const h: ((a: i32) => i32) | null = (a: i32, b: i32 = 3) => a - b
+	const n = fewer((a: i32, b: i32 = 2) => a * b)
+	assert thin((a: i32, b: i32 = 1) => a + b)!(2) == 3
+		&& (n as ((a: i32) => i32))(3) == 6
+		&& fewer("s") == "s"
+		&& fewer(null) == null
+		&& h!(5) == 2
+}
+
+const idle: i32 = 0
+const busy: i32 = 1
+
+type Status = idle | busy
+
+/// The name of the literal of T, a union of them, whose value v is.
+function nameOf[T](v: T): string {
+	for (const M of T.members) {
+		if (v == M.value) {
+			return M.name
+		}
+	}
+	return ""
+}
+
+/// The literal of T, a union of them, whose value is x, else null.
+function literalOf[T](x: i64): T | null {
+	for (const M of T.members) {
+		if (x == (M as Type).value) {
+			return M.value
+		}
+	}
+	return null
+}
+
+/// The value of the last member of T, a union of literals, as held in a variable of that member's type.
+function last[T](): T {
+	let r = zero[T]()
+	for (const M of T.members) {
+		const x: M = M.value
+		r = x
+	}
+	return r
+}
+
+test "an integer literal's value is an i64, which cast to the literal's type is the literal" {
+	const s: Status | null = busy
+	assert nameOf[Status](busy) == "1" && nameOf[Status | null](s) == "1"
+	assert Status.members.every(m => m.value instanceof i64)
+	const a = literalOf[Status](1)
+	const b = literalOf[Status | null](1)
+	const c = last[Status]()
+	assert `${a}` == "1"
+		&& a instanceof busy
+		&& `${b}` == "1"
+		&& b instanceof busy
+		&& `${c}` == "1"
+		&& c instanceof busy
+}
+
+test "an untyped integer constant fits a literal type of its value" {
+	const Off = 0
+	const On = 1
+	type Status = Off | On
+	const End: u8 = 0
+	const Block: u8 = 2
+	type Op = End | Block
+	function name(s: Status): string {
+		return switch (s) {
+			case 0: "off"
+			default: "on"
+		}
+	}
+	const a: Status = 1
+	const b: Status = Off
+	const c: Op = 2
+	const ops: Op[] = [0, 2]
+	assert a == On && b == 0 && c == Block && ops[1] == Block && name(0) == "off" && name(1) == "on"
+}
+
+class Http {
+	static readonly OK: i32 = 200
+	static readonly NotFound: i32 = 404
+}
+
+function reason(c: Http.OK | Http.NotFound): string {
+	switch (c) {
+		case Http.OK: return "OK"
+		case 404: return "Not Found"
+	}
+}
+
+test "a switch statement whose labels name each literal of its subject's type ends through a case" {
+	assert reason(200) == "OK" && reason(Http.NotFound) == "Not Found"
+}
+
+function known(c: i32 | string): string {
+	if (c == Http.OK || c == Http.NotFound) {
+		return reason(c)
+	}
+	return if (c != "teapot") "?" else c
+}
+
+test "== of a literal narrows to it, || to either" {
+	assert known(200) == "OK" && known(404) == "Not Found" && known(418) == "?" && known("teapot") == "teapot"
+}

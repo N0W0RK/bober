@@ -1,0 +1,354 @@
+test "literals, shorthand and nesting" {
+	const x = 3
+	const p = { x, y: 4, inner: { v: [1, 2] } }
+	assert p.x + p.y == 7
+	assert p.inner.v[1] == 2
+}
+
+test "a literal of untyped constants keeps the members its type lacks, as one of typed values does" {
+	const e: {} = { kind: 4 }
+	const r: Rose | null = { v: 1, kids: [], kind: 4 }
+	const o: { v: i64 } = { v: 2, kind: 4 }
+	assert r!.v + o.v == 3 && `${e}` == "{}"
+}
+
+test "fields are shared through references" {
+	const p = { x: 1 }
+	const q = p
+	q.x = 5
+	assert p.x == 5
+	assert p == { x: 5 }
+}
+
+test "spread copies fields" {
+	const p = { x: 1, y: 2 }
+	const q = { ...p, z: 3 }
+	assert q.x == 1 && q.y == 2 && q.z == 3
+	q.x = 9
+	assert p.x == 1
+}
+
+test "a part after a spread sets the field the spread gave, as of its type" {
+	const p = { x: 1, f: (a: i32): i32 => a }
+	const q = { ...p, f: (a: i32, b: i32 = 2): i32 => a * b }
+	const r: { f: (a: i32) => i32 } = q
+	assert q.f(3) == 6 && r.f(4) == 8
+}
+
+test "a part naming a field one before gave sets it again" {
+	const o = { a: 1, b: "x", a: 2 }
+	assert o.a == 2 && o.b == "x"
+}
+
+class V {
+	x = 1
+	y = 2
+
+	sum(): i32 { return this.x + this.y }
+}
+
+test "spreading a class value copies it" {
+	const v = new V()
+	const w = { ...v, y: 5 }
+	v.x = 10
+	assert w.sum() == 6 && v.sum() == 12
+}
+
+test "compound assignment on fields" {
+	const p = { n: 2 }
+	p.n += 3
+	p.n *= 2
+	p.n++
+	assert p.n == 11
+}
+
+test "declared field kinds convert" {
+	const o: { b: u8 } = { b: 255 }
+	o.b += 1
+	assert o.b == 0
+}
+
+function widen(a: { x: i32 }): i32 {
+	const o = { ...a, y: 1 }
+	return o.x + o.y
+}
+
+test "spreading a value of an object type copies its fields" {
+	assert widen({ x: 5 }) == 6
+}
+
+interface Summed {
+	x: i32
+
+	sum(): i32
+}
+
+interface Scaled {
+	k: i32
+
+	scale(a: i32): i32
+}
+
+/// Of a type param, so that each program copies its methods as it names them.
+class By[T] {
+	k = 3
+	unit: T
+
+	constructor(unit: T) { this.unit = unit }
+	scale(a: i32): i32 { return a * this.k }
+}
+
+test "spreading a value of an interface keeps its methods, bound to the value as spread" {
+	const s: Summed = new V()
+	const t: Summed = { ...s, x: 5 }
+	const o: { sum(): i32 } = s
+	const u: { sum(): i32 } = { ...o }
+	assert t.x == 5 && t.sum() == 3 && u.sum() == 3
+	const b: Scaled = new By[i32 | null](null)
+	const c = { ...b, k: 1 } // its scale bound to b, not called through Scaled
+	assert c.scale(2) == 6
+}
+
+interface Placed { ...Summed }
+
+test "spreading a value of an interface copies what it embeds" {
+	const p: Placed = new V()
+	const q: Placed = { ...p }
+	const { ...r } = p
+	assert q.x == 1 && q.sum() == 3 && r.x == 1
+}
+
+function copied[T extends Summed](t: T): Summed { return { ...t } }
+
+test "spreading a type param's value copies what its interface has" {
+	const t = copied(new V())
+	assert t.x == 1 && t.sum() == 3
+}
+
+class N { k = 1 }
+
+function count(ps: (N | string | null)[]): i32 {
+	let c = 0
+	for (const p of ps) {
+		if (p instanceof N) {
+			c += p.k
+		}
+	}
+	return c
+}
+
+test "a spread's elements convert to the element type" {
+	const ps: (N | null)[] = [null]
+	ps.push(...[new N()])
+	assert count(["a", ...[new N()], ...ps]) == 2
+}
+
+class Pos {
+	at: i32
+
+	constructor(at: i32 = 7) { this.at = at }
+}
+
+class Holder { p: ...Pos }
+
+test "an embedded field's constructor takes its defaults" {
+	assert new Holder().p.at == 7
+}
+
+function make(): N { return new N() }
+function first(f: () => N | string, g: (n: N) => i32): bool { return f() instanceof N && g(new N()) == 1 }
+
+test "a function converts to a type of a wider result or narrower params" {
+	assert first(make, (x: N | null) => 1)
+}
+
+test "idOf is an object's alone while it lives, however the collector moves it" {
+	const a = new N()
+	const b = new N()
+	const ids = [idOf(a), idOf(b)]
+	assert ids[0] != ids[1] && idOf(a) == ids[0]
+	for (const i of 0 ... 1000000) {
+		const xs = [i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i]
+		assert idOf(xs) != ids[0] && idOf(xs) != ids[1]
+	}
+	assert idOf(a) == ids[0] && idOf(b) == ids[1]
+}
+
+test "idOf of a union is its object's, and of a float a number" {
+	const a = new N()
+	const u: N | null = a
+	const v: N | string = a
+	const w: N | f64 = a
+	assert idOf(u) == idOf(a) && idOf(v) == idOf(a) && idOf(w) == idOf(a) && idOf(0.5) > 0
+}
+
+interface Rose {
+	v: i32
+	kids: Rose[]
+}
+
+test "literals of an interface its fields hold again" {
+	const r: Rose = { v: 1, kids: [{ v: 2, kids: [] }] }
+	r.kids.push({ v: 3, kids: [] })
+	assert r.kids[0].v == 2 && r.kids[1].v == 3 && r.kids.length == 2
+	const c: Rose = { ...r, v: 9 }
+	assert c.v == 9 && c.kids.length == 2
+}
+
+interface Calls {
+	f: () => i32
+
+	g(a: i32): i32
+}
+
+function both[T extends Calls](c: T): i32 { return c.f() + c.g(1) }
+
+class CallsField {
+	f = () => 1
+
+	g(a: i32): i32 { return a + 1 }
+}
+
+test "a function field of an interface is called, as is an object literal's for its method" {
+	const c: Calls = { f: () => 1, g: (a: i32) => a + 1 }
+	assert c.f() == 1 && c.g(1) == 2 && both(c) == 3 && both(new CallsField()) == 3
+}
+
+class Made { v = 2 }
+
+interface HasM { v: i32 }
+
+interface Maker {
+	make(): HasM
+	take(m: Made): i32
+
+	f: HasM
+}
+
+class Factory {
+	f = new Made()
+
+	make(): Made { return new Made() }
+	take(m: HasM): i32 { return m.v }
+}
+
+test "a member of a narrower type, or a method of wider params, converts through an interface" {
+	const m: Maker = new Factory()
+	assert m.make().v == 2 && m.take(new Made()) == 2 && m.f.v == 2
+}
+
+type HasK = { k: i32 }
+
+class WithK { k = 3 }
+
+function orNull[T](x: T): T | null {
+	const y: T | null = x
+	return y
+}
+
+test "a class or a wider object as an object type passes through a T | null" {
+	const o = { k: 4, j: 1 }
+	assert orNull(new WithK() as HasK)?.k == 3 && orNull(o as HasK)?.k == 4
+}
+
+interface Pairs { pair(a: i32): [i32, string] }
+
+class Paired { pair(a: i32): [i32, string] { return [a + 5, "t"] } }
+
+function firstOf[T extends Pairs](t: T): i32 { return t.pair(2)[0] }
+
+test "a method's result through a type param bound to an interface is used at once" {
+	const p: Pairs = new Paired()
+	assert firstOf(p) == 7
+}
+
+interface Tagged { tag: [i32, string] }
+interface Retagged extends Tagged {}
+
+class WithTag { tag: [i32, string] = [8, "t"] }
+
+test "a field of an interface's base, read through it, is indexed at once" {
+	const r: Retagged = new WithTag()
+	assert `${r.tag[0]}${r.tag[1]}` == "8t"
+}
+
+test "a literal of more values than one function sets, set by several" {
+	let k = 7
+	const xs = [k, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+		28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+		56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69]
+	const o = {
+		f0: `${k}`,
+		f1: 1,
+		f2: 2,
+		f3: 3,
+		f4: 4,
+		f5: 5,
+		f6: 6,
+		f7: 7,
+		f8: 8,
+		f9: 9,
+		f10: 10,
+		f11: 11,
+		f12: 12,
+		f13: 13,
+		f14: 14,
+		f15: 15,
+		f16: 16,
+		f17: 17,
+		f18: 18,
+		f19: 19,
+		f20: 20,
+		f21: 21,
+		f22: 22,
+		f23: 23,
+		f24: 24,
+		f25: 25,
+		f26: 26,
+		f27: 27,
+		f28: 28,
+		f29: 29,
+		f30: 30,
+		f31: 31,
+		f32: 32,
+		f33: 33,
+		f34: 34,
+		f35: 35,
+		f36: 36,
+		f37: 37,
+		f38: 38,
+		f39: 39,
+		f40: 40,
+		f41: 41,
+		f42: 42,
+		f43: 43,
+		f44: 44,
+		f45: 45,
+		f46: 46,
+		f47: 47,
+		f48: 48,
+		f49: 49,
+		f50: 50,
+		f51: 51,
+		f52: 52,
+		f53: 53,
+		f54: 54,
+		f55: 55,
+		f56: 56,
+		f57: 57,
+		f58: 58,
+		f59: 59,
+		f60: 60,
+		f61: 61,
+		f62: 62,
+		f63: 63,
+		f64: 64,
+		f65: 65,
+		f66: 66,
+		f67: 67,
+		f68: 68,
+		f69: 69
+	}
+	k = 9
+	assert xs.length == 70 && xs[0] == 7 && xs[69] == 69 && o.f0 == "7" && o.f69 == 69
+}
