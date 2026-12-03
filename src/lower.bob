@@ -1,0 +1,3307 @@
+//! bober lower: each checked declaration into bytecode in one Program (src/bc/program.bob), as soon as it is handed on,
+//! so that its syntax tree is dropped. A nested function, arrow or class is a decl the decl it is in owns, taking the
+//! outer type params as type args through its Closure. A few constructs the compiler does not use are not lowered.
+
+import { bits } from "../builtin/math"
+import { endsWith, indexOf, sortBy, startsWith, unique } from "../std/algo"
+import { digit, isAlphabetic, lf, minus, o, underscore, x, zero } from "../std/ascii"
+import { HashMap } from "../std/collections/hashmap"
+import { ScopedMap } from "../std/collections/scopedmap"
+import { Writer } from "../std/encoding/binary"
+import { parseFloat } from "../std/float"
+import { fnv } from "../std/hash"
+import { inf, max, min } from "../std/math"
+import { codePoint, unquoted } from "../std/string"
+import { ParseError } from "../std/types"
+import * as decl from "./bc/decl"
+import * as kind from "./bc/kind"
+import * as op from "./bc/op"
+import { Opcode } from "./bc/op"
+import { Code, Program, TypeParam, sourceHash } from "./bc/program"
+import { Checked, Node, Origin, after, arrowBody, bodyOf, check, child, compared, declarer, element, has, isDistinct,
+	isLink, isTok, isTypeValue, operands, optional, segment, selfOf, show as showType, sourceOf, standsFor, substitute,
+	supers, writes } from "./check"
+import { CompileError } from "./error"
+import { Tok } from "./lex"
+import { Lift, hashed } from "./lift"
+import { Parser, leads } from "./parse"
+import { holdsType } from "./resolve"
+import { builtinPath, runtime } from "./root"
+import { Bool, Empty, Field, Null, String, Type, basics, elementOf, erased, members, spells } from "./type"
+
+/// The bytes of the file at path, or null if it cannot be read: lower's reading, unless given another.
+export function readSource(path: string): string | null { return readFile(path) }
+
+/// The modules at paths and those they import, checked and lowered into one Program, but those linked from the files
+/// cache (Lift.cached) of their sources as digest hashes them; checked again without them on an import cycle, which
+/// they may let it report through another module, if one of them is malformed, or if the ABI of a module one of them
+/// uses is not what it holds (Lift.current). Throws the type errors, or what is not lowered, as a CompileError.
+/// Of paths, those pick picks of what the Lift holds are lowered alone, the rest linked as asked
+/// (Program.need), if each file of the cache not linked holds as those lowered are (Lift.unlinked) and holds says so
+/// of the Lift then; else, or if it picks none, all, the rest checked after those.
+export function lower(paths: string[], dirs: string[] = [], cache: string[] = [],
+	read: (path: string) => string | null = readSource, digest: (path: string) => u64 = hashed,
+	pick: (lift: Lift) => string[] | null = _ => null, holds: (lift: Lift) => bool = _ => true): Program {
+	const l = new Lower()
+	l.lift.cached(cache, dirs, digest)
+	const some = pick(l.lift)
+	let part = some != null
+	const errors = check(some ?? paths, dirs, read, l, l.lift, () => {
+		part = part && l.lift.current() && l.lift.unlinked() && holds(l.lift)
+		return if (part || some == null) [] else paths
+	}).filter(e => !e.warning)
+	if (cache.length > 0 && (l.lift.malformed || errors.some(e => startsWith(e.msg, "import cycle")))) {
+		return lower(paths, dirs, [], read)
+	}
+	if (errors.length > 0) {
+		throw new CompileError(errors.map(e => `${e}`).join("\n"))
+	}
+	const p = l.finish()
+	if (!l.lift.current()) {
+		return lower(paths, dirs, [], read)
+	} else if (part) {
+		p.need = path => l.lift.linked(path)
+	}
+	return p
+}
+
+/// The stage after the checker: lowers each module's declarations as they are handed on.
+export class Lower implements Checked {
+	lift = new Lift()
+	/// What lowering a module threw first, which finish throws, after the checker's errors.
+	private failed: CompileError | null = null
+	private units = new HashMap[string, Unit]()
+	/// By checker type id thrice, plus 1 if exact, 2 if all, each type lowered that no local or param changes.
+	lowered = new HashMap[i32, i32]()
+
+	decl(n: Node, path: string, src: string) {
+		const u = this.unit(path)
+		u.src = src
+		this.trying(() => {
+			if (n.kind == "import") {
+				u.imported(n)
+			} else {
+				u.lower(n)
+			}
+		})
+	}
+
+	declare(n: Node, path: string, src: string) {
+		const u = this.unit(path)
+		u.src = src
+		this.trying(() => {
+			u.declare(n)
+		})
+	}
+
+	done(path: string, p: Parser, names: Tok[], at: Origin[]) {
+		const u = this.unit(path)
+		u.src = p.src // which decl sets, unless the module declares nothing
+		this.trying(() => u.finish(p))
+	}
+
+	/// Runs f unless an earlier one failed, as what it lowers may rest on that; keeps what it throws for finish.
+	private trying[E](f: () => void throws E | CompileError) throws E {
+		try {
+			if (this.failed == null) {
+				f()
+			}
+		} catch (e: CompileError) {
+			this.failed = e
+		}
+	}
+
+	/// The program of the declarations handed on.
+	finish(): Program {
+		if (this.failed != null) {
+			throw this.failed!
+		}
+		return this.lift.prog
+	}
+
+	/// The unit of the module at path, made on first use.
+	unit(path: string): Unit {
+		const found = this.units.get(path)
+		if (found != null) {
+			return found
+		}
+		const u = new Unit(this, path)
+		this.units.set(path, u)
+		return u
+	}
+
+	/// A new decl of module m, in owner, -1 for none, of the checker's type t.
+	newDecl(m: i32, owner: i32, name: string, k: decl.Kind, mods: i32, t: Type): i32 {
+		const p = this.lift.prog
+		const d = p.decl(m, owner, name, k)
+		p.decls[d].mods = mods
+		this.lift.types.set(d, t)
+		return d
+	}
+
+	/// The top-level decl of the checker's symbol, if lowered or declared ahead.
+	top(symbol: string): i32 | null { return this.lift.entries.get(symbol) }
+
+	/// The decl of class or interface t, or of the generic it is an instance of.
+	nominal(t: Type): i32 {
+		const d = this.lift.nominals.get((t.generic ?? t).id)
+		if (d == null) {
+			throw new CompileError(`unsupported: ${showType(t)} is not declared where its uses can reach it`)
+		}
+		return d!
+	}
+
+	/// The decl of member name of class or interface c.
+	member(c: Type, name: string): i32 | null {
+		const p = this.lift.prog
+		const d = this.lift.nominals.get((c.generic ?? c).id)
+		const m = if (d == null) -1 else p.find(p.decls[d!].module, d!, name)
+		return if (m < 0) null else m
+	}
+
+	/// The decl of builtin/'s export name, which lowering calls: the bundle's, else declared ahead if its module is not
+	/// yet lowered.
+	builtin(name: string): i32 {
+		const file = switch (name) {
+			case "zero", "claim", "subtest", "mark", "taint": "mem"
+			case "equal", "literal": "equal"
+			case "show", "item", "diff": "show"
+			case "newArray", "pushBytes": "array"
+			case "pow": "math"
+			case "strWord", "strCompare": "string"
+			default: "fiber" // start, wait, race and Future
+		}
+		const path = builtinPath(file)
+		const symbol = `${path}:${name}`
+		if (this.top(symbol) == null) {
+			this.lift.module(path)
+		}
+		return this.top(symbol)
+			?? this.unit(path).entry(symbol, -1, name, if (name == "Future") decl.Class else decl.Function, decl.Export,
+				Null, null, null)
+	}
+}
+
+/// A module being lowered.
+class Unit {
+	l: Lower
+	prog: Program
+	/// Its module.
+	m: i32
+	src = ""
+	/// Its top-level decls, and its variables and static fields, each in the order its declarations are lowered, as
+	/// listed while listing: when a declaration is lowered, not declared ahead.
+	tops: i32[] = []
+	vars: i32[] = []
+	private listing = false
+	/// What is left to lower of the declaration being declared.
+	private jobs: (() => void)[] = []
+	/// By where its node is, each decl declared by one, whose doc comments are those of the node.
+	private owners = new HashMap[i32, i32]()
+	/// Per decl, the decls of the module its code refers to or it owns, which a variable is initialized after.
+	private refs = new HashMap[i32, i32[]]()
+	/// By checker type id, the type params of the code a local class or interface is in, which its decl's owners have.
+	private outer = new HashMap[i32, Type[]]()
+
+	constructor(l: Lower, path: string) {
+		this.l = l
+		this.prog = l.lift.prog
+		this.m = l.lift.prog.addModule(path)
+	}
+
+	/// Adds import n to its module's imports.
+	imported(n: Node) {
+		const p = this.prog
+		const what = n.parts![0]
+		const bare = isTok(what, "string") // import "p", of namespace p
+		const spec = unquoted(this.text((if (bare) what else n.parts![1]).t))
+		const ns = if (what.kind == "binary") this.text(what.parts![1].t) else if (bare) segment(spec) else ""
+		const m = p.module(n.symbol.slice(0, n.symbol.length - 1))
+		const names: [i32, i32][] = []
+		for (const q of if (what.kind == "object") what.parts! else []) {
+			const renamed = q.kind != "token"
+			const d = p.find(m, -1, this.text((if (renamed) q.parts![0] else q).t))
+			names.push([d, if (renamed) p.intern(this.text(q.parts![1].t)) else 0])
+		}
+		if (isTok(what, "ident")) {
+			// import x from "p" @Embed, of its value as x
+			names.push([p.find(m, -1, "value"), p.intern(this.text(what.t))])
+		}
+		p.modules[this.m].imports.push({ pos: n.t.loc.pos, spec: p.intern(spec), module: m, ns: p.intern(ns), names })
+	}
+
+	/// Lowers top-level declaration n, reusing the decls it was declared ahead with, and lists them.
+	lower(n: Node) {
+		this.listing = true
+		const jobs = this.declare(n)
+		this.listing = false
+		for (const job of jobs) {
+			job()
+		}
+	}
+
+	/// Declares the decls of top-level declaration n, or gives those declared ahead its types, and returns what is left
+	/// to lower of it; ahead of lowering it, as one lowered before refers to it, what is left is dropped.
+	declare(n: Node): (() => void)[] {
+		this.jobs = []
+		const name = if (n.kind == "test") n.parts![0] else operands(n)[0]
+		const text = this.text(name.t)
+		if (name.kind != "token") {
+			throw this.fail(name, "a pattern at the top level")
+		}
+		const mods = (if (isTok(n.parts![0], "export")) decl.Export else 0)
+			| (if (n.t.kind == "const") decl.Readonly else 0)
+		const t = n.type ?? Type.function([], Null)
+		// A function's, with those of its `T[readonly]` params, or an alias's.
+		const ps = if (n.kind == "function") t.params else child(n, "typeParams")?.parts?.map(p => p.type!) ?? []
+		switch (n.kind) {
+			case "test":
+				const d = this.l.newDecl(this.m, -1, unquoted(text), decl.Test, 0, t)
+				this.prog.decls[d].pos = n.t.loc.pos
+				this.owners.set(n.t.loc.pos, d)
+				this.tops.push(d)
+				this.later(() => this.define(d, this.fn(t), this.body(d, t, null, null, n.parts![1], [])))
+			case "function":
+				const body = bodyOf(n)
+				const extern = body == null && indexOf(this.path(), ": ") >= 0 // a C header's, not an intrinsic's
+				const d = this.entry(name.symbol, -1, text, decl.Function, mods | (if (extern) decl.Extern else 0), t,
+					n, null)
+				this.generic(ps, d)
+				this.later(() => {
+					this.prog.decls[d].params = this.typeParams(ps)
+					this.prog.decls[d].throws = this.throws(n)
+					this.prog.decls[d].tags = this.tags(n)
+					this.define(d, this.fn(t, child(n, "params")),
+						this.body(d, t, null, child(n, "params"), body, t.params))
+				})
+			case "var":
+				const d = this.entry(name.symbol, -1, text, decl.Var, mods, t, n, this.vars)
+				this.later(() => {
+					this.prog.decls[d].tags = this.tags(n)
+					this.define(d, this.ty(t, true), this.initializer(d, n, t, null, []))
+				})
+			case "class": this.klass(n, name.symbol, text, mods, -1)
+			case "type":
+				const d = this.entry(name.symbol, -1, text, decl.Alias, mods, t, n, null)
+				this.generic(ps, d)
+				if (isDistinct(n)) {
+					this.l.lift.nominals.set(t.alias!.id, d)
+				}
+				this.later(() => {
+					this.prog.decls[d].params = this.typeParams(ps)
+					this.prog.decls[d].tags = this.tags(n)
+					this.define(d, this.ty(t, true), null)
+				})
+		}
+		return this.jobs
+	}
+
+	/// Declares class or interface n, of the checker's symbol if top-level, else in owner of type params outer, and its
+	/// members, and returns its decl.
+	klass(n: Node, symbol: string, name: string, mods: i32, owner: i32, outer: Type[] = []): i32 {
+		const t = n.type!
+		this.outer.set(t.id, outer)
+		const k: decl.Kind = if (n.t.kind == "class") decl.Class else decl.Interface
+		// A local one is new, never declared ahead, though its function may have another of its name.
+		const d = if (owner < 0) this.entry(symbol, owner, name, k, mods, t, n, null)
+			else this.l.newDecl(this.m, owner, name, k, mods, t)
+		this.owners.set(n.t.loc.pos, d)
+		if (this.l.lift.nominals.get(t.id) == null) {
+			// not declared ahead
+			this.l.lift.nominals.set(t.id, d)
+			this.generic(t.params, d)
+		}
+		// A local one is declared as its function is lowered, after listing: list its statics now.
+		const listing = this.listing
+		this.listing = listing || owner >= 0
+		for (const p of child(n, "members")!.parts!) {
+			this.member(p, t, d, mods)
+		}
+		this.listing = listing
+		this.later(() => {
+			const x = this.prog.decls[d]
+			x.params = this.typeParams(t.params)
+			const s = supers(n)
+			x.supers = this.prog.list(s.map(u => this.ty(u.type!)))
+			x.tags = this.tags(n)
+			if (t.kind == "interface" && t.base != null) {
+				x.type = this.ty(t.base!) // its type set
+			}
+			if (t.kind == "interface" && s.length > 0) {
+				x.exact = this.ty(t.base ?? s[0].type!, true, null, true)
+			}
+		})
+		return d
+	}
+
+	/// Declares member p of class or interface t, of decl d.
+	private member(p: Node, t: Type, d: i32, mods: i32) {
+		const key = if (p.kind == "unary") showType(p.type!.generic ?? p.type!) else this.key(p.t)
+		const embedded = p.kind == "unary" || after(p, ":")?.kind == "unary"
+		const pm = (mods & decl.Export) | (if (has(p, "static")) decl.Static else 0)
+			| (if (has(p, "private")) decl.Private else 0) | (if (has(p, "readonly")) decl.Readonly else 0)
+			| (if (embedded) decl.Embed else 0) | (if (p.kind == "unary") decl.Mixin else 0)
+		const k: decl.Kind = if (p.kind == "method") decl.Function else decl.Var
+		const self = if (has(p, "static")) null else selfOf(t)
+		const pt = p.type!
+		const md = this.entry("", d, key, k, pm, pt, p, if (k == decl.Var && self == null) this.vars else null)
+		if (self != null && (k == decl.Var || key == "constructor")) {
+			this.depend(d, md) // what new runs ([Modules])
+		}
+		this.later(() => {
+			this.prog.decls[md].tags = this.tags(p)
+		})
+		if (k == decl.Function) {
+			this.generic(pt.params, md)
+			this.later(() => {
+				this.prog.decls[md].params = this.typeParams(pt.params)
+				this.prog.decls[md].throws = this.throws(p)
+				this.define(md, this.fn(pt),
+					this.body(md, pt, self, child(p, "params"), bodyOf(p), [...this.args(t), ...pt.params]))
+			})
+		} else {
+			this.later(() => this.define(md, this.ty(pt, true),
+				this.initializer(md, p, pt, self, this.args(t), if (embedded) key else "")))
+		}
+	}
+
+	/// The list of the tags of n.
+	private tags(n: Node): i32 { return this.prog.list((n.tags ?? []).map(t => this.ty(t))) }
+
+	/// The list of the types n lists after throws, every literal type in them kept, as only the checker reads them.
+	private throws(n: Node): i32 {
+		const t = after(n, "throws")?.type
+		return this.prog.list(if (t == null) [] else this.prog.members(this.ty(t!, true, null, true)))
+	}
+
+	/// The type declaration n's head spells (Decl.spelled): a function's Sig, a var's or member's annotation, an
+	/// alias's type, a class's or interface's supertypes; 0 for none.
+	spelling(n: Node): i32 {
+		switch (n.kind) {
+			case "function", "method", "arrow": return this.sig(child(n, "params")!, after(n, ":"), after(n, "throws"))
+			case "type": return this.spell(n.parts![n.parts!.length - 1])
+			case "class":
+				const s = supers(n)
+				return if (s.length == 0) 0 else this.spell(s[0])
+		}
+		const t = after(n, ":")
+		return if (t == null) 0 else this.spell(t!)
+	}
+
+	/// The Sig of params and result as written, 0 for none, in a Throws of thrown if it throws.
+	private sig(params: Node, result: Node | null, thrown: Node | null): i32 {
+		const p = this.prog
+		const ts: i32[] = []
+		const names: i32[] = []
+		for (const q of params.parts!) {
+			const rest = q.parts![0].kind == "unary"
+			const t = after(q, ":")
+			const s = if (t == null) 0 else this.spell(t!)
+			ts.push(if (rest && s != 0) p.type(kind.Rest, s) else s)
+			names.push(p.intern(this.text((if (rest) q.parts![0].parts![0] else q.parts![0]).t)))
+			names.push(0)
+		}
+		const f = p.type(kind.Func, p.list(ts), if (result == null) 0 else this.spell(result!))
+		const sig = p.type(kind.Sig, f, p.nameList(names))
+		return if (thrown == null) sig else p.type(kind.Throws, sig, this.spell(thrown!))
+	}
+
+	/// The type annotation n stands for as written, of src/bc/kind.bob's kinds after Member too; what it names in
+	/// `async T`, `typeof x` and `T.elem` as resolved, and `T[readonly]` as its type param, named after T resolved, as it
+	/// has no T to hold T as written.
+	spell(n: Node): i32 {
+		const p = this.prog
+		const r = this.ty(standsFor(n.type!) ?? n.type!, true)
+		const a = n.parts?.at(0)
+		switch (n.kind) {
+			case "paren": return this.spell(a!)
+			case "binary": if (n.t.kind == "|") {
+				return p.type(kind.Sum, p.list([...this.members(a!), ...this.members(n.parts![1])]))
+			}
+			case "array": return p.type(kind.Tuple,
+				p.list(n.parts!.map(q => if (q.kind == "unary" && q.t.kind == "...") p.type(kind.Rest,
+					this.spell(q.parts![0]))
+					else this.spell(q))))
+			case "arrow": return this.sig(a!, n.parts![1], after(n, "throws"))
+			case "unary": if (n.t.kind == "...") {
+				return p.type(kind.Embed, this.spell(a!))
+			}
+			case "index": return if (n.parts!.length == 1) p.type(kind.Array, this.spell(a!))
+				else if (p.kind(r) == kind.FixedArray) p.type(kind.FixedArray, this.spell(a!), p.b(r))
+				else if (p.kind(r) == kind.Sized) p.type(kind.Sized, this.spell(a!), p.b(r))
+				else if (p.kind(r) == kind.Param) r
+				else this.spelledName(a!, n.parts!.slice(1, n.parts!.length), r) // T[readonly]
+			case "token", "member": return this.spelledName(n, [], r)
+			case "object":
+				const names: i32[] = []
+				for (const m of n.parts!) {
+					names.push(p.intern(this.key(m.t)))
+					names.push(if (has(m, "readonly")) decl.Readonly else 0)
+				}
+				return p.type(kind.Object, p.list(n.parts!.map(m => this.spelling(m))), p.nameList(names))
+		}
+		return r
+	}
+
+	/// The members of union n as written, in order.
+	private members(n: Node): i32[] {
+		return if (n.kind == "binary" && n.t.kind == "|") [...this.members(n.parts![0]), ...this.members(n.parts![1])]
+			else [this.spell(n)]
+	}
+
+	/// The type of name n with args as written, which stands for r: an Alias of an alias, of a const (its literal type's
+	/// only spelling), or of a class or interface whose args are not r's, as those left to their defaults; else r.
+	private spelledName(n: Node, args: Node[], r: i32): i32 {
+		const p = this.prog
+		const ns = n.parts?.at(0)?.symbol ?? ""
+		const d = this.l.top(if (n.kind == "member" && endsWith(ns, ":")) ns + this.text(n.parts![1].t) else n.symbol)
+		if (d == null) {
+			return r
+		}
+		const written = p.list(args.map(q => this.spell(q)))
+		const alias = p.decls[d!].kind == decl.Alias
+			|| p.decls[d!].kind == decl.Var
+			|| p.kind(r) == kind.Named && p.b(r) != written
+		return if (alias) p.type(kind.Alias, d!, written) else r
+	}
+
+	/// Drops the source, keeping its hash, where its lines end and its comments, which p parsed, then lists the module's
+	/// top-level decls, and its variables in the order they are initialized: consts, then lets, each after those it
+	/// depends on ([Modules]).
+	finish(p: Parser) {
+		const m = this.prog.modules[this.m]
+		m.source = sourceHash(m.path, fnv(this.src))
+		for (const i of 0 ... p.comments.length - 1) {
+			const c = p.comments[i].loc
+			m.comments.push({
+				pos: c.pos,
+				trails: !leads(this.src, c.pos),
+				text: this.src.slice(c.pos + 2, c.end()).copy(),
+				owner: this.owners.get(p.docs[i]) ?? -1
+			})
+		}
+		this.prog.document(this.m)
+		for (const i of 0 ... this.src.length - 1) {
+			if (this.src[i] == lf) {
+				m.newlines.push(i)
+			}
+		}
+		this.src = ""
+		for (const d of this.tops.filter(d => this.prog.decls[d].kind == decl.Class)) {
+			for (const y of this.prog.decls[d].members) {
+				const x = this.prog.decls[y]
+				if (x.kind == decl.Function
+					&& (x.mods & decl.Static) == 0
+					&& writes(this.l.lift.types.get(d)!, this.prog.strings[x.name])) {
+					x.mods |= decl.Writes
+				}
+			}
+		}
+		const order: i32[] = []
+		const seen = new HashMap[i32, bool]()
+		for (const consts of [true, false]) {
+			for (const v of this.vars) {
+				if (((this.prog.decls[v].mods & decl.Readonly) != 0) == consts) {
+					this.visit(v, seen, order)
+				}
+			}
+		}
+		m.decls = this.tops
+		m.inits = order
+	}
+
+	/// Adds to order the variables d depends on, then d if it is one.
+	private visit(d: i32, seen: HashMap[i32, bool], order: i32[]) {
+		if (seen.has(d)) {
+			return
+		}
+		seen.set(d, true)
+		for (const r of this.refs.get(d) ?? []) {
+			this.visit(r, seen, order)
+		}
+		const x = this.prog.decls[d]
+		if (x.kind == decl.Var && (x.owner < 0 || (x.mods & decl.Static) != 0)) {
+			order.push(d)
+		}
+	}
+
+	/// Records that d's code refers to on, of the module.
+	depend(d: i32, on: i32) {
+		const rs = this.refs.get(d)
+		if (rs == null) {
+			this.refs.set(d, [on])
+		} else if (!rs.includes(on)) {
+			rs.push(on)
+		}
+	}
+
+	/// Records that the code of decl from refers to decl d: of this module, as a dependency of from, else of the module.
+	refer(from: i32, d: i32) {
+		const m = this.prog.decls[d].module
+		const deps = this.prog.modules[this.m].deps
+		if (m == this.m) {
+			this.depend(from, d)
+		} else if (!deps.includes(m)) {
+			deps.push(m)
+		}
+	}
+
+	/// The bytecode type of t, in code g if it is in one. A literal type is its base type unless exact: in a union,
+	/// whose members it tells apart, as a type argument or a type param's constraint or default, or as the declared
+	/// type of a var or member; or anywhere in it if all, as the checker links a decl by (Decl.exact). A distinct type is
+	/// its own everywhere.
+	ty(t: Type, exact: bool = false, g: Gen | null = null, all = false): i32 {
+		if (t.kind == "param") {
+			return this.param(t, g)
+		}
+		const key = 3 * t.id + (if (all) 2 else if (exact) 1 else 0)
+		const known = this.l.lowered.get(key)
+		if (known != null) {
+			return known
+		}
+		const r = this.build(t, exact || all, g, all)
+		if (this.prog.closed(r)) {
+			this.l.lowered.set(key, r)
+		}
+		return r
+	}
+
+	private build(t: Type, exact: bool, g: Gen | null, all: bool): i32 {
+		const p = this.prog
+		if (isTypeValue(t)) {
+			return kind.Type
+		}
+		if (t.alias != null) {
+			return p.type(kind.Alias, this.l.nominal(t.alias!),
+				p.list(t.alias!.params.map(a => this.ty(a, true, g, all))))
+		}
+		switch (t.kind) {
+			case "null", "bool", "int", "float", "string": return primitive(t)
+			case "literal":
+				const base = this.ty(t.base!)
+				if (!exact) {
+					return base
+				}
+				const v = if (base == kind.String) p.intern(unquoted(t.text))
+					else if (base == kind.Bool) (if (t.text == "true") 1 else 0)
+					else p.int(integer(t.text))
+				return p.type(kind.Literal, base, v)
+			case "array": return p.type(kind.Array, this.ty(t.params[0], all, g, all))
+			case "async": return p.type(kind.Named, this.l.builtin("Future"), p.list([this.ty(t.base!, true, g, all)]))
+			case "fixed":
+				const e = this.ty(t.base!, all, g, all)
+				return if (t.params.length > 0) p.type(kind.Sized, e, this.param(t.params[0], g))
+					else p.type(kind.FixedArray, e, t.n)
+			case "tuple": return p.type(kind.Tuple, this.list(t.types, t.rest, g, all))
+			case "function": return this.fn(t, null, g, all)
+			case "union": return p.union(t.types.map(u => this.ty(u, true, g, all)))
+			case "object":
+				const names: i32[] = []
+				for (const f of t.fields) {
+					names.push(p.intern(f.name))
+					names.push((if (f.embedded) decl.Embed else 0) | (if (f.mixin) decl.Mixin else 0)
+						| (if (f.readonly) decl.Readonly else 0))
+				}
+				return p.type(kind.Object, this.list(t.fields.map(f => f.type), false, g, all), p.nameList(names))
+		}
+		return p.type(kind.Named, this.l.nominal(t), p.list(this.args(t).map(a => this.ty(a, true, g, all))))
+	}
+
+	/// The type args of class or interface t: the type params of the code it is local to, then its own.
+	args(t: Type): Type[] { return [...(this.outer.get((t.generic ?? t).id) ?? []), ...t.params] }
+
+	/// The type type param t stands for: in code g, the Type a local of it holds; a param a static branch narrows
+	/// ([Reflection]) is that param, and one's elem its Member.
+	private param(t: Type, g: Gen | null): i32 {
+		const known = g?.held(t) ?? this.l.lift.params.get(t.id)
+		if (known != null) {
+			return known!
+		}
+		const of = if (t.params.length > 0) t.params[0] else null
+		if (of != null && t.text == "") {
+			return this.ty(of!, false, g)
+		}
+		if (of != null && t.text == "elem") {
+			return this.prog.type(kind.Member, this.ty(of!, false, g), this.prog.intern("elem"))
+		}
+		throw new CompileError(`unsupported: type param ${showType(t)} outside its declaration`)
+	}
+
+	/// The list of the types of ts, the last a Rest if rest.
+	list(ts: Type[], rest: bool = false, g: Gen | null = null, all = false): i32 {
+		const ids = ts.map(t => this.ty(t, all, g, all))
+		if (rest) {
+			ids[ids.length - 1] = this.prog.type(kind.Rest, ids[ids.length - 1])
+		}
+		return this.prog.list(ids)
+	}
+
+	/// The Func of function t: its params, a defaulted one Optional, one typed ...T, by a C header, Embed, and its result;
+	/// if all, in a Throws of the Sum of its errors where it lists some.
+	fn(t: Type, params: Node | null = null, g: Gen | null = null, all = false): i32 {
+		const ps: i32[] = []
+		for (const i of 0 ... t.types.length - 1) {
+			const p = this.ty(t.types[i], all, g, all)
+			const embed = params != null && after(params.parts![i], ":")?.kind == "unary"
+			ps.push(if (t.rest && i == t.types.length - 1) this.prog.type(kind.Rest, p)
+				else if (i >= t.n) this.prog.type(kind.Optional, p)
+				else if (embed) this.prog.type(kind.Embed, p)
+				else p)
+		}
+		const f = this.prog.type(kind.Func, this.prog.list(ps), this.ty(t.base!, all, g, all))
+		return if (!all || t.errors.length == 0) f
+			else this.prog.type(kind.Throws, f, this.prog.type(kind.Sum, this.list(t.errors, false, g, all)))
+	}
+
+	private typeParams(ps: Type[]): TypeParam[] {
+		const of = (t: Type | null, all: bool) => if (t == null) 0 else this.ty(t!, true, null, all)
+		return ps.map(p => ({
+			name: this.prog.intern(showType(p)),
+			constraint: of(p.base, false),
+			fallback: of(p.fallback, false),
+			exactConstraint: of(p.base, true),
+			exactFallback: of(p.fallback, true)
+		}))
+	}
+
+	/// Has ps, the type params of decl d, stand for its Params.
+	private generic(ps: Type[], d: i32) {
+		for (const i of 0 ... ps.length - 1) {
+			this.l.lift.params.set(ps[i].id, this.prog.type(kind.Param, d, i))
+		}
+	}
+
+	/// The decl of name in owner, -1 for none, of the checker's symbol if top-level, of type t, declared by n if any:
+	/// declared ahead, or else now; added to tops if top-level and to list when lowered, so that they are in the order
+	/// its declarations are lowered whatever was declared ahead, and a module is lowered the same in every program.
+	entry(symbol: string, owner: i32, name: string, k: decl.Kind, mods: i32, t: Type, n: Node | null,
+		list: i32[] | null): i32 {
+		const ahead = if (owner < 0) this.l.lift.entries.get(symbol) ?? -1 else this.prog.find(this.m, owner, name)
+		const d = if (ahead >= 0) ahead else this.l.newDecl(this.m, owner, name, k, mods, t)
+		if (ahead >= 0) {
+			this.prog.decls[d].mods = mods
+			this.l.lift.types.set(d, t)
+		} else if (owner < 0) {
+			this.l.lift.entries.set(symbol, d)
+		}
+		if (n != null) {
+			this.prog.decls[d].pos = n.t.loc.pos
+			this.owners.set(n.t.loc.pos, d)
+			this.later(() => {
+				this.prog.decls[d].spelled = this.spelling(n!)
+				if (k != decl.Class && k != decl.Interface) {
+					// a distinct alias's own is its base
+					this.prog.decls[d].exact = this.ty(if (isDistinct(n!)) erased(t) else t, true, null, true)
+				}
+			})
+		}
+		if (this.listing) {
+			if (owner < 0) {
+				this.tops.push(d)
+			}
+			list?.push(d)
+		}
+		return d
+	}
+
+	private later(job: () => void) { this.jobs.push(job) }
+
+	private define(d: i32, t: i32, code: Code | null) {
+		this.prog.decls[d].type = t
+		this.prog.decls[d].held = code
+	}
+
+	/// The code of function, method or test d of type t, with body if it has one; a method's starts with this.
+	private body(d: i32, t: Type, self: Type | null, params: Node | null, body: Node | null, tps: Type[]): Code | null {
+		if (body == null) {
+			return null
+		}
+		const g = new Gen(this, d, t.base!, null, tps)
+		g.code.at = body.t.loc.pos
+		if (self != null) {
+			g.local("this", this.ty(self), decl.Readonly)
+		}
+		if (params != null) {
+			g.params(params, t)
+		}
+		g.block(body)
+		return g.end()
+	}
+
+	/// The code of the initializer of variable or field n, converted to t; a field's runs with this. That of a field
+	/// embedded under the given key copies its object literal into the T new placed there, as assigning it does, and
+	/// gives that T. Without one, a T[] is a new empty array ([Variables]), but for a field of an interface or of a
+	/// class with a constructor, which sets it.
+	private initializer(d: i32, n: Node, t: Type, self: Type | null, tps: Type[], embedded: string = ""): Code | null {
+		const init = after(n, "=")
+		if (init == null && (t.kind != "array" || self != null
+			&& (self.kind != "class" || members(self).some(f => f.name == "constructor")))) {
+			return null
+		}
+		const g = new Gen(this, d, Null, null, tps)
+		g.code.at = (init ?? n).t.loc.pos
+		if (self != null) {
+			g.local("this", this.ty(self), decl.Readonly)
+		}
+		if (init == null) {
+			g.make(t)
+		} else if (embedded == "") {
+			g.value(init, t)
+		} else {
+			const key = this.prog.intern(embedded)
+			g.op(op.Local, 0)
+			g.expr(init)
+			g.op(op.SetField, key)
+			g.op(op.Local, 0)
+			g.op(op.Field, key)
+		}
+		return g.end()
+	}
+
+	path(): string { return this.prog.modules[this.m].path }
+	text(t: Tok): string { return this.src.slice(t.loc.pos, t.loc.end()) }
+	key(t: Tok): string { return if (t.kind == "string") unquoted(this.text(t)) else this.text(t) }
+
+	/// The message of what is not lowered, where p is.
+	fail(p: Node, what: string): CompileError {
+		let line = 1
+		let col = 1
+		for (const i of 0 ... p.t.loc.pos - 1) {
+			if (this.src[i] == lf) {
+				line++
+				col = 1
+			} else {
+				col++
+			}
+		}
+		return new CompileError(`${this.path()}:${line}:${col}: unsupported: ${what}`)
+	}
+}
+
+/// The primitive of t, a null, bool, number or string type.
+function primitive(t: Type): i32 {
+	return switch (t.kind) {
+		case "null": kind.Null
+		case "bool": kind.Bool
+		case "float": if (t.n == 0) kind.Float else if (t.n == 32) kind.F32 else kind.F64
+		case "string": if (t.n == 8) kind.String else if (t.n == 16) kind.String16 else kind.String32
+		default: switch (t.n) {
+			case 0: kind.Int
+			case 8: if (t.signed) kind.I8 else kind.U8
+			case 16: if (t.signed) kind.I16 else kind.U16
+			case 32: if (t.signed) kind.I32 else kind.U32
+			default: if (t.signed) kind.I64 else kind.U64
+		}
+	}
+}
+
+/// How many values of a literal an Outlined function sets, and how many statements of a long block one runs, or more.
+const chunk = 64
+/// How many statements make a block long, its statements run by Outlined functions.
+const long = 256
+
+/// Whether primitive type t can be packed as raw little-endian bytes in a ConstBlob.
+function isScalarBlobElem(t: i32): bool { return t >= kind.Bool && t <= kind.F64 }
+
+/// Where break and continue in a loop go: the levels of the blocks they branch out of.
+class Loop {
+	exit: i32
+	next: i32
+
+	constructor(exit: i32, next: i32) {
+		this.exit = exit
+		this.next = next
+	}
+}
+
+/// Where an assignment's target is: the ops that load and store it with their immediates, and the type it holds.
+class Place {
+	load: Opcode
+	store: Opcode
+	a: i32
+	b: i32
+	type = 0
+	/// The temps that keep its object and index for a compound assignment, or -1.
+	obj = -1
+	index = -1
+	/// The place of the fixed array an element of which this is, loaded instead of a copy kept in obj.
+	array: Place | null = null
+
+	constructor(load: Opcode, store: Opcode, a: i32 = 0, b: i32 = 0) {
+		this.load = load
+		this.store = store
+		this.a = a
+		this.b = b
+	}
+}
+
+/// Lowers a code: of a function, method, arrow or test, or an initializer.
+class Gen {
+	u: Unit
+	prog: Program
+	code = new Code()
+	/// The decl the code is of, whose dependencies its refs are and which nested decls are in.
+	owner: i32
+	result: Type
+	outer: Gen | null
+	/// The type params of the decls around, which a nested decl takes as its type args.
+	typeParams: Type[]
+	/// The locals of outer captured, in order, which the code's captures are here, and those by the ones of outer.
+	captures: i32[] = []
+	private captured = new HashMap[i32, i32]()
+	/// The locals here that closures capture.
+	private shared: i32[] = []
+	/// The params' locals.
+	private paramLocals: i32[] = []
+	/// The Of of each type param a local holds, by its checker id.
+	private holds = new HashMap[i32, i32]()
+	private scopes = new ScopedMap[i32]()
+	/// How many blocks are open, and how deep in the innermost one the code is unreachable, 0 if it is not.
+	private depth = 0
+	private dead = 0
+	private loops: Loop[] = []
+	/// Whether an assert's expression is being lowered, where == and != compare by value; its closures inherit it.
+	private asserting = false
+	/// The subexpressions of the assert being lowered whose values its failure shows, and the locals expr keeps them in.
+	private shown: Node[] = []
+	private kept: i32[] = []
+	/// Whether the code is a test's, or a closure's in one, each statement of which marks where the test is.
+	private testing: bool
+
+	constructor(u: Unit, owner: i32, result: Type, outer: Gen | null, typeParams: Type[]) {
+		this.u = u
+		this.prog = u.prog
+		this.owner = owner
+		this.result = result
+		this.outer = outer
+		this.typeParams = typeParams
+		this.asserting = outer?.asserting ?? false
+		this.testing = outer?.testing ?? (this.prog.decls[owner].kind == decl.Test)
+	}
+
+	/// Adds op o, unless the code is unreachable there.
+	op(o: Opcode, a: i32 = 0, b: i32 = 0, c: i32 = 0) {
+		const step = if (op.opens[o]) 1 else if (o == op.End) -1 else 0
+		this.depth += step
+		if (this.dead > 0) {
+			if (this.dead > 1 || o != op.End && !op.splits[o]) {
+				this.dead += step
+				return
+			}
+			this.dead = 0
+		}
+		this.code.add(o, a, b, c)
+		if (op.jumps[o]) {
+			this.dead = 1
+		}
+	}
+
+	/// Opens a block with o, and returns its level, which br branches to.
+	private open(o: Opcode, a: i32 = 0): i32 {
+		const level = this.depth
+		this.op(o, a)
+		return level
+	}
+
+	/// Marks the op added last with form f of type t (Code.forms), unless the code is unreachable there.
+	private mark(f: u8, t: i32 = 0) {
+		if (this.dead == 0) {
+			this.code.form(this.code.ops.length - 1, f, t)
+		}
+	}
+
+	/// The type annotation n stands for as written (Unit.spell), but as resolved where a local holds a type of it.
+	private written(n: Node): i32 {
+		const r = this.ty(n.type!)
+		return if (this.prog.reflected(r)) r else this.u.spell(n)
+	}
+
+	/// Pushes Type t, which n writes in value position.
+	private typeOf(n: Node, t: i32): i32 {
+		this.op(op.Type, t)
+		this.annotate(n, t)
+		return kind.Type
+	}
+
+	/// Marks the op added last with type annotation n as written, a Spelled, unless it is t.
+	private annotate(n: Node, t: i32) {
+		const s = this.written(n)
+		if (s != t) {
+			this.mark(op.Spelled, s)
+		}
+	}
+
+	/// Marks the op added last with the type args function p is written with, as f[T], op.Spelled each.
+	private spellArgs(p: Node) {
+		if (p.kind == "index" && p.parts![0].type?.kind == "function") {
+			for (const t of p.parts!.slice(1, p.parts!.length)) {
+				this.mark(op.Spelled, this.written(t))
+			}
+		}
+	}
+
+	private br(o: Opcode, level: i32) { this.op(o, this.depth - 1 - level) }
+	private int(t: i32, v: i64) { this.op(op.Int, t, this.prog.int(v)) }
+	private real(t: i32, f: f64) { this.op(op.Float, t, this.prog.int(bits(f) as i64)) }
+
+	local(name: string, t: i32, mods: i32 = 0): i32 {
+		const l = this.code.local(this.prog.intern(name), t, mods)
+		if (name != "") {
+			this.scopes.insert(name, l)
+		}
+		return l
+	}
+
+	private temp(t: i32): i32 { return this.code.local(0, t) }
+
+	/// A local declared here: each time the declaration runs it is a new variable, which closures made then capture.
+	private declare(name: string, t: i32, mods: i32 = 0): i32 {
+		const l = this.local(name, t, mods)
+		this.op(op.Fresh, l)
+		return l
+	}
+
+	/// The code, ended: with the return of null where the end of a function returning it is reachable, and a Fresh only
+	/// for a local closures capture.
+	end(): Code {
+		const r = this.result
+		if (this.dead == 0 && r.kind != "null") {
+			if (r.hasNull()) {
+				this.nul(r)
+				this.op(op.Return)
+			} else {
+				this.op(op.Unreachable)
+			}
+		}
+		this.op(op.End)
+		const c = this.code
+		c.retain(i => c.ops[i] != op.Fresh || this.shared.includes(c.a(i)))
+		return c
+	}
+
+	/// The local here of local at of the code around, captured on first use.
+	private capture(at: i32): i32 {
+		const known = this.captured.get(at)
+		if (known != null) {
+			return known
+		}
+		const o = this.outer!
+		const x = o.code.locals[at]
+		const c = this.code.local(x.name, retarget(this.prog, x.type, l => this.capture(l)), x.mods)
+		this.captured.set(at, c)
+		this.captures.push(at)
+		this.code.captures.push(c)
+		return c
+	}
+
+	/// The Of of the local that holds the Type type param t stands for, here or captured from the code around, if one does.
+	held(t: Type): i32 | null {
+		const h = this.holds.get(t.id)
+		if (h != null || this.outer == null) {
+			return h
+		}
+		const o = this.outer!.held(t)
+		if (o == null) {
+			return null
+		}
+		const r = retarget(this.prog, o!, l => this.capture(l))
+		this.holds.set(t.id, r)
+		return r
+	}
+
+	/// Binds params n of function t, each a local in order, then lowers their defaults and patterns.
+	params(n: Node, t: Type) {
+		const patterns: Node[] = []
+		for (const p of n.parts ?? []) {
+			const pattern = if (p.parts![0].kind == "unary") p.parts![0].parts![0] else p.parts![0]
+			patterns.push(pattern)
+			// A param holding Types takes them when compiling ([Reflection]).
+			const types = holdsTypes(p.type!)
+			const l = this.local(if (pattern.kind == "token") this.text(pattern) else "", kind.None,
+				if (types) decl.Readonly else 0)
+			this.paramLocals.push(l)
+		}
+		// Typed once each is a local, so that the locals typing them captures follow them.
+		for (const i of 0 ... patterns.length - 1) {
+			this.code.locals[this.paramLocals[i]].type = this.ty(n.parts![i].type!)
+		}
+		for (const i of 0 ... patterns.length - 1) {
+			const d = after(n.parts![i], "=")
+			if (d != null) {
+				this.open(op.Default, this.paramLocals[i])
+				this.value(d, n.parts![i].type!)
+				this.op(op.End)
+			}
+			if (patterns[i].kind != "token") {
+				this.op(op.Local, this.paramLocals[i])
+				this.bind(patterns[i])
+			}
+		}
+	}
+
+	block(n: Node) {
+		this.scopes.enter()
+		if (n.parts!.length < long) {
+			this.stmts(n.parts!)
+		} else {
+			this.chunks(n.parts!)
+		}
+		this.scopes.leave()
+	}
+
+	private stmts(ps: Node[]) {
+		for (const p of ps) {
+			this.stmt(p)
+		}
+	}
+
+	/// Lowers the statements ps of a long block, each part of them by an Outlined function, as LLVM takes long on a
+	/// long block. A part is `chunk` statements and on to the last that names what one of them declares, by the text,
+	/// so no sooner than it may end. A statement stays here if that is `chunk` away, as do a class, one that may jump
+	/// out, and a part that one of these or the block's end cuts short.
+	private chunks(ps: Node[]) {
+		const by = new HashMap[string, i32]() // the statement that declares each name
+		const last: i32[] = [] // of each statement, the last that names what it declares, `chunk` away if it stays
+		for (const i of 0 ... ps.length - 1) {
+			const p = ps[i]
+			last.push(if (p.kind == "class") i + chunk else i)
+			within(p, q => {
+				const d = by.get(this.text(q))
+				if (d != null) {
+					last[d!] = max(last[d!], i)
+				}
+				if (q.kind == "jump" && q.t.kind != "throw") {
+					last[i] = i + chunk
+				}
+			})
+			if (p.kind == "var" || p.kind == "function") {
+				within(operands(p)[0], q => by.set(this.text(q), i))
+			}
+		}
+		let lo = 0
+		while (lo < ps.length) {
+			let hi = lo
+			let open = lo // the last statement that names what one of lo to hi declares
+			while (hi < ps.length && last[hi] - hi < chunk && (hi - lo < chunk || open >= hi)) {
+				open = max(open, last[hi])
+				hi++
+			}
+			if (hi - lo >= chunk && open < hi) {
+				const part = ps.slice(lo, hi)
+				const pos = part[0].t.loc.pos
+				this.nested("", Type.function([], Null), decl.Outlined, pos, g => g.stmts(part))
+				this.op(op.CallRef, 0)
+				this.op(op.Drop)
+			} else {
+				hi = min(hi + 1, ps.length)
+				this.stmts(ps.slice(lo, hi))
+			}
+			lo = hi
+		}
+	}
+
+	private stmt(p: Node) {
+		const pos = this.at(p)
+		if (this.testing) {
+			this.int(kind.I32, p.t.loc.pos)
+			this.callBuiltin("mark", 0)
+			this.op(op.Drop)
+		}
+		this.statement(p)
+		this.code.at = pos
+	}
+
+	/// Pushes the value of p, of its type.
+	expr(p: Node) {
+		const pos = this.at(p)
+		this.cast(this.raw(p), this.ty(p.type!))
+		if (p.kind == "binary" && p.t.kind == "as") {
+			this.mark(op.As, this.written(p.parts![1]))
+		}
+		const i = this.shown.indexOf(p)
+		if (i >= 0) {
+			this.kept[i] = if (this.kept[i] < 0) this.temp(this.ty(p.type!)) else this.kept[i]
+			this.op(op.SetLocal, this.kept[i])
+			this.op(op.Local, this.kept[i])
+		}
+		this.code.at = pos
+	}
+
+	/// Pushes the value of p as one of t, a number literal as a number of t if it is a number type.
+	value(p: Node, t: Type) {
+		if ((isTok(p, "int") || isTok(p, "float")) && (t.kind == "int" || t.kind == "float")) {
+			const pos = this.at(p)
+			this.number(p, t)
+			this.code.at = pos
+		} else {
+			this.to(p, this.ty(t))
+		}
+	}
+
+	private to(p: Node, t: i32) {
+		this.expr(p)
+		this.cast(this.ty(p.type!), t)
+	}
+
+	private cast(a: i32, to: i32) {
+		if (a != to) {
+			this.op(op.Cast, to)
+		}
+	}
+
+	/// Has the ops added next come from p, and returns where they came from before.
+	private at(p: Node): i32 {
+		const pos = this.code.at
+		this.code.at = p.t.loc.pos
+		return pos
+	}
+
+	private statement(p: Node) {
+		switch (p.kind) {
+			case "block":
+				// bare, its scope a Block's, marked so
+				this.open(op.Block, kind.None)
+				this.mark(op.Bare)
+				this.block(p)
+				this.op(op.End)
+			case "var":
+				const init = after(p, "=")
+				const name = operands(p)[0]
+				const ro = p.t.kind == "const"
+				// Declared from its start, for a function in its initializer to capture ([Modules]).
+				const l = if (name.kind == "token") this.declare(this.text(name), this.ty(p.type!),
+					if (ro) decl.Readonly else 0)
+					else -1
+				const ann = after(p, ":")
+				const s = if (ann == null || l >= 0) 0 else this.written(ann!) // a pattern's
+				const temps = if (init == null) [] else this.elements(name, init!, s)
+				if (temps.length > 0) {
+					this.bind(name, ro, temps, s)
+				} else {
+					if (init == null && p.type!.kind == "array") {
+						this.make(p.type!) // a new empty array ([Variables])
+					} else if (init == null) {
+						this.zero(p.type!)
+					} else {
+						this.value(init!, p.type!)
+					}
+					if (l >= 0) {
+						this.op(op.SetLocal, l)
+						if (ann != null) {
+							this.mark(op.Spelled, this.written(ann!))
+						}
+						if (init == null) {
+							this.mark(op.Unset)
+						}
+					} else {
+						this.bind(name, ro, [], s)
+					}
+				}
+			case "function":
+				const name = operands(p)[0]
+				const l = this.declare(this.text(name), this.ty(name.type!))
+				this.closure(this.text(name), name.type!, child(p, "params")!, bodyOf(p)!, p)
+				this.op(op.SetLocal, l)
+			case "class": this.u.klass(p, "", this.text(operands(p)[0]), 0, this.owner, this.typeParams)
+			case "type": return
+			case "assign": this.assign(p)
+			case "if":
+				this.cond(p.parts![0], kind.None)
+				this.block(p.parts![1])
+				const e = after(p, "else")
+				if (e != null) {
+					this.op(op.Else)
+					if (e!.kind == "block") {
+						this.block(e!)
+					} else {
+						this.stmt(e!)
+					}
+				}
+				this.op(op.End)
+			case "while": this.whileStmt(p)
+			case "for": this.forStmt(p)
+			case "switch": this.cases(p, kind.None, (b: Node) => this.block(b))
+			case "try": this.tryStmt(p)
+			case "jump": this.jump(p)
+			case "test": // its name evaluated only if claimed
+				this.callBuiltin("claim", 0)
+				this.op(op.If, kind.None)
+				this.expr(p.parts![0])
+				this.closure("", Type.function([], Null), new Node("params", p.t), p.parts![1])
+				this.callBuiltin("subtest", 0)
+				this.op(op.Drop)
+				this.op(op.End)
+			default:
+				this.expr(p)
+				this.op(op.Drop)
+		}
+	}
+
+	/// Pushes the condition c, and opens the If it controls, of result t.
+	private cond(c: Node, t: i32) {
+		this.value(c, Bool)
+		this.op(op.If, t)
+	}
+
+	/// A while, or `for (init; cond; step) body`, whose step a continue goes to, after a Fresh of each variable init
+	/// declares, so that each iteration has its own; a const's never changes.
+	private whileStmt(p: Node) {
+		const c = p.parts!.length == 4
+		const cond = p.parts![if (c) 1 else 0]
+		this.scopes.enter()
+		const from = this.code.locals.length
+		if (c) {
+			this.stmt(p.parts![0])
+		}
+		const to = this.code.locals.length
+		const exit = this.open(op.Block, kind.None)
+		const loop = this.open(op.Loop)
+		if (!isTok(cond, "true")) {
+			this.value(cond, Bool)
+			this.op(op.Not)
+			this.br(op.BrIf, exit)
+		}
+		this.loop(p.parts![p.parts!.length - 1], exit, if (c) this.open(op.Block, kind.None) else loop)
+		if (c) {
+			this.op(op.End)
+			for (const l of from ... to - 1) {
+				if ((this.code.locals[l].mods & decl.Readonly) != 0) {
+					continue
+				}
+				this.op(op.Local, l)
+				this.op(op.Fresh, l)
+				this.op(op.SetLocal, l)
+			}
+			this.stmt(p.parts![2])
+		}
+		this.br(op.Br, loop)
+		this.op(op.End)
+		this.op(op.End)
+		this.scopes.leave()
+	}
+
+	/// for over a range, its increment tested against one past its last value, which wraps to the least past the
+	/// greatest: an early exit LLVM vectorizes; a `for (const x of …)` over a tuple or what eached says, an Each of a
+	/// Readonly local, which mono unrolls where it knows the elements; else over the elements by index ([for]).
+	private forStmt(p: Node) {
+		const pattern = p.parts![1]
+		const over = p.parts![2]
+		const ro = isTok(p.parts![0], "const")
+		this.scopes.enter()
+		const exit = this.open(op.Block, kind.None)
+		if (over.kind == "binary" && over.t.kind == "...") {
+			const t = this.ty(over.type!)
+			const i = this.temp(t)
+			const last = this.temp(t)
+			this.value(over.parts![0], over.type!)
+			this.op(op.SetLocal, i)
+			this.value(over.parts![1], over.type!)
+			this.op(op.SetLocal, last)
+			this.compareLocals(i, last, op.Gt)
+			this.br(op.BrIf, exit)
+			this.increment(last, t)
+			const loop = this.open(op.Loop)
+			const next = this.open(op.Block, kind.None)
+			this.op(op.Local, i)
+			this.bind(pattern, ro)
+			this.loop(p.parts![3], exit, next)
+			this.op(op.End)
+			this.increment(i, t)
+			this.compareLocals(i, last, op.Eq)
+			this.br(op.BrIf, exit)
+			this.br(op.Br, loop)
+		} else if (over.type!.kind == "tuple" || eached(over.type!) && ro && pattern.kind == "token") {
+			if (pattern.kind != "token") {
+				throw this.fail(pattern, "a pattern in a for over a tuple")
+			}
+			this.expr(over)
+			const l = this.local(this.text(pattern), this.ty(pattern.type!), decl.Readonly)
+			// The param a Type the local holds stands for, or a field of it, is that Type: Of the local.
+			for (const key of ["", "type"]) {
+				const held = standsFor((if (key == "") pattern.type else pattern.type!.member(key)) ?? Null)
+				if (held?.kind == "param") {
+					this.holds.set(held!.id, this.prog.type(kind.Of, l, if (key == "") 0 else this.prog.intern(key)))
+				}
+			}
+			this.loop(p.parts![3], exit, this.open(op.Each, l))
+		} else {
+			const xs = this.temp(this.ty(over.type!))
+			const i = this.temp(kind.I32)
+			this.expr(over)
+			this.op(op.SetLocal, xs)
+			this.int(kind.I32, 0)
+			this.op(op.SetLocal, i)
+			const loop = this.open(op.Loop)
+			this.op(op.Local, i)
+			this.op(op.Local, xs)
+			this.op(op.Field, this.prog.intern("length"))
+			this.op(op.Ge)
+			this.br(op.BrIf, exit)
+			const next = this.open(op.Block, kind.None)
+			this.op(op.Local, xs)
+			this.op(op.Local, i)
+			this.op(op.Subscript)
+			this.bind(pattern, ro)
+			this.loop(p.parts![3], exit, next)
+			this.op(op.End)
+			this.increment(i, kind.I32)
+			this.br(op.Br, loop)
+		}
+		this.op(op.End)
+		this.op(op.End)
+		this.scopes.leave()
+	}
+
+	private compareLocals(a: i32, b: i32, o: Opcode) {
+		this.op(op.Local, a)
+		this.op(op.Local, b)
+		this.op(o)
+	}
+
+	private increment(l: i32, t: i32) {
+		this.op(op.Local, l)
+		this.int(t, 1)
+		this.op(op.Add)
+		this.op(op.SetLocal, l)
+	}
+
+	/// The body of a loop, whose break leaves the block at level exit and continue the one at level next.
+	private loop(body: Node, exit: i32, next: i32) {
+		this.loops.push(new Loop(exit, next))
+		this.block(body)
+		this.loops.pop()
+	}
+
+	/// Lowers switch p, of result t: its subject evaluated once into a Readonly local, which mono knows where it is
+	/// static ([Reflection]), then per case, in order, an If of whether a label matches with the body body lowers, the
+	/// cases after it in its Else, and the default, or an Unreachable, innermost.
+	private cases[E](p: Node, t: i32, body: (b: Node) => void throws E) throws E | CompileError {
+		const s = p.parts![0]
+		const subject = this.code.local(0, this.ty(s.type!), decl.Readonly)
+		this.expr(s)
+		this.op(op.SetLocal, subject)
+		this.mark(op.Switch)
+		let fallback: Node | null = null
+		let depth = 0
+		for (const c of p.parts!.slice(1, p.parts!.length)) {
+			const b = c.parts![c.parts!.length - 1]
+			if (c.t.kind == "default") {
+				fallback = b
+				continue
+			}
+			const labels = c.parts!.slice(0, c.parts!.length - 1)
+			for (const i of 0 ... labels.length - 1) {
+				this.match(labels[i], s.type!, subject)
+				if (i > 0) {
+					this.op(op.Or)
+				}
+			}
+			this.op(op.If, t)
+			body(b)
+			this.op(op.Else)
+			depth++
+		}
+		if (fallback != null) {
+			body(fallback!)
+		} else if (t != kind.None) {
+			this.op(op.Unreachable)
+		}
+		for (const _ of 1 ... depth) {
+			this.op(op.End)
+		}
+	}
+
+	/// Pushes whether case label l matches the subject, of type st, in local s ([switch]), marked a Case.
+	private match(l: Node, st: Type, s: i32) {
+		if (isTok(l, "null") || this.isType(l) && !isTypeValue(st)) {
+			this.isOf(s, st, l.type!)
+			return this.mark(op.Case, this.written(l))
+		}
+		this.op(op.Local, s)
+		if (l.kind == "binary" && l.t.kind == "...") {
+			this.value(l.parts![0], st)
+			this.op(op.Ge)
+			this.open(op.If, kind.Bool)
+			this.op(op.Local, s)
+			this.value(l.parts![1], st)
+			this.op(op.Le)
+			this.op(op.Else)
+			this.op(op.False)
+			this.op(op.End)
+		} else {
+			const t = st.join(l.type!) ?? st
+			this.cast(this.ty(st), this.ty(t))
+			this.value(l, t)
+			this.op(op.Eq)
+		}
+		this.mark(op.Case)
+	}
+
+	/// Pushes whether the value in local s, of type st, is of type t: of a literal of t by value, as a literal is held
+	/// as its base ([Literal types]), of its other members by Is.
+	private isOf(s: i32, st: Type, t: Type) {
+		const others = t.alternatives().filter(m => m.kind != "literal")
+		let n = 0
+		if (others.length > 0) {
+			this.op(op.Local, s)
+			this.op(op.Is, this.ty(Type.union(others)))
+			n++
+		}
+		for (const m of this.literals(t)) {
+			const j = this.ty(compared(st, m) ?? st)
+			this.op(op.Local, s)
+			this.cast(this.ty(st), j)
+			switch (m.base!.kind) {
+				case "string": this.op(op.Str, this.prog.intern(unquoted(m.text)))
+				case "bool": this.op(if (m.text == "true") op.True else op.False)
+				default: this.int(this.ty(m.base!), integer(m.text))
+			}
+			this.cast(this.ty(m.base!), j)
+			this.op(op.Eq)
+			if (n > 0) {
+				this.op(op.Or)
+			}
+			n++
+		}
+	}
+
+	/// The literals of union t in the order of the lowered union, by hash: the checker's, as it made them, is not the
+	/// same in every program.
+	private literals(t: Type): Type[] {
+		const ls = t.alternatives().filter(m => m.kind == "literal")
+		const hash = (m: Type) => this.prog.hash(this.u.ty(m, true, this))
+		sortBy(ls, (a, b) => hash(a) < hash(b))
+		return ls
+	}
+
+	/// Pushes whether string p spells one of string literal types t: its words compared with those of each literal of
+	/// up to 15 bytes, a chain on the first that LLVM makes a compare tree, then its length with those of the longer
+	/// ones and a binary search of those of that length; where p is a local or a member, the one it spells is stored
+	/// there, so that p narrowed to t holds the program's one value of it ([Literal types]); a local so stored to is
+	/// not Readonly, lest mono take the last for what it holds.
+	private spelled(p: Node, t: Type): i32 {
+		const local = p.kind == "token" && p.symbol == "" && this.find(this.text(p)) != null
+		const at = if (local || p.kind == "member") this.place(p, true) else null
+		if (local) {
+			this.code.locals[at!.a].mods &= ~decl.Readonly
+		}
+		if (at == null) {
+			this.expr(p)
+		} else {
+			this.load(at!)
+		}
+		const v = this.temp(this.ty(String))
+		this.op(op.SetLocal, v)
+		const ls = t.alternatives().map(m => unquoted(m.text))
+		sortBy(ls, (a, b) => a.length < b.length || a.length == b.length && a < b)
+		const w = this.temp(kind.U64)
+		this.strWord(v, 0)
+		this.op(op.SetLocal, w)
+		const short = ls.filter(l => l.length <= 15)
+		for (const l of short) {
+			this.op(op.Local, w)
+			this.int(kind.U64, word(l, 0))
+			this.op(op.Eq)
+			if (l.length > 7) {
+				this.open(op.If, kind.Bool)
+				this.strWord(v, 1)
+				this.int(kind.U64, word(l, 1))
+				this.op(op.Eq)
+				this.op(op.Else)
+				this.op(op.False)
+				this.op(op.End)
+			}
+			this.open(op.If, kind.Bool)
+			this.found(at, l)
+		}
+		const long = ls.filter(l => l.length > 15)
+		const lens = unique(long.map(l => l.length))
+		for (const len of lens) {
+			this.op(op.Local, v)
+			this.op(op.Field, this.prog.intern("length"))
+			this.int(kind.I32, len)
+			this.op(op.Eq)
+			this.open(op.If, kind.Bool)
+			this.search(v, long.filter(l => l.length == len), at)
+			this.op(op.Else)
+		}
+		this.ends(short.length + lens.length)
+		return kind.Bool
+	}
+
+	/// Pushes word i of the string in local v as a short string holds it (builtin/string.bob).
+	private strWord(v: i32, i: i32) {
+		this.op(op.Local, v)
+		this.int(kind.U64, i)
+		this.callBuiltin("strWord", 0)
+	}
+
+	/// Pushes whether the string in local v is one of literals ls, sorted, by binary search, stored at at as spelled.
+	private search(v: i32, ls: string[], at: Place | null) {
+		if (ls.length == 0) {
+			this.op(op.False)
+			return
+		}
+		const mid = ls.length >> 1
+		const c = this.temp(kind.I32)
+		this.op(op.Local, v)
+		this.op(op.Str, this.prog.intern(ls[mid]))
+		this.callBuiltin("strCompare", 0)
+		this.op(op.SetLocal, c)
+		this.op(op.Local, c)
+		this.int(kind.I32, 0)
+		this.op(op.Eq)
+		this.open(op.If, kind.Bool)
+		this.found(at, ls[mid])
+		this.op(op.Local, c)
+		this.int(kind.I32, 0)
+		this.op(op.Lt)
+		this.open(op.If, kind.Bool)
+		this.search(v, ls.slice(0, mid), at)
+		this.op(op.Else)
+		this.search(v, ls.slice(mid + 1, ls.length), at)
+		this.op(op.End)
+		this.op(op.End)
+	}
+
+	/// Pushes true, after storing literal l at at as spelled, then Else.
+	private found(at: Place | null, l: string) {
+		if (at != null && at!.store != op.SetGlobal) {
+			this.parts(at!)
+			this.op(op.Str, this.prog.intern(l))
+			this.cast(this.ty(String), at!.type)
+			this.op(at!.store, at!.a, at!.b)
+		}
+		this.op(op.True)
+		this.op(op.Else)
+	}
+
+	/// Ends n Ifs, each false in its last Else.
+	private ends(n: i32) {
+		this.op(op.False)
+		for (const _ of 0 ... n - 1) {
+			this.op(op.End)
+		}
+	}
+
+	/// Whether case label p names a type rather than a value.
+	private isType(p: Node): bool {
+		if (p.kind == "paren" || p.kind == "index" || p.kind == "binary" && p.t.kind == "|") {
+			return this.isType(p.parts![0])
+		}
+		if (!isTok(p, "ident") || p.symbol == "" && this.find(this.text(p)) != null) {
+			return false
+		}
+		const d = this.global(p)
+		if (d != null) {
+			return this.names(d!)
+		}
+		for (const t of basics) {
+			if (showType(t) == this.text(p)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	/// Whether top-level or static decl d names a type.
+	private names(d: i32): bool {
+		const k = this.prog.decls[d].kind
+		return k == decl.Class || k == decl.Interface || k == decl.Alias
+	}
+
+	private tryStmt(p: Node) {
+		this.open(op.Try)
+		this.block(p.parts![0])
+		const c = child(p, "catch")
+		if (c != null) {
+			this.scopes.enter()
+			const ann = after(c!, ":")
+			const t = if (ann == null) kind.None else this.ty(ann.type!)
+			const l = this.temp(t)
+			this.op(op.Catch, t, l)
+			if (ann != null) {
+				this.annotate(ann!, t)
+				this.op(op.Local, l)
+				this.bind(c!.parts![0])
+			}
+			this.block(c!.parts![c!.parts!.length - 1])
+			this.scopes.leave()
+		}
+		const f = after(p, "finally")
+		if (f != null) {
+			this.op(op.Finally)
+			this.block(f!)
+		}
+		this.op(op.End)
+	}
+
+	/// Asserts p, a conjunct at a time; a failure shows p's source, and on a line each, the source and value of each
+	/// subexpression of it that was evaluated, but of strings == compares, how their lines differ.
+	private assert(p: Node) {
+		if (p.kind == "binary" && p.t.kind == "&&") {
+			this.assert(p.parts![0])
+			return this.assert(p.parts![1])
+		}
+		const texts = p.kind == "binary" && p.t.kind == "==" && p.parts!.every(q => textual(q.type!))
+		this.shown = if (texts) [...p.parts!] else []
+		this.watch(p, true)
+		this.kept = this.shown.map(q => -1)
+		this.value(p, Bool)
+		this.open(op.If, kind.None)
+		this.op(op.Else)
+		this.op(op.Str, this.prog.intern(this.brief(p)))
+		for (const i of (if (texts) 2 else 0) ... this.shown.length - 1) {
+			// the strings compared show as their diff
+			const q = this.shown[i]
+			if (this.kept[i] >= 0) {
+				this.op(op.Str, this.prog.intern(`\n  ${this.brief(q)}: `))
+				this.op(op.Add)
+				this.op(op.Local, this.kept[i])
+				this.callBuiltin("item", this.u.list([q.type!], false, this))
+				this.op(op.Add)
+			}
+		}
+		if (texts) {
+			for (const i of 0 ... 1) {
+				this.op(op.Local, this.kept[i])
+				this.cast(this.ty(p.parts![i].type!), kind.String)
+			}
+			this.callBuiltin("diff", 0)
+			this.op(op.Add)
+		}
+		this.op(op.Fail)
+		this.op(op.End)
+		this.shown = []
+	}
+
+	/// The source of p, of its first line only, then …, if it has more.
+	private brief(p: Node): string {
+		const s = sourceOf(this.u.src, p)
+		const nl = indexOf(s, "\n")
+		return if (nl < 0) s else `${s.slice(0, nl)} …`
+	}
+
+	/// Adds to shown p's subexpressions, and p unless it is false when its assert fails, top: those evaluated whatever
+	/// their values, and of an || in top, its sides; those that name something, once each, but not functions nor what
+	/// holds a Type, known only when compiling, nor links after a ?., parentheses, or array, object and template
+	/// literals, which show what is in them.
+	private watch(p: Node, top: bool) {
+		const link = isLink(p) && optional(p)
+		if (!top
+			&& names(p)
+			&& !link
+			&& !["paren", "array", "object", "template"].includes(p.kind)
+			&& p.type != null
+			&& p.type!.kind != "function"
+			&& !holdsType(this.prog, this.ty(p.type!))
+			&& !this.shown.some(q => this.brief(q) == this.brief(p))) {
+			this.shown.push(p)
+		}
+		const or = p.kind == "binary" && p.t.kind == "||"
+		const branches = p.kind == "binary" && ["&&", "||", "??"].includes(p.t.kind) && !(top && or)
+			|| link
+			|| ["ifExpr", "switchExpr", "chain"].includes(p.kind)
+		for (const q of if (p.kind == "arrow") [] else if (branches) [p.parts![0]] else p.parts ?? []) {
+			this.watch(q, top && (or || p.kind == "paren"))
+		}
+	}
+
+	/// Asserts that x throws a value equal to e, trapping if it returns; a value of another type propagates.
+	private throws(x: Node, e: Node) {
+		const t = this.ty(e.type!)
+		this.open(op.Try)
+		this.expr(x)
+		this.op(op.Drop)
+		this.op(op.False)
+		this.op(op.Assert)
+		const l = this.temp(t)
+		this.op(op.Catch, t, l)
+		this.op(op.Local, l)
+		this.expr(e)
+		this.compare("==", e.type!)
+		this.op(op.Assert)
+		this.op(op.End)
+	}
+
+	private jump(p: Node) {
+		const x = if (p.parts!.length > 0) p.parts![0] else null
+		const loop = if (this.loops.length > 0) this.loops[this.loops.length - 1] else null
+		switch (p.t.kind) {
+			case "return":
+				if (x == null) {
+					this.nul(this.result)
+				} else {
+					this.value(x!, this.result)
+				}
+				this.op(op.Return)
+			case "throw":
+				this.expr(x!)
+				this.op(op.Throw, this.ref(this.u.l.builtin("show")), this.u.list([x!.type!], false, this))
+			case "assert":
+				const was = this.asserting
+				this.asserting = true
+				const e = after(p, "throws")
+				if (e == null) {
+					this.assert(x!)
+				} else {
+					this.throws(x!, e!)
+				}
+				this.asserting = was
+			case "break": this.br(op.Br, loop!.exit)
+			default: this.br(op.Br, loop!.next)
+		}
+	}
+
+	/// Stores the value on the stack into the locals pattern p binds, of its type ([Variables]); or, with temps, the
+	/// elements they hold; a Pattern of the type p is declared as, spelled.
+	private bind(p: Node, ro: bool = false, temps: i32[] = [], spelled = 0) {
+		const t = this.ty(p.type!)
+		if (p.kind == "token" || p.kind == "prop") {
+			return this.op(op.SetLocal, this.declare(this.text(p), t, if (ro) decl.Readonly else 0))
+		}
+		const tmp = if (temps.length > 0) -1 else this.temp(t)
+		const pt = p.type!
+		if (tmp >= 0) {
+			this.op(op.SetLocal, tmp)
+			this.mark(op.Pattern, spelled)
+		}
+		if (tmp >= 0 && p.kind == "array" && pt.kind != "tuple") {
+			let n = 0
+			for (const q of p.parts!) {
+				n += if (q.kind == "unary") 0 else 1
+			}
+			this.op(op.Local, tmp)
+			this.op(op.Unpack, n)
+			this.op(op.Drop)
+		}
+		for (const i of 0 ... p.parts!.length - 1) {
+			const q = p.parts![i]
+			this.op(op.Local, if (tmp >= 0) tmp else temps[i])
+			if (q.kind == "unary" && pt.kind == "array") {
+				this.int(kind.I32, i)
+				this.op(op.Local, tmp)
+				this.op(op.Field, this.prog.intern("length"))
+				this.method(pt, "slice")
+				this.bind(q.parts![0], ro)
+			} else if (q.kind == "unary" && p.kind == "array") {
+				// Of a tuple or T[n], made of the elements left.
+				if (pt.rest) {
+					throw this.fail(q, "a rest of a tuple with a rest")
+				}
+				const n = if (pt.kind == "tuple") pt.types.length else pt.n
+				for (const j of i ... n - 1) {
+					this.read(pt, `${j}`, element(pt, j)!, true)
+					this.op(op.Local, tmp)
+				}
+				this.op(op.Drop)
+				this.op(op.Array, this.ty(q.parts![0].type!), n - i, 0)
+				this.bind(q.parts![0], ro)
+			} else if (q.kind == "unary") {
+				this.op(op.Object, this.ty(q.parts![0].type!), 1, this.code.list([0])) // {...tmp} of the unnamed fields
+				this.bind(q.parts![0], ro)
+			} else if (p.kind == "array") {
+				const e = element(pt, i)!
+				if (tmp >= 0) {
+					this.read(pt, `${i}`, e, true)
+				}
+				const d = if (q.kind == "binary") q.parts![1] else null
+				if (d != null) {
+					this.orElse(e, () => this.value(d!, e.nonNull()), e.nonNull())
+				}
+				this.bind(if (d != null) q.parts![0] else q, ro)
+			} else {
+				const key = this.key(q.t)
+				const f = pt.member(key)!
+				this.read(pt, key, f)
+				const d = after(q, "=")
+				if (d != null) {
+					this.orElse(f, () => this.value(d!, f.nonNull()), f.nonNull())
+				}
+				this.bind(after(q, ":") ?? q, ro)
+			}
+		}
+	}
+
+	/// Replaces the value of t on the stack, if null, by what alt pushes, as a value of to.
+	private orElse[E](t: Type, alt: () => void throws E, to: Type) throws E | CompileError {
+		const tmp = this.temp(this.ty(t))
+		this.op(op.SetLocal, tmp)
+		this.op(op.Local, tmp)
+		this.op(op.Is, kind.Null)
+		this.open(op.If, this.ty(to))
+		alt()
+		this.op(op.Else)
+		this.op(op.Local, tmp)
+		this.cast(this.ty(t), this.ty(t.nonNull()))
+		this.cast(this.ty(t.nonNull()), this.ty(to))
+		this.op(op.End)
+	}
+
+	/// Pushes null as a value of t.
+	private nul(t: Type) {
+		this.op(op.Null)
+		this.cast(kind.Null, this.ty(t))
+	}
+
+	/// Pushes the zero value of t ([Variables]).
+	private zero(t: Type) {
+		const id = this.ty(t)
+		if (id == kind.Type) {
+			return this.op(op.Type, kind.Null)
+		}
+		if (t.kind == "param" || t.kind == "fixed") {
+			this.callBuiltin("zero", this.u.list([t], false, this)) // its instantiation's, a fixed array's whole
+			return
+		}
+		switch (t.kind) {
+			case "int": this.int(id, 0)
+			case "float": this.real(id, 0.0)
+			case "bool": this.op(op.False)
+			case "string": this.op(op.Str, 0)
+			default: this.nul(t)
+		}
+	}
+
+	private assign(p: Node) {
+		const target = p.parts![0]
+		const how = p.t.kind
+		if (target.kind == "array") {
+			const temps = this.elements(target, p.parts![1])
+			if (temps.length == 0) {
+				this.to(p.parts![1], this.ty(target.type!))
+			}
+			return this.unpack(target, temps)
+		}
+		const at = this.place(target, how != "=")
+		if (how == "=") {
+			this.to(this.copied(target, p.parts![1]), at.type)
+			return this.op(at.store, at.a, at.b)
+		}
+		if (how == "??=") {
+			this.load(at)
+			this.op(op.Is, kind.Null)
+			this.open(op.If, kind.None)
+			this.mark(op.Compound)
+			this.parts(at)
+			this.to(p.parts![1], at.type)
+			this.op(at.store, at.a, at.b)
+			return this.op(op.End)
+		}
+		this.parts(at)
+		this.load(at)
+		const t = target.type!
+		const step = how == "++" || how == "--"
+		if (step && t.kind == "float") {
+			this.real(this.ty(t), 1.0)
+		} else if (step) {
+			this.int(this.ty(t), 1)
+		} else {
+			this.to(p.parts![1], at.type)
+		}
+		this.arith(opcode(how.slice(0, if (step) 1 else how.length - 1)), t)
+		this.op(at.store, at.a, at.b)
+		this.mark(if (step) op.Step else op.Compound)
+	}
+
+	/// What `target = p` stores: of `{...v}` into a field embedding v's class, v, which storing copies into place without
+	/// making the literal first ([Classes and interfaces]); else p.
+	private copied(target: Node, p: Node): Node {
+		const o = if (target.kind == "member") target.parts![0].type! else null
+		const f = if (o?.kind == "class") members(o!).find(f => f.name == this.text(target.parts![1])) else null
+		const s = if (f?.embedded == true && p.kind == "object" && p.parts!.length == 1) p.parts![0] else null
+		return if (s?.kind == "unary" && this.ty(f!.type) == this.ty(s!.parts![0].type!)) s!.parts![0] else p
+	}
+
+	/// Stores the tuple on the stack, or the elements temps hold, into the places array pattern p lists, each assigned
+	/// in order.
+	private unpack(p: Node, temps: i32[] = []) {
+		const t = p.type!
+		const tmp = if (temps.length > 0) -1 else this.temp(this.ty(t))
+		if (tmp >= 0) {
+			this.op(op.SetLocal, tmp)
+			this.mark(op.Pattern)
+		}
+		for (const i of 0 ... p.parts!.length - 1) {
+			const q = p.parts![i]
+			if (q.kind == "unary") {
+				throw this.fail(q, "a rest in an assignment")
+			}
+			const at = if (q.kind == "array") null else this.place(q, false)
+			this.op(op.Local, if (tmp >= 0) tmp else temps[i])
+			const e = if (tmp >= 0) this.read(t, `${i}`, element(t, i)!) else this.ty(element(t, i)!)
+			if (at == null) {
+				this.unpack(q)
+			} else {
+				this.cast(e, at!.type)
+				this.op(at!.store, at!.a, at!.b)
+			}
+		}
+	}
+
+	/// The elements of array literal v, each kept in a temp as one of array pattern p's type, for bind or unpack to take
+	/// in place of the array, which is then not made, each a Pattern of spelled; none unless v has an element for each of
+	/// p's and no spread.
+	private elements(p: Node, v: Node, spelled = 0): i32[] {
+		const temps: i32[] = []
+		if (p.kind != "array"
+			|| v.kind != "array"
+			|| v.parts!.length != p.parts!.length
+			|| p.parts!.some(q => q.kind == "unary")
+			|| v.parts!.some(e => e.kind == "unary" && e.t.kind == "...")) {
+			return temps
+		}
+		for (const i of 0 ... v.parts!.length - 1) {
+			const e = element(p.type!, i)!
+			this.value(v.parts![i], e)
+			temps.push(this.temp(this.ty(e)))
+			this.op(op.SetLocal, temps[i])
+			this.mark(op.Pattern, spelled)
+		}
+		return temps
+	}
+
+	/// Where assignment target p is, with its object and index pushed, or if saved kept in temps for parts to push,
+	/// each marked Kept.
+	private place(p: Node, saved: bool): Place {
+		const l = if (p.kind == "token" && p.symbol == "") this.find(this.text(p)) else null
+		if (l != null) {
+			const at = new Place(op.Local, op.SetLocal, l!)
+			at.type = this.code.locals[l!].type
+			return at
+		}
+		const d = this.global(p)
+		if (d != null) {
+			const at = new Place(op.Global, op.SetGlobal, this.ref(d!), this.exact(this.ownerArgs(p)))
+			at.type = this.varType(d!, p)
+			return at
+		}
+		const r = p.parts![0]
+		if (saved
+			&& p.kind == "index"
+			&& r.type!.kind == "fixed"
+			&& (r.kind == "token" || r.kind == "member" || r.kind == "index")) {
+			// A fixed array is a value; a copy of it in a temp would take the update.
+			const at = new Place(op.Subscript, op.SetSubscript)
+			at.type = this.ty(p.type!)
+			at.array = this.place(r, true)
+			this.expr(p.parts![1])
+			at.index = this.temp(this.ty(p.parts![1].type!))
+			this.op(op.SetLocal, at.index)
+			this.mark(op.Kept)
+			return at
+		}
+		// A local's member's object is the local, loaded again before the value, not kept in a temp; unless narrowed, as
+		// loaded it is cast.
+		const loc = if (saved && p.kind == "member" && r.kind == "token" && r.symbol == "") this.find(this.text(r))
+			else null
+		const i = if (p.kind == "index") p.parts![1] else null
+		const key = if (i == null) this.text(p.parts![1]) else this.fieldKey(i!, r.type!)
+		const own = if (loc != null
+			&& (key == null || through(r.type!, key!) == null)
+			&& this.code.locals[loc!].type == this.ty(r.type!)) loc
+			else null
+		const o = if (own != null) r.type! else this.promote(this.receiver(p, -1), key)
+		const at = if (key != null) this.slot(o, key!) else new Place(op.Subscript, op.SetSubscript)
+		at.type = this.ty(p.type!)
+		if (key == null) {
+			this.expr(i!)
+		}
+		if (saved) {
+			if (key == null) {
+				at.index = this.temp(this.ty(i!.type!))
+				this.op(op.SetLocal, at.index)
+				this.mark(op.Kept)
+			}
+			at.obj = own ?? this.temp(this.ty(o))
+			if (own == null) {
+				this.op(op.SetLocal, at.obj)
+				this.mark(op.Kept)
+			}
+		}
+		return at
+	}
+
+	/// Pushes the object and index of place at kept in temps.
+	private parts(at: Place) {
+		if (at.array != null) {
+			this.load(at.array!)
+		}
+		if (at.obj >= 0) {
+			this.op(op.Local, at.obj)
+		}
+		if (at.index >= 0) {
+			this.op(op.Local, at.index)
+		}
+	}
+
+	private load(at: Place) {
+		this.parts(at)
+		this.op(at.load, at.a, at.b)
+	}
+
+	/// Where member name of a value of type o is: a class's field by its decl, anything else's by name.
+	private slot(o: Type, name: string): Place {
+		const d = if (o.kind == "class") this.u.l.member(o, name) else null
+		if (d != null && this.prog.decls[d!].kind == decl.Var) {
+			return new Place(op.Member, op.SetMember, this.ref(d!))
+		}
+		return new Place(op.Field, op.SetField, this.prog.intern(name))
+	}
+
+	/// Pushes member name, of type t, of the value of type o on the stack, or for an array's or fixed array's index the
+	/// element there.
+	private read(o: Type, name: string, t: Type, indexed: bool = false): i32 {
+		if (indexed && o.kind != "tuple") {
+			this.int(kind.I32, integer(name))
+			this.op(op.Subscript)
+		} else {
+			const at = this.slot(o, name)
+			this.op(at.load, at.a)
+		}
+		return this.ty(t)
+	}
+
+	/// Pushes the value of p, and returns its type there, which expr casts to p's.
+	private raw(p: Node): i32 {
+		const t = p.type!
+		switch (p.kind) {
+			case "token": return this.atom(p)
+			case "prop": return this.named(p)
+			case "paren":
+				this.expr(p.parts![0])
+				return this.ty(p.parts![0].type!)
+			case "unary": return this.unary(p)
+			case "binary": return this.binary(p)
+			case "chain": return this.chain(p)
+			case "member", "index", "call", "postfix":
+				if (!optional(p)) {
+					return this.link(p, -1)
+				}
+				const level = this.open(op.Block, this.ty(t))
+				this.cast(this.link(p, level), this.ty(t))
+				this.op(op.End)
+			case "new": return this.construct(p)
+			case "array":
+				if (t.kind == "tuple" && t.rest) {
+					throw this.fail(p, "a literal of a tuple with a rest")
+				}
+				if (p.parts!.length > 0) {
+					const k = this.constVal(p, t)
+					if (k >= 0) {
+						this.op(op.Const, k)
+						return this.prog.consts[k].type
+					}
+				}
+				this.spread(op.Array, t, p.parts!, (q: Node, i: i32) => this.value(q, element(t, i)!))
+			case "object":
+				// An Object op places each field once and props only before its spreads, so it makes the object of the
+				// parts up to the first prop after a spread or naming a field again; each later part, in source order, is
+				// set on it or, a spread, makes it anew. Its temp's SetLocal and last load are marked a Spread.
+				let n = 0
+				while (n < p.parts!.length
+					&& p.parts![n].kind != "unary"
+					&& !p.parts!.slice(0, n).some(q => this.key(q.t) == this.key(p.parts![n].t))) {
+					n++
+				}
+				while (n < p.parts!.length && p.parts![n].kind == "unary") {
+					n++
+				}
+				this.spread(op.Object, t, p.parts!.slice(0, n), (q: Node, i: i32) => this.prop(q))
+				if (n == p.parts!.length) {
+					return this.ty(t)
+				}
+				const ot = this.ty(t)
+				const o = this.temp(ot)
+				this.op(op.SetLocal, o)
+				this.mark(op.Spread)
+				for (const q of p.parts!.slice(n, p.parts!.length)) {
+					this.op(op.Local, o)
+					if (q.kind == "unary") {
+						this.expr(q.parts![0])
+						this.op(op.Object, ot, 2, this.code.list([0, 1]))
+						this.op(op.SetLocal, o)
+					} else {
+						this.prop(q)
+						this.op(op.SetField, this.prog.intern(this.key(q.t)))
+					}
+				}
+				this.op(op.Local, o)
+				this.mark(op.Spread)
+			case "arrow": this.closure("", t, p.parts![0], arrowBody(p), p)
+			case "ifExpr":
+				this.cond(p.parts![0], this.ty(t))
+				this.value(p.parts![1], t)
+				this.op(op.Else)
+				this.value(p.parts![2], t)
+				this.op(op.End)
+			case "switchExpr": this.cases(p, this.ty(t), (v: Node) => this.value(v, t))
+			case "template":
+				// Each piece converted by toString, a string as is, and added to those before it.
+				let n = 0
+				const part = (pushed: i32) => {
+					n += pushed
+					if (n == 2) {
+						this.op(op.Add)
+						this.mark(op.Template)
+						n = 1
+					}
+				}
+				part(this.piece(p.t))
+				for (const q of p.parts!) {
+					if (isTok(q, "templateMid") || isTok(q, "templateTail")) {
+						part(this.piece(q.t))
+					} else {
+						this.expr(q)
+						this.toString(q.type!)
+						part(1)
+					}
+				}
+				if (n == 0) {
+					this.op(op.Str, 0)
+				}
+			default: throw this.fail(p, p.kind)
+		}
+		return this.ty(t)
+	}
+
+	/// Pushes the text of a template's token, unless empty, and returns how many strings it pushed.
+	private piece(t: Tok): i32 {
+		const s = this.u.text(t)
+		// unquoted drops a piece's first and last char: ` or } before, and ` or the { of ${ after
+		const text = unquoted(if (endsWith(s, "${")) s.slice(0, s.length - 1) else s)
+		if (text == "") {
+			return 0
+		}
+		this.op(op.Str, this.prog.intern(text))
+		return 1
+	}
+
+	private atom(p: Node): i32 {
+		const t = p.type!
+		switch (p.t.kind) {
+			case "ident", "this": return this.named(p)
+			case "int", "float": this.number(p, t)
+			case "string", "template":
+				if (t.kind == "int") { // a char ([Numbers and constants])
+					this.int(this.ty(t), codePoint(unquoted(this.text(p)), 0)[0])
+					this.mark(op.Char)
+					return this.ty(t)
+				}
+				this.op(op.Str, this.prog.intern(unquoted(this.text(p))))
+				if (p.t.kind == "template") {
+					this.mark(op.Template) // of no value
+				}
+			case "true": this.op(op.True)
+			case "false": this.op(op.False)
+			default: this.op(op.Null)
+		}
+		return this.ty(t)
+	}
+
+	/// Pushes number literal p as a t, negated if negate.
+	private number(p: Node, t: Type, negate: bool = false) {
+		const s = this.text(p)
+		if (t.kind == "float" || t.kind == "param" && t.each((m: Type) => m.kind == "float")) {
+			const f = float(s)
+			this.real(this.ty(t), if (negate) -f else f)
+		} else {
+			const v = integer(s)
+			this.int(this.ty(t), if (negate) -v else v)
+			if (s.length > 2 && s[0] == zero && isAlphabetic(s[1])) {
+				this.mark(if (s[1] == x) op.Hex else if (s[1] == o) op.Octal else op.Binary)
+			}
+		}
+	}
+
+	/// Interns constant expression p as a Program.consts entry of type want, or returns -1 if p is not a compile-time
+	/// constant (or its type is open / holds Types), of a distinct type its base's, as a value of one is held.
+	private constVal(p: Node, want: Type): i32 {
+		if (p.kind == "paren") {
+			return this.constVal(p.parts![0], want)
+		}
+		const wt = this.ty(erased(want))
+		if (!this.prog.closed(wt) || holdsType(this.prog, wt)) {
+			return -1
+		}
+		const prog = this.prog
+		const wk = prog.kind(wt)
+		if (wk == kind.Union) {
+			const pt = p.type!
+			return if (pt.kind != "union" && want.alternatives().includes(pt)) this.constVal(p, pt) else -1
+		}
+		const base = if (wk == kind.Literal) prog.a(wt) else wt
+		if (p.kind == "array") {
+			const ps = p.parts ?? []
+			if ((want.kind != "array" && want.kind != "fixed" && want.kind != "tuple")
+				|| want.kind == "tuple" && want.rest
+				|| ps.some(q => q.kind == "unary" && q.t.kind == "...")) {
+				return -1
+			}
+			if (wk == kind.Array || wk == kind.FixedArray) {
+				const elem = prog.a(wt)
+				if (isScalarBlobElem(elem)) {
+					const w = new Writer()
+					for (const q of ps) {
+						if (!this.packScalar(w, q, elem)) {
+							return -1
+						}
+					}
+					return prog.constBlob(wt, prog.intern(w.bytes))
+				}
+			}
+			const items: i32[] = []
+			for (const i of 0 ... ps.length - 1) {
+				const c = this.constVal(ps[i], element(want, i)!)
+				if (c < 0) {
+					return -1
+				}
+				items.push(c)
+			}
+			return prog.constComposite(wt, items)
+		}
+		if (base == kind.Null) {
+			return if (isTok(p, "null")) prog.constNull() else -1
+		}
+		if (base == kind.Bool) {
+			const b = this.constBoolVal(p)
+			return if (b == null) -1 else prog.constBool(b!)
+		}
+		if (base == kind.String) {
+			if (isTok(p, "string") || isTok(p, "template")) {
+				return prog.constStr(prog.intern(unquoted(this.text(p))))
+			}
+			const lt = this.literalType(p)
+			return if (lt != null && lt!.base == String) prog.constStr(prog.intern(unquoted(lt!.text))) else -1
+		}
+		if (kind.isFloat(base) || kind.isInt(base)) {
+			const n = this.constNum(p, kind.isFloat(base))
+			if (n == null) {
+				return -1
+			}
+			const [s, neg] = n!
+			if (kind.isFloat(base)) {
+				const f = if (neg) -float(s) else float(s)
+				const v = if (base == kind.F32) ((f as f32) as f64) else f
+				return prog.constFloat(base, bits[f64](v) as i64)
+			}
+			const v = if (neg) -integer(s) else integer(s)
+			return prog.constInt(base, v)
+		}
+		return -1
+	}
+
+	/// The literal type of side-effect-free constant reference p (plain ident, or module/static member), else null.
+	private literalType(p: Node): Type | null {
+		if (p.type!.kind != "literal" || p.type!.params.length != 0) {
+			return null
+		}
+		if (isTok(p, "ident")) {
+			return p.type!
+		}
+		if (p.kind == "member") {
+			const o = p.parts![0]
+			if (isTok(o, "ident") && (o.type!.kind == "module" || standsFor(o.type!) != null)) {
+				return p.type!
+			}
+		}
+		return null
+	}
+
+	private constBoolVal(p: Node): bool | null {
+		if (p.kind == "paren") {
+			return this.constBoolVal(p.parts![0])
+		}
+		if (isTok(p, "true") || isTok(p, "false")) {
+			return p.t.kind == "true"
+		}
+		const lt = this.literalType(p)
+		return if (lt != null && lt!.base == Bool) lt!.text == "true" else null
+	}
+
+	/// Extracts [unsigned literal text, negated] from compile-time numeric constant p, else null.
+	private constNum(p: Node, allowFloat: bool): [string, bool] | null {
+		if (p.kind == "paren") {
+			return this.constNum(p.parts![0], allowFloat)
+		}
+		if (p.kind == "unary" && p.t.kind == "-") {
+			const v = this.constNum(p.parts![0], allowFloat)
+			return if (v == null) null else [v![0], !v![1]]
+		}
+		if (isTok(p, "int") || allowFloat && isTok(p, "float")) {
+			return [this.text(p), false]
+		}
+		const lt = this.literalType(p)
+		if (lt != null && lt!.base?.kind == "int") {
+			const s = lt!.text
+			return if (s.length > 0 && s[0] == minus) [s.slice(1, s.length), true] else [s, false]
+		}
+		return null
+	}
+
+	/// Packs scalar constant p of primitive type elem into little-endian Writer w; returns false if not constant.
+	private packScalar(w: Writer, p: Node, elem: i32): bool {
+		if (elem == kind.Bool) {
+			const b = this.constBoolVal(p)
+			if (b == null) {
+				return false
+			}
+			w.u8(if (b!) 1 else 0)
+			return true
+		}
+		const isF = kind.isFloat(elem)
+		const n = this.constNum(p, isF)
+		if (n == null) {
+			return false
+		}
+		const [s, neg] = n!
+		if (elem == kind.F32) {
+			const f = if (neg) -float(s) else float(s)
+			w.fixed(bits[f32](f as f32) as u64, 4)
+		} else if (elem == kind.F64) {
+			const f = if (neg) -float(s) else float(s)
+			w.fixed(bits[f64](f), 8)
+		} else {
+			const v = if (neg) -integer(s) else integer(s)
+			w.fixed(v as u64, kind.width(elem) / 8)
+		}
+		return true
+	}
+
+	/// Pushes the local, top-level declaration, type or builtin name p is.
+	private named(p: Node): i32 {
+		const l = if (p.symbol == "") this.find(this.text(p)) else null
+		if (l != null) {
+			this.op(op.Local, l!)
+			return this.code.locals[l!].type
+		}
+		return this.loadDecl(this.global(p), p)
+	}
+
+	/// The local of the name, captured from the code around if it is one of its locals, or null.
+	private find(name: string): i32 | null {
+		const l = this.scopes.get(name)
+		if (l != null || this.outer == null) {
+			return l
+		}
+		const at = this.outer!.find(name)
+		return if (at == null) null else this.capture(at!)
+	}
+
+	/// The decl of the top-level declaration or static member p names, if it names one.
+	private global(p: Node): i32 | null {
+		const l = this.u.l
+		if (p.kind == "token" || p.kind == "prop") {
+			return if (p.symbol == "") null else l.lift.entries.get(p.symbol)
+		}
+		if (p.kind != "member") {
+			return null
+		}
+		const a = p.parts![0]
+		const name = this.text(p.parts![1])
+		if (isTok(a, "ident") && endsWith(a.symbol, ":")) {
+			return l.lift.entries.get(a.symbol + name)
+		}
+		const c = this.staticOwner(p)
+		const d = if (c != null && c.kind == "class") l.member(c!, name) else null
+		return if (d != null && (this.prog.decls[d!].mods & decl.Static) != 0) d else null
+	}
+
+	/// Pushes the value of decl d, or where it is none or a type, of the type p names, else of the type param it names.
+	private loadDecl(d: i32 | null, p: Node): i32 {
+		const t = p.type!
+		const c = standsFor(t)
+		if (c != null && (d == null || this.names(d!))) {
+			// A generic class named without args is the generic itself, which its instances have as base
+			// ([Reflection]).
+			const generic = d != null && c.kind == "class" && c.params.length > 0
+			return this.typeOf(p, if (generic) this.prog.type(kind.Named, this.u.l.nominal(c!)) else this.ty(c!))
+		}
+		if (d == null) {
+			// Its Type's ([Generics]), the innermost of the name.
+			const ps = this.typeParams.filter(q => showType(q) == this.text(p))
+			this.op(op.Type, this.ty(ps[ps.length - 1]))
+			this.op(op.Field, this.prog.intern("value"))
+			const v = if (t.kind == "int") kind.I64 else kind.String // an integer's an i64, as builtin/type.bob's
+			this.op(op.Cast, v)
+			this.cast(v, this.ty(t))
+			return this.ty(t)
+		}
+		if (t.kind == "function") {
+			this.taint(d!)
+		}
+		this.op(op.Global, this.ref(d!), this.typeArgs(d!, t, p))
+		this.spellArgs(p)
+		return if (this.prog.decls[d!].kind == decl.Var) this.varType(d!, p) else this.ty(t)
+	}
+
+	/// The type of var d that p names: of a static of a generic class, as the instance named has it.
+	private varType(d: i32, p: Node): i32 {
+		const c = this.staticOwner(p)
+		const t = this.u.l.lift.types.get(d)!
+		return this.ty(if (c?.generic == null) t else t.in(c!.generic!, c!.params))
+	}
+
+	/// Pushes the value of link p of an access chain, which branches out of the block at level chain where it is null
+	/// after a ?., and returns its type there.
+	private link(p: Node, chain: i32): i32 {
+		switch (p.kind) {
+			case "member":
+				const d = this.global(p)
+				if (d != null || isTypeValue(p.parts![0].type!) && standsFor(p.parts![0].type!)?.kind != "class") {
+					return if (d != null) this.loadDecl(d, p) else this.reflect(p)
+				}
+				const name = this.text(p.parts![1])
+				const o = this.promote(this.receiver(p, chain), name)
+				// A builtin's or generic method, bound here; a class's other methods emit binds.
+				const m = this.methodOf(o, name)
+				if (m != null && (o.kind != "class" || this.u.l.lift.types.get(m!)!.params.length > 0)) {
+					return this.bound(o, m!, p)
+				}
+				// The member's declared type, which expr casts to p's narrowed one ([Narrowing]).
+				return this.read(o, name, o.member(name) ?? p.type!)
+			case "index":
+				const known = standsFor(p.type!)
+				if (known != null) {
+					return this.typeOf(p, this.ty(known!))
+				}
+				const a = p.parts![0]
+				const i = p.parts![1]
+				if (a.type!.kind == "function") {
+					const d = this.global(a)
+					if (d == null && a.kind == "member") {
+						const name = this.text(a.parts![1])
+						const o = this.promote(this.receiver(a, chain), name)
+						const m = this.methodOf(o, name)
+						if (m == null) {
+							throw this.fail(p, `${name} of ${showType(o)} instantiated, not called`)
+						}
+						return this.bound(o, m!, p)
+					}
+					return this.loadDecl(d, p)
+				}
+				const key = this.fieldKey(i, a.type!)
+				const o = this.promote(this.receiver(p, chain), key)
+				if (key != null) {
+					return this.read(o, key!, p.type!)
+				}
+				this.expr(i)
+				// A member by its name ([Reflection]), unless a param's, converted to its type, checked with its errors.
+				const named = i.type!.isString() && p.type!.kind != "param"
+				this.op(op.Subscript, if (named) this.ty(p.type!) else 0,
+					if (named) this.u.ty(p.type!, true, this, true) else 0)
+			case "postfix":
+				this.receiver(p, chain)
+				this.op(op.Cast, this.ty(p.type!))
+				this.mark(op.NonNull)
+			default:
+				const r = this.call(p, chain)
+				if (p.type == Empty) {
+					this.op(op.Unreachable) // a call of never, which ends reachability ([Jumps])
+				}
+				return r
+		}
+		return this.ty(p.type!)
+	}
+
+	/// The decl of method name of a value of type o, if its class, string or array has one.
+	private methodOf(o: Type, name: string): i32 | null {
+		const c = methods(o)
+		const m = if (c == null) null else this.u.l.member(c!, name)
+		return if (m != null && this.prog.decls[m!].kind == decl.Function) m else null
+	}
+
+	/// Pushes method m of the value of type o on the stack, as p reads it, maybe instantiated: a closure calling m with
+	/// that value and its own args, a left-out one Missing.
+	private bound(o: Type, m: i32, p: Node): i32 {
+		const f = p.type!.nonNull() // of o?.m too
+		const r = this.temp(this.ty(o))
+		this.op(op.Fresh, r)
+		this.op(op.SetLocal, r)
+		this.nested(this.prog.strings[this.prog.decls[m].name], f, 0, p.t.loc.pos, g => {
+			const ps = f.types.map(_ => g.local("", kind.None))
+			for (const i of 0 ... ps.length - 1) {
+				const t = g.ty(f.types[i])
+				g.code.locals[ps[i]].type = if (i < f.n) t else this.prog.type(kind.Optional, t)
+			}
+			g.op(op.Local, g.capture(r))
+			for (const l of ps) {
+				g.op(op.Local, l)
+			}
+			g.op(op.Call, g.ref(m), g.exact([...g.u.args(methods(o)!), ...g.inferred(m, f, p)]))
+			g.op(if (f.base!.kind == "null") op.Drop else op.Return)
+		})
+		return this.ty(f)
+	}
+
+	/// Pushes a member of a type value, as T.kind ([Reflection]), of the type builtin/type.bob declares, which p's may
+	/// narrow.
+	private reflect(p: Node): i32 {
+		const name = this.text(p.parts![1])
+		this.expr(p.parts![0])
+		this.op(op.Field, this.prog.intern(name))
+		return this.ty(p.parts![0].type!.member(name)!)
+	}
+
+	/// The member a subscript of a value of type o by i names: a string literal's, or a tuple's element by its index
+	/// ([Reflection]).
+	private fieldKey(i: Node, o: Type): string | null {
+		if (isTok(i, "string")) {
+			return unquoted(this.text(i))
+		}
+		return if (o.kind == "tuple") i.type!.text else null
+	}
+
+	/// Pushes, of the object of type o on the stack, each embedded field down to the one member name is promoted from
+	/// ([Classes and interfaces]), and returns the type that has it as its own.
+	private promote(o: Type, name: string | null): Type {
+		let t = o
+		let f = if (name == null) null else through(t, name!)
+		while (f != null) {
+			this.read(t, f!.name, f!.type)
+			t = f!.type
+			f = through(t, name!)
+		}
+		return t
+	}
+
+	/// Pushes the object of link p, branching out of the block at level chain where it is null after a ?., and returns
+	/// its type there.
+	private receiver(p: Node, chain: i32): Type {
+		const a = p.parts![0]
+		if (isLink(a) && chain >= 0) {
+			this.cast(this.link(a, chain), this.ty(a.type!))
+		} else {
+			this.expr(a)
+		}
+		if (p.t.kind == "?.") {
+			this.br(op.BrNull, chain)
+			return a.type!.nonNull()
+		}
+		return a.type!
+	}
+
+	/// Pushes the result of call p: of a function or method by its decl, of a method of anything but a class by name,
+	/// else of a function value.
+	private call(p: Node, chain: i32): i32 {
+		const callee = p.parts![0]
+		const args = p.parts!.slice(1, p.parts!.length)
+		const f = callee.type!
+		const r = this.ty(p.type!)
+		// Without its type args, as f in f[T](); a subscript, as fs[0], is called as a value.
+		const named = if (callee.kind == "index" && callee.parts![0].type?.kind == "function") callee.parts![0]
+			else callee
+		const d = this.global(named)
+		const l = if (isTok(named, "ident") && named.symbol == "") this.find(this.text(named)) else null
+		if (d != null && this.prog.decls[d!].kind != decl.Var) {
+			this.taint(d!)
+			this.args(f, args)
+			this.op(op.Call, this.ref(d!), this.typeArgs(d!, f, callee))
+			this.spellArgs(callee)
+			return r
+		}
+		if (d != null || l != null) {
+			// Of a local function, as v[W](), its closure, whose code takes no type args.
+			this.callee(named, p, chain)
+			this.args(f, args)
+			this.op(op.CallRef, f.types.length)
+			return r
+		}
+		if (named.kind == "member" && p.t.kind != "?.") {
+			const name = this.text(named.parts![1])
+			const o = this.promote(this.receiver(named, chain), name)
+			const c = methods(o)
+			const m = if (c == null) null else this.u.l.member(c!, name)
+			if (m == null || this.prog.decls[m!].kind == decl.Function) {
+				// xs.push(...ys) appends ys whole, or a string's bytes, else [...ys] of xs's element type.
+				if (o.kind == "array" && name == "push" && args[0].kind == "unary" && args[0].t.kind == "...") {
+					const ys = args[0].parts![0]
+					this.expr(ys)
+					if (elementOf(ys.type!) != elementOf(o)) {
+						this.op(op.Array, this.ty(o), 1, this.code.list([0]))
+					} else if (ys.type!.kind != "array") {
+						this.callBuiltin("pushBytes", 0)
+						return r
+					}
+					this.method(o, "append")
+				} else if (m == null) {
+					this.args(f, args)
+					this.op(op.CallMethod, this.prog.intern(name), f.types.length)
+					this.op(op.Cast, r) // of the type it has, which an operator on it goes by; emit's callMethod gives any
+				} else {
+					this.args(f, args)
+					this.op(op.Call, this.ref(m!), this.exact([...this.u.args(c!), ...this.inferred(m!, f, callee)]))
+					this.spellArgs(callee)
+				}
+				return r
+			}
+			this.op(op.Member, this.ref(m!))
+		} else {
+			this.callee(callee, p, chain)
+		}
+		this.args(f, args)
+		this.op(op.CallRef, f.types.length)
+		return r
+	}
+
+	/// Pushes the function value q that call p calls, branching out of the block at level chain where it is null in
+	/// q?.(args).
+	private callee(q: Node, p: Node, chain: i32) {
+		if (p.t.kind != "?.") {
+			return this.expr(q)
+		}
+		const t = if (isLink(q) && chain >= 0) this.link(q, chain) else this.raw(q)
+		this.br(op.BrNull, chain)
+		this.cast(this.prog.union(this.prog.members(t).filter(m => m != kind.Null)), this.ty(q.type!))
+	}
+
+	/// Pushes args as the params of function f take them: converted, a left-out one Missing, and those of a rest param
+	/// in an array.
+	private args(f: Type, args: Node[]) {
+		const n = f.types.length
+		for (const i of 0 ... n - 1) {
+			const t = f.types[i]
+			if (f.rest && i == n - 1) {
+				const rest = if (i < args.length) args.slice(i, args.length) else []
+				this.spread(op.Array, t, rest, (q: Node, j: i32) => this.value(q, element(t, 0)!))
+			} else if (i >= args.length) {
+				this.op(op.Missing, this.prog.type(kind.Optional, this.ty(t)))
+			} else {
+				this.value(args[i], t)
+			}
+		}
+	}
+
+	/// Pushes the value of a prop of an object literal.
+	private prop(q: Node) {
+		if (q.kind != "prop") {
+			throw this.fail(q, "a method in an object literal")
+		}
+		this.value(after(q, ":") ?? q, q.type!)
+	}
+
+	/// Pushes ps, each as item pushes it but a spread's value as it is, then op o, which makes them one value of type t;
+	/// each followed by an Init if none is spread. An array or object of more than a chunk, none spread, is outlined, but
+	/// one holding Types, which is known when compiling.
+	private spread[E](o: Opcode, t: Type, ps: Node[],
+		item: (q: Node, i: i32) => void throws E) throws E | CompileError {
+		const init = !ps.some(q => q.kind == "unary" && q.t.kind == "...")
+		if (init
+			&& ps.length > chunk
+			&& (t.kind == "array" || t.kind == "object")
+			&& !holdsType(this.prog, this.ty(t))) {
+			this.outline(t, ps)
+			return
+		}
+		const spreads: i32[] = []
+		for (const i of 0 ... ps.length - 1) {
+			const q = ps[i]
+			if (q.kind == "unary" && q.t.kind == "...") {
+				this.expr(q.parts![0])
+				spreads.push(i)
+			} else {
+				item(q, i)
+				if (init) {
+					this.op(op.Init, this.ty(t), i, ps.length)
+				}
+			}
+		}
+		this.op(o, this.ty(t), ps.length, this.code.list(spreads))
+	}
+
+	/// Pushes array or object t of ps, made zero, then filled, as LLVM takes long on a block of a big literal; an object
+	/// by New, as an Object of none stores each zero.
+	private outline(t: Type, ps: Node[]) {
+		if (t.kind == "array") {
+			this.int(kind.I32, ps.length)
+			this.callBuiltin("newArray", this.u.list(t.params, false, this))
+		} else {
+			this.op(op.New, this.ty(t))
+		}
+		const r = this.temp(this.ty(t))
+		this.op(op.SetLocal, r)
+		this.fill(r, t, ps, 0, ps.length)
+		this.op(op.Local, r)
+	}
+
+	/// Sets values lo until hi of literal t of ps on local l: here if a chunk, else by an Outlined function per part, of a
+	/// chunk of parts at most, so that no code has more than a chunk of values or of calls.
+	private fill(l: i32, t: Type, ps: Node[], lo: i32, hi: i32) {
+		const array = t.kind == "array"
+		if (hi - lo <= chunk) {
+			for (const i of lo ... hi - 1) {
+				this.op(op.Local, l)
+				if (array) {
+					this.int(kind.I32, i)
+					this.value(ps[i], t.params[0])
+					this.op(op.SetSubscript)
+				} else {
+					this.prop(ps[i])
+					this.op(op.SetField, this.prog.intern(this.key(ps[i].t)))
+				}
+			}
+			return
+		}
+		let part = chunk
+		while (part * chunk < hi - lo) {
+			part *= chunk
+		}
+		for (const k of 0 ... (hi - lo - 1) / part) {
+			const at = lo + k * part
+			const pos = ps[at].t.loc.pos
+			this.nested("", Type.function([t], Null), decl.Outlined, pos, g => {
+				// Typed once a local, as params are, so that the locals typing it captures follow it.
+				const p = g.local("", kind.None)
+				g.code.locals[p].type = g.ty(t)
+				g.fill(p, t, ps, at, min(hi, at + part))
+			})
+			this.op(op.Local, l)
+			this.op(op.CallRef, 1)
+			this.op(op.Drop)
+		}
+	}
+
+	/// The list of the type args of generic decl d's use p, of type inst, 0 if d is not generic.
+	private typeArgs(d: i32, inst: Type, p: Node): i32 {
+		return this.exact([...this.ownerArgs(if (p.kind == "index") p.parts![0] else p), ...this.inferred(d, inst, p)])
+	}
+
+	/// The type args of the generic class whose static member p names, as C[T].f or C.f within C, before f's own.
+	private ownerArgs(p: Node): Type[] {
+		const c = this.staticOwner(p)
+		return if (c == null || c.kind != "class") [] else this.u.args(c)
+	}
+
+	/// The class that declares the static member p names, as C.f: C, or a class C embeds ([Classes and interfaces]).
+	private staticOwner(p: Node): Type | null {
+		const c = if (p.kind == "member") standsFor(p.parts![0].type!) else null
+		return if (c == null) null else declarer(c!, this.text(p.parts![1]), true) ?? c
+	}
+
+	/// A call of method name of the string or array o, with it and the args on the stack.
+	private method(o: Type, name: string) {
+		const c = methods(o)!
+		this.op(op.Call, this.ref(this.u.l.member(c, name)!), this.u.list(c.params, false, this))
+	}
+
+	/// A call of builtin/'s function name with type args ts.
+	private callBuiltin(name: string, ts: i32) { this.op(op.Call, this.ref(this.u.l.builtin(name)), ts) }
+
+	/// Before a call of function d, or taking it as a value, keeps the tests from being cached where d is C's, of an
+	/// import not @Deterministic, nor of src/rt.h, whose functions tell the run time themselves; unless here is C,
+	/// whose calls its caller's stand for. In any build, as all share the bytecode.
+	private taint(d: i32) {
+		const path = this.prog.modules[this.prog.decls[d].module].path
+		if (indexOf(path, ": ") >= 0
+			&& indexOf(this.u.path(), ": ") < 0
+			&& !endsWith(path, " @Deterministic")
+			&& !runtime(path)) {
+			this.callBuiltin("taint", 0)
+			this.op(op.Drop)
+		}
+	}
+
+	/// The type args of the generic function d that its instantiation inst at p has, given or inferred, defaults filling
+	/// in.
+	private inferred(d: i32, inst: Type, p: Node): Type[] {
+		const g = this.u.l.lift.types.get(d)!
+		const ps = g.params
+		if (ps.length == 0 || g.kind != "function") {
+			return []
+		}
+		const given = if (p.kind == "index") p.parts!.slice(1, p.parts!.length) else []
+		const found: (Type | null)[] = []
+		for (const i of 0 ... ps.length - 1) {
+			found.push(if (i < given.length) given[i].type else null)
+		}
+		g.unify(inst, ps, found)
+		const args: Type[] = []
+		for (const i of 0 ... ps.length - 1) {
+			const fb = ps[i].fallback
+			// a param only errors name is never, as code does not tell them apart: one instance for all
+			const a = if (g.mentions([ps[i]]) && !valued(g, ps[i])) Empty
+				else found[i] ?? (if (fb == null) null else substitute(fb!, ps.slice(0, i), args))
+			if (a == null) {
+				throw this.fail(p, `type args of ${showType(g)} not given by its params`)
+			}
+			args.push(a!)
+		}
+		return args
+	}
+
+	private construct(p: Node): i32 {
+		const t = p.type!
+		this.make(t, p.parts!.slice(1, p.parts!.length))
+		if (t.kind != "array" && t.kind != "tuple") {
+			this.annotate(p.parts![0], this.ty(t))
+		}
+		return this.ty(t)
+	}
+
+	/// Pushes a new t of args; without, an empty array, or a tuple each element of which is its zero value, else so made
+	/// ([Variables]).
+	make(t: Type, args: Node[] = []) {
+		switch (t.kind) {
+			case "array":
+				if (args.length > 0) {
+					this.to(args[0], kind.I32)
+				} else {
+					this.int(kind.I32, 0)
+				}
+				this.callBuiltin("newArray", this.u.list(t.params, false, this))
+			case "tuple":
+				for (const e of t.types) {
+					if (e.hasZero()) {
+						this.zero(e)
+					} else {
+						this.make(e)
+					}
+				}
+				this.op(op.Array, this.ty(t), t.types.length, 0)
+			default:
+				if (t.kind == "class") {
+					this.ref(this.u.l.nominal(t)) // so that a variable initialized by it comes after what its new runs
+					const c = t.member("constructor")
+					if (c != null) {
+						this.args(c!, args)
+					}
+				}
+				this.op(op.New, this.ty(t))
+		}
+	}
+
+	/// Pushes the closure of a nested function or arrow of type t, a decl in this one's, its head as written that of
+	/// node head, but where a local holds a type of t.
+	private closure(name: string, t: Type, params: Node, body: Node, head: Node | null = null) {
+		const spelled = if (head == null || this.prog.reflected(this.ty(t))) 0 else this.u.spelling(head!)
+		this.nested(name, t, 0, body.t.loc.pos, g => {
+			this.prog.decls[g.owner].spelled = spelled
+			g.params(params, t)
+			if (body.kind == "block") {
+				g.block(body)
+			} else if (t.base!.kind == "null") {
+				g.expr(body)
+				g.op(op.Drop)
+			} else {
+				g.value(body, t.base!)
+				g.op(op.Return)
+			}
+		})
+	}
+
+	/// Pushes the closure of a function of type t with mods, a decl in this one's named name, or if "" the nth it owns,
+	/// whose code body lowers, at pos.
+	private nested[E](name: string, t: Type, mods: i32, pos: i32,
+		body: (g: Gen) => void throws E) throws E | CompileError {
+		const nth = this.prog.decls[this.owner].members.length
+		const d = this.u.l.newDecl(this.u.m, this.owner, if (name == "") `${nth}` else name, decl.Function, mods, t)
+		this.u.depend(this.owner, d)
+		const g = new Gen(this.u, d, t.base!, this, this.typeParams)
+		g.code.at = pos
+		body(g)
+		this.prog.decls[d].type = this.u.fn(t, null, g)
+		this.prog.decls[d].held = g.end()
+		this.op(op.Closure, d, this.u.list(this.typeParams, false, this), this.code.list(g.captures))
+		this.shared.append(g.captures)
+	}
+
+	private unary(p: Node): i32 {
+		const x = p.parts![0]
+		const t = p.type!
+		const id = this.ty(t)
+		switch (p.t.kind) {
+			case "!":
+				this.value(x, Bool)
+				this.op(op.Not)
+			case "-":
+				if (isTok(x, "int") || isTok(x, "float")) {
+					this.number(x, t, true)
+					return id
+				}
+				this.value(x, t)
+				this.op(op.Neg)
+			case "~":
+				this.value(x, t)
+				this.int(id, -1)
+				this.op(op.Xor)
+			case "typeof": this.op(op.Type, this.ty(x.type!))
+			case "async":
+				this.closure("", Type.function([], x.type!), new Node("params", p.t), x)
+				this.callBuiltin("start", this.u.list([x.type!], false, this))
+			case "spawn":
+				const callee = x.parts![0]
+				const args = x.parts!.slice(1, x.parts!.length)
+				const f = callee.type!
+				const named = if (callee.kind == "index" && callee.parts![0].type?.kind == "function") callee.parts![0]
+					else callee
+				const d = this.global(named)!
+				this.taint(d)
+				this.args(f, args)
+				this.op(op.Spawn, this.ref(d), this.typeArgs(d, f, callee))
+				this.callBuiltin("start", this.u.list([x.type!], false, this))
+			case "await":
+				if (x.t.kind == "...") {
+					const fs = x.parts![0]
+					const f = Type.async(t.types[1])
+					if (fs.kind != "array" || fs.parts!.some(q => q.kind == "unary" && q.t.kind == "...")) {
+						this.expr(fs)
+					} else if (fs.parts!.some(q => q.type != f)) {
+						this.race(fs.parts!, t)
+						return id
+					} else {
+						this.spread(op.Array, Type.array(f), fs.parts!, (q: Node, i: i32) => this.value(q, f))
+					}
+					this.callBuiltin("race", this.u.list([t.types[1]], false, this))
+					return id
+				}
+				this.expr(x)
+				this.callBuiltin("wait", this.u.list([t], false, this))
+			default: throw this.fail(p, p.t.kind)
+		}
+		return id
+	}
+
+	/// Pushes [i, v] of racing futures fs of different types, of type t: the index of the one taken, raced as a union of
+	/// them, then that one's result as t has it.
+	private race(fs: Node[], t: Type) {
+		const ls = fs.map(q => {
+			const l = this.temp(this.ty(q.type!))
+			this.expr(q)
+			this.op(op.SetLocal, l)
+			return l
+		})
+		const u = this.prog.union(ls.map(l => this.code.locals[l].type))
+		for (const l of ls) {
+			this.op(op.Local, l)
+			this.cast(this.code.locals[l].type, u)
+		}
+		this.op(op.Array, this.prog.type(kind.Array, u), ls.length, this.code.list([]))
+		this.callBuiltin("pick", this.prog.list([u]))
+		const i = this.temp(kind.I32)
+		this.op(op.SetLocal, i)
+		this.op(op.Local, i)
+		const v = this.ty(t.types[1])
+		const wait = (k: i32) => {
+			const r = fs[k].type!.base!
+			this.op(op.Local, ls[k])
+			this.callBuiltin("wait", this.u.list([r], false, this))
+			this.cast(this.ty(r), v)
+		}
+		for (const k of 0 ... fs.length - 2) {
+			this.op(op.Local, i)
+			this.int(kind.I32, k)
+			this.op(op.Eq)
+			this.op(op.If, v)
+			wait(k)
+			this.op(op.Else)
+		}
+		wait(fs.length - 1)
+		for (const _ of 1 ... fs.length - 1) {
+			this.op(op.End)
+		}
+		this.op(op.Array, this.ty(t), 2, this.code.list([]))
+	}
+
+	private binary(p: Node): i32 {
+		const a = p.parts![0]
+		const b = p.parts![1]
+		const t = p.type!
+		switch (p.t.kind) {
+			case "as":
+				this.expr(a)
+				// A string, or a value of a wider literal type, becomes the one literal it spells ([Literal types]); to a type
+				// param, if it turns out a string literal type (mono).
+				const spelled = t.kind == "param" || t.each(m => m.kind == "literal" && textual(m))
+				if (a.type!.nonNull().each(textual) && spelled && !a.type!.fits(t)) {
+					this.cast(this.ty(a.type!), this.ty(String))
+					this.callBuiltin("literal", this.exact([t]))
+					return this.ty(t)
+				}
+				// An integer becomes a value of an integer literal type only where it is one of its literals ([Literal types]),
+				// which expr's Cast then makes it.
+				if (a.type!.isInt()
+					&& !a.type!.fits(t)
+					&& t.alternatives().every(m => m.kind == "literal" && m.base!.kind == "int")) {
+					const ls = this.literals(t)
+					const from = this.ty(a.type!)
+					const v = this.temp(from)
+					this.op(op.SetLocal, v)
+					for (const i of 0 ... ls.length - 1) {
+						this.op(op.Local, v)
+						this.int(from, integer(ls[i].text))
+						this.op(op.Eq)
+						if (i > 0) {
+							this.op(op.Or)
+						}
+					}
+					this.op(op.Assert)
+					this.op(op.Local, v)
+				}
+				return this.ty(a.type!)
+			case "&&", "||":
+				const and = p.t.kind == "&&"
+				this.value(a, Bool)
+				this.open(op.If, kind.Bool)
+				if (and) {
+					this.value(b, Bool)
+				} else {
+					this.op(op.True)
+				}
+				this.op(op.Else)
+				if (and) {
+					this.op(op.False)
+				} else {
+					this.value(b, Bool)
+				}
+				this.op(op.End)
+				return kind.Bool
+			case "==", "!=":
+				if (isTok(a, "null") || isTok(b, "null")) {
+					this.expr(if (isTok(a, "null")) b else a)
+					this.op(op.Is, kind.Null)
+					if (p.t.kind == "!=") {
+						this.op(op.Not)
+					}
+					return kind.Bool
+				}
+				return this.chain(p)
+			case "<", ">", "<=", ">=": return this.chain(p)
+			case "instanceof":
+				if (spells(a.type!, b.type!)) {
+					return this.spelled(a, b.type!)
+				}
+				this.expr(a)
+				if (b.type!.alternatives().every(m => m.kind != "literal")) {
+					this.op(op.Is, this.ty(b.type!))
+					this.annotate(b, this.ty(b.type!))
+					return kind.Bool
+				}
+				const v = this.temp(this.ty(a.type!))
+				this.op(op.SetLocal, v)
+				this.isOf(v, a.type!, b.type!)
+				return kind.Bool
+			case "??":
+				this.expr(a)
+				this.orElse(a.type!, () => this.value(b, t), t)
+				return this.ty(t)
+			case "|": if (standsFor(t) != null) {
+				return this.typeOf(p, this.ty(standsFor(t)!))
+			}
+		}
+		this.value(a, t)
+		this.value(b, t)
+		this.arith(opcode(p.t.kind), t)
+		return this.ty(t)
+	}
+
+	/// Op o of the two values of type t on the stack; ** of integers is builtin/'s pow.
+	private arith(o: Opcode, t: Type) {
+		if (o == op.Pow && t.kind == "int" && !t.isUntyped()) {
+			this.callBuiltin("pow", this.u.list([t], false, this))
+		} else {
+			this.op(o)
+		}
+	}
+
+	/// Converts the value of type t on the stack to a string, as `${}` does: by its toString, or by builtin/'s show if its
+	/// type has none; a type param's is its instantiation's, an interface's that of what it holds; a string as is.
+	private toString(t: Type) {
+		if (t.each(textual)) {
+			return
+		}
+		const c = methods(t)
+		const m = if (c == null) null else this.u.l.member(c!, "toString")
+		if (m != null && this.prog.decls[m!].kind == decl.Function) {
+			this.method(t, "toString")
+		} else if (t.kind != "param" && (t.kind != "interface" || isTypeValue(t)) && t.member("toString") == null) {
+			return this.callBuiltin("show", this.u.list([t], false, this))
+		} else {
+			this.op(op.CallMethod, this.prog.intern("toString"), 0)
+			this.mark(op.Template)
+			return this.op(op.Cast, kind.String) // a string, which Add goes by; emit's callMethod gives any
+		}
+		this.mark(op.Template)
+	}
+
+	/// Compares the two values of type t on the stack by operator how; in an assert, == and != of references by value
+	/// ([Tests and assertions]), but of Types, one per type.
+	private compare(how: string, t: Type) {
+		const references = ["array", "tuple", "object", "class", "interface", "union"]
+		if (!this.asserting || how != "==" && how != "!=" || !references.includes(t.kind) || isTypeValue(t)) {
+			return this.op(opcode(how))
+		}
+		this.callBuiltin("equal", this.u.list([t], false, this))
+		if (how == "!=") {
+			this.op(op.Not)
+		}
+	}
+
+	/// Pushes whether comparison p holds, or chain p of them, each operand evaluated once and the rest skipped at the
+	/// first false ([Binary operators]); each pair compares as the type they join to, a type set's param as its set.
+	private chain(p: Node): i32 {
+		const links: Node[] = []
+		let q = p
+		while (q.kind == "chain") {
+			links.push(q)
+			q = q.parts![0]
+		}
+		links.push(q)
+		const xs = [q.parts![0]]
+		const hows: string[] = []
+		for (const i of 1 ... links.length) {
+			xs.push(links[links.length - i].parts![1])
+			hows.push(links[links.length - i].t.kind)
+		}
+		let prev = -1
+		for (const i of 0 ... hows.length - 1) {
+			const l = xs[i]
+			const r = xs[i + 1]
+			const jt = compared(l.type!, r.type!) ?? r.type!
+			const t = this.ty(jt)
+			if (prev < 0) {
+				this.to(l, t)
+			} else {
+				this.op(op.Local, prev)
+				this.cast(this.ty(l.type!), t)
+			}
+			this.expr(r)
+			if (i < hows.length - 1) {
+				prev = this.temp(this.ty(r.type!))
+				this.op(op.SetLocal, prev)
+				this.op(op.Local, prev)
+			}
+			this.cast(this.ty(r.type!), t)
+			this.compare(hows[i], jt)
+			if (i < hows.length - 1) {
+				this.open(op.If, kind.Bool)
+			}
+		}
+		for (const _ of 2 ... hows.length) {
+			this.op(op.Else)
+			this.op(op.False)
+			this.op(op.End)
+		}
+		return kind.Bool
+	}
+
+	/// Decl d, recorded as one the code's owner refers to.
+	private ref(d: i32): i32 {
+		this.u.refer(this.owner, d)
+		return d
+	}
+
+	private ty(t: Type): i32 { return this.u.ty(t, false, this) }
+	/// The list of type args ts, a literal type kept as itself; 0 for none.
+	private exact(ts: Type[]): i32 { return this.prog.list(ts.map(t => this.u.ty(t, true, this))) }
+	private text(p: Node): string { return this.u.text(p.t) }
+	private key(t: Tok): string { return this.u.key(t) }
+	private fail(p: Node, what: string): CompileError { return this.u.fail(p, what) }
+}
+
+/// t with the local of each Of in it mapped by f.
+function retarget(p: Program, t: i32, f: (l: i32) => i32): i32 {
+	if (!p.reflected(t)) {
+		return t
+	}
+	return if (p.kind(t) == kind.Of) p.type(kind.Of, f(p.a(t)), p.b(t)) else p.map(t, x => retarget(p, x, f))
+}
+
+/// The class whose methods o has, a union of strings a string's.
+function methods(o: Type): Type | null { return (if (o.kind == "union" && o.isString()) String else o).methods() }
+
+/// Whether a value of type t is a Type or an array of them, which exists only when compiling ([Reflection]).
+/// The embedded field of class or object t member name is promoted through ([Classes and interfaces]), null if t has it
+/// as its own.
+function through(t: Type, name: string): Field | null {
+	const fs = if (t.kind == "class" || t.kind == "object") members(t) else []
+	if (fs.length == 0 || fs.some(f => f.name == name)) {
+		return null
+	}
+	return fs.find(f => f.mixin && !f.static && f.type.member(name) != null) ?? null
+}
+
+/// Whether a for over t is an Each: of an array, or of a param only ever an array or fixed array, which a fixed array
+/// local is not, as the for goes over a copy of it.
+function eached(t: Type): bool {
+	return t.kind == "array" || t.kind == "param" && t.each(m => m.kind == "array" || m.kind == "fixed")
+}
+
+function holdsTypes(t: Type): bool { return isTypeValue(t) || t.kind == "array" && holdsTypes(t.params[0]) }
+
+/// Whether t holds p but among the errors of a function type, which its code does not tell apart.
+function valued(t: Type, p: Type): bool {
+	const ps = if (t.kind == "function") [...t.types, t.base ?? Null] else t.parts()
+	return t == p || ps.some(u => valued(u, p))
+}
+
+/// Calls visit with p and each node in it.
+function within[E](p: Node, visit: (q: Node) => void throws E): void throws E {
+	visit(p)
+	for (const q of p.parts ?? []) {
+		within(q, visit)
+	}
+}
+
+/// Whether p names something, so that its value may be other than what its source spells; this, often large, alone is
+/// not shown.
+function names(p: Node): bool { return if (p.kind == "token") p.t.kind == "ident" else p.parts!.some(names) }
+
+/// Word i, 0 or 1, of literal l of up to 15 bytes as a short string holds it (builtin/string.bob): its length, then
+/// its bytes, 8 to a word, little-endian.
+function word(l: string, i: i32): i64 {
+	let w: u64 = 0
+	for (const b of 0 ... 7) {
+		const j = 8 * i + b
+		const x: u64 = if (j == 0) l.length as u64 else if (j <= l.length) l[j - 1] as u64 else 0
+		w |= x << 8 * b
+	}
+	return w as i64
+}
+
+/// Whether a value of type t is text as is in a template: a string or a string literal.
+function textual(t: Type): bool { return t.kind == "string" || t.kind == "literal" && t.base!.kind == "string" }
+
+function opcode(s: string): Opcode {
+	for (const [x, o] of op.operators) {
+		if (x == s) {
+			return o
+		}
+	}
+	throw new CompileError(`unsupported: operator ${s}`)
+}
+
+/// The value of integer literal s, possibly negated, wrapped to 64 bits.
+function integer(s: string): i64 {
+	if (s[0] == minus) {
+		return -integer(s.slice(1, s.length))
+	}
+	let radix: i64 = 10
+	let start = 0
+	if (s.length > 2 && s[0] == zero && isAlphabetic(s[1])) {
+		radix = if (s[1] == x) 16 else if (s[1] == o) 8 else 2
+		start = 2
+	}
+	let v: i64 = 0
+	for (const c of s.slice(start, s.length)) {
+		const d = digit(c)
+		if (d != null) {
+			v = v * radix + (d as i64)
+		}
+	}
+	return v
+}
+
+/// The value of float literal s; infinity if too large.
+function float(s: string): f64 {
+	let digits = ""
+	for (const c of s) {
+		if (c != underscore) {
+			digits += chr(c)
+		}
+	}
+	try {
+		return parseFloat(digits)
+	} catch (e: ParseError) {
+		return inf
+	}
+}
