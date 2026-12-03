@@ -1,0 +1,281 @@
+//! The spec gathered from doc comments: a Markdown heading in one starts a section, which runs to the comment's end or
+//! its next heading, and `[Title]` refers to one. `order` places them, each `##` within the `#` before it. Prints XML:
+//! `build/bober run src/spec.bob src/*.bob src/c/bind.bob builtin/*.bob`.
+
+import { indexOf, occurs, startsWith } from "../std/algo"
+import { backtick, hash, isDigit, lbracket, pipe, space, star } from "../std/ascii"
+import { HashMap } from "../std/collections/hashmap"
+import { Attribute, Node, serialize } from "../std/encoding/xml"
+import { stdout } from "../std/io"
+import { split, trim } from "../std/string"
+import { body } from "./bc/program"
+import { CompileError } from "./error"
+import { SyntaxError } from "./lex"
+import { Parser, leads } from "./parse"
+
+export class Section {
+	title = ""
+	/// The number of `#`s of its heading.
+	level = 0
+	/// Markdown, a line each.
+	text = ""
+	/// The path and line of its heading.
+	at = ""
+}
+
+/// The titles of the sections in the order they are read.
+const order = ["Introduction", "Lexical elements", "Identifiers and keywords", "Terminators",
+	"Operators and punctuators", "Literals", "Comments", "Template literals", "Modules", "TypeScript imports",
+	"C headers", "Types", "Numbers and constants", "Literal types", "Strings", "Unions", "Arrays and tuples",
+	"Function types", "Objects and interfaces", "Classes", "Generics", "Assignability", "Reflection", "Declarations",
+	"Variables", "Functions", "Classes and interfaces", "Type aliases", "Tests and assertions", "Expressions",
+	"Evaluation", "Members, subscripts and calls", "new", "Unary operators", "Binary operators", "Casts",
+	"Conditional expressions", "Arrows", "String conversion", "Deferred computation", "Narrowing", "Statements",
+	"Simple statements", "if, while", "for", "switch", "try, throw", "Jumps", "Traps"]
+
+/// Prints the spec in the files given, as XML.
+function main(): u8 {
+	try {
+		stdout.write(spec(args()))
+		return 0
+	} catch (e: CompileError | IoError) {
+		print(e)
+		return 1
+	}
+}
+
+/// The spec in the files at paths, as XML; throws a file that cannot be read or parsed as a CompileError.
+export function spec(paths: string[]): string throws CompileError {
+	const all: Section[] = []
+	for (const path of paths) {
+		all.push(...sections(path, read(path)))
+	}
+	return serialize(xml(all, order)) + "\n"
+}
+
+/// The sections in the doc comments of src, the file at path.
+export function sections(path: string, src: string): Section[] throws CompileError {
+	const p = parse(path, src)
+	const out: Section[] = []
+	let s: Section | null = null
+	let last = 0
+	for (const c of p.comments) {
+		const [line, _] = p.lineCol(c.loc.pos)
+		const text = src.slice(c.loc.pos + 2, c.loc.end())
+		if (!(startsWith(text, "/") || startsWith(text, "!")) || !leads(src, c.loc.pos)) {
+			s = null
+			continue
+		}
+		if (line != last + 1) {
+			s = null
+		}
+		last = line
+		const b = body(text)
+		const k = level(b)
+		if (k > 0) {
+			s = new Section()
+			s.title = b.slice(k + 1, b.length)
+			s.level = k
+			s.at = `${path}:${line}`
+			out.push(s)
+		} else if (s != null) {
+			s.text += b + "\n"
+		}
+	}
+	return out
+}
+
+/// The sections as a spec element, in the order of their titles in order, each `##` one in the `#` one before it.
+export function xml(all: Section[], order: string[]): Node throws CompileError {
+	const titled = new HashMap[string, Section]()
+	for (const s of all) {
+		const other = titled.get(s.title)
+		if (other != null) {
+			throw new CompileError(`${s.at}: section ${s.title} is also at ${other.at}`)
+		}
+		if (!order.includes(s.title)) {
+			throw new CompileError(`${s.at}: section ${s.title} is not in src/spec.bob's order`)
+		}
+		if (s.level > 2) {
+			throw new CompileError(`${s.at}: only # and ## headings start sections`)
+		}
+		titled.set(s.title, s)
+	}
+	const root = element("spec", text("\n"))
+	let top = root
+	for (const title of order) {
+		const s = titled.get(title)
+		if (s == null) {
+			throw new CompileError(`src/spec.bob: order lists ${title}, which no heading titles`)
+		}
+		if (s.level == 2 && top == root) {
+			throw new CompileError(`${s.at}: section ${title} is in no # section`)
+		}
+		const n = element("section", text("\n"))
+		n.attrs = [new Attribute("title", title), new Attribute("at", s.at)]
+		blocks(n, s.text)
+		for (const r of n.elements("ref")) {
+			if (!titled.has(r.text())) {
+				throw new CompileError(`${s.at}: [${r.text()}] names no section`)
+			}
+		}
+		add(if (s.level == 1) root else top, n)
+		if (s.level == 1) {
+			top = n
+		}
+	}
+	return root
+}
+
+/// Adds the blocks of markdown to n: paragraphs, fences, lists and tables, each a run of lines up to a blank one.
+function blocks(n: Node, markdown: string) {
+	const lines = split(markdown, "\n")
+	let i = 0
+	while (i < lines.length) {
+		let j = i + 1
+		if (startsWith(lines[i], "```")) {
+			while (j < lines.length && !startsWith(lines[j], "```")) {
+				j++
+			}
+			const name = if (lines[i] == "```grammar") "grammar" else "example"
+			add(n, element(name, text(lines.slice(i + 1, j).join("\n"))))
+			j++
+		} else if (trim(lines[i]) != "") {
+			while (j < lines.length && trim(lines[j]) != "" && !startsWith(lines[j], "```")) {
+				j++
+			}
+			add(n, block(lines.slice(i, j)))
+		}
+		i = j
+	}
+}
+
+/// The block of lines: a table if they start with `|`, a list if with `- ` or `1. `, else a paragraph.
+function block(lines: string[]): Node {
+	const first = lines[0]
+	if (first[0] == pipe) {
+		const table = element("table", text("\n"))
+		for (const i of 0 ... lines.length - 1) {
+			if (i == 1) {
+				continue // the line under the head
+			}
+			const tr = element("tr")
+			for (const cell of cells(lines[i])) {
+				tr.insert(inline(element(if (i == 0) "th" else "td"), cell))
+			}
+			add(table, tr)
+		}
+		return table
+	}
+	let k = 0
+	while (k < first.length && isDigit(first[k])) {
+		k++
+	}
+	if (!startsWith(first, "- ") && !(k > 0 && occurs(first, k, ". "))) {
+		return inline(element("p"), lines.join(" "))
+	}
+	// A line that does not start with a space starts an item.
+	const items: string[] = []
+	for (const line of lines) {
+		if (line[0] == space) {
+			items[items.length - 1] += " " + trim(line)
+		} else {
+			items.push(line.slice(indexOf(line, " ") + 1, line.length))
+		}
+	}
+	const list = element(if (k > 0) "ol" else "ul", text("\n"))
+	for (const item of items) {
+		add(list, inline(element("li"), item))
+	}
+	return list
+}
+
+/// The cells of a table's row, split at each `|` outside backticks.
+function cells(row: string): string[] {
+	const out: string[] = []
+	let code = false
+	let from = 1
+	for (const i of 1 ... row.length - 1) {
+		if (row[i] == backtick) {
+			code = !code
+		} else if (row[i] == pipe && !code) {
+			out.push(trim(row.slice(from, i)))
+			from = i + 1
+		}
+	}
+	return out
+}
+
+/// n with the inline Markdown of s added: `` `code` ``, `*term*` as a dfn and `[Title]` as a ref.
+function inline(n: Node, s: string): Node {
+	let from = 0
+	let i = 0
+	while (i < s.length) {
+		const name = if (s[i] == backtick) "code"
+			else if (s[i] == star && !occurs(s, i + 1, " ")) "dfn"
+			else if (s[i] == lbracket) "ref"
+			else ""
+		const close = if (name == "") -1 else indexOf(s, if (name == "ref") "]" else s.slice(i, i + 1), i + 1)
+		if (close <= i + 1) {
+			i++
+			continue
+		}
+		if (from < i) {
+			n.insert(text(s.slice(from, i)))
+		}
+		n.insert(element(name, text(s.slice(i + 1, close))))
+		i = close + 1
+		from = i
+	}
+	if (from < s.length) {
+		n.insert(text(s.slice(from, s.length)))
+	}
+	return n
+}
+
+/// A new element named name holding children.
+function element(name: string, ...children: Node[]): Node {
+	const n = new Node("element", name)
+	for (const c of children) {
+		n.insert(c)
+	}
+	return n
+}
+
+function text(s: string): Node { return new Node("text", "", s) }
+
+/// Inserts child into n, then a line break.
+function add(n: Node, child: Node) {
+	n.insert(child)
+	n.insert(text("\n"))
+}
+
+/// The level of line as a Markdown heading, its `#`s followed by a space, else 0.
+function level(line: string): i32 {
+	let i = 0
+	while (i < line.length && line[i] == hash) {
+		i++
+	}
+	return if (i > 0 && i < line.length && line[i] == space) i else 0
+}
+
+/// The file at path.
+function read(path: string): string throws CompileError {
+	const src = readFile(path)
+	if (src == null) {
+		throw new CompileError(`${path}: cannot read`)
+	}
+	return src!
+}
+
+/// The parser of src, the file at path, once it parsed it, which holds its comments.
+function parse(path: string, src: string): Parser throws CompileError {
+	const p = new Parser(src, true) // builtin/ has functions without a body
+	try {
+		while (p.parse() != null) {}
+	} catch (e: SyntaxError) {
+		const [line, col] = p.lineCol(e.loc.pos)
+		throw new CompileError(`${path}:${line}:${col}: ${e.msg}`)
+	}
+	return p
+}
