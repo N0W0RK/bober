@@ -1,0 +1,258 @@
+//! Tests of src/link/macho: a written dylib read back.
+
+import { indexOf, sort } from "../../std/algo"
+import { min } from "../../std/math"
+import { CompileError } from "../error"
+import { arm64 } from "./arm64"
+import { Bytes, big, le, mapped, pad, sha256, u, zeros } from "./bytes"
+import { Linker } from "./link"
+import { macho } from "./macho"
+import { Call, Code, Data, Desc, Fixup, Global, Local, Object, Section, Symbol, Thread, Unwind, Weak } from "./object"
+
+/// A section named name of kind, of bytes.
+function section(name: string, kind: u8, bytes = zeros(8)): Section {
+	const s = new Section(name, kind)
+	s.align = 4
+	s.bytes = bytes
+	s.size = bytes.length as u64
+	return s
+}
+
+/// An arm64 object named name, of sections.
+function object(name: string, sections: Section[]): Object {
+	const o = new Object(name, "arm64")
+	o.sections = sections
+	return o
+}
+
+/// The file of the image l links.
+function file(l: Linker): Bytes throws CompileError {
+	const image = l.link()
+	macho.write(image)
+	return image.bytes
+}
+
+/// The dylib of an object of sections, its first exported as each of names.
+function dylib(sections: Section[], names: string[]): string throws CompileError {
+	const o = object("a.o", sections)
+	o.symbols = names.map(n => new Symbol(n, Global, 0))
+	const l = new Linker(arm64, macho)
+	l.add(o)
+	for (const n of names) {
+		l.export(n)
+	}
+	return mapped(file(l))
+}
+
+test "a written dylib's export trie holds the names the image exports, of shared prefixes too" {
+	const names = ["a", "ab", "abc", "b", "ba"]
+	const got = macho.exports("a.dylib", dylib([section("text", Code)], names))
+	sort(got)
+	assert got.join(" ") == names.join(" ")
+}
+
+test "a text stub's exports are those of each of its lists of symbols, and its classes' objects" {
+	const tbd = "--- !tapi-tbd\nexports:\n  - symbols: [ _a, _b ]\n    objc-classes: [ C ]\n"
+		+ "reexports:\n  - symbols: [ _c ]\n...\n"
+	const names = macho.exports("a.tbd", tbd)
+	assert names.join(" ") == "a b c OBJC_CLASS_$_C OBJC_METACLASS_$_C"
+}
+
+test "the Unwind sections are __eh_frame of __TEXT, and the others are named as their segment" {
+	const d = dylib([section("text", Code), section(".eh_frame", Unwind), section("data", Data)], ["a"])
+	assert indexOf(d, pad("__eh_frame", 16) + "__TEXT") > 0 && indexOf(d, ".eh_frame") < 0
+	assert indexOf(d, pad("__text", 16) + "__TEXT") > 0 && indexOf(d, pad("__data", 16) + "__DATA") > 0
+}
+
+test "a kept dylib is continued, and where an object's Unwind section was is a CIE, which the unwinder skips" {
+	const cie = le(12, 4) + zeros(4) + "12345678"
+	const l = new Linker(arm64, macho, new Bytes())
+	for (const name of ["a", "b", "c"]) {
+		l.add(object(name, [section(".eh_frame", Unwind, cie)]))
+	}
+	const again = new Linker(arm64, macho, new Bytes(mapped(file(l))))
+	assert again.objects().join(" ") == "a b c"
+	again.remove("b")
+	const d = file(again)
+	// The section's header: its name and its segment's, of 16 bytes each, its address, size and offset in the file.
+	const head = d.slice(0, 0x1000)
+	const header = indexOf(head, pad("__eh_frame", 16) + "__TEXT")
+	const frames = u(head, header + 48, 4)
+	assert u(head, header + 40, 8) == 48 && d.slice(frames, frames + 48) == cie + le(12, 4) + zeros(12) + cie
+}
+
+test "arm64's compact unwind of a frame record is made an FDE of its rules, and a leaf's none" {
+	// A section's header: its name and its segment's, address, size, offset in the file, alignment, relocations and
+	// how many, and flags.
+	const header = (name: string, seg: string, at: u64, size: u64, offset: u64, align: u64, relocs: u64, n: u64,
+		flags: u64) => pad(name, 16) + pad(seg, 16) + le(at, 8) + le(size, 8) + le(offset, 4) + le(align, 4)
+		+ le(relocs, 4) + le(n, 4) + le(flags, 4) + zeros(12)
+	// Two functions of 8 bytes, the first of a frame record that saves x19, x20, d8 and d9, the second a leaf; each
+	// entry's address an UNSIGNED of section 1's.
+	const entry = (at: u64, encoding: u64) => le(at, 8) + le(8, 4) + le(encoding, 4) + zeros(16)
+	const o = macho.read("a.o",
+		le(0xfeedfacf, 4) + le(0x0100000c, 4) + zeros(4) + le(1, 4) + le(1, 4) + le(232, 4) + zeros(8) + le(0x19, 4)
+			+ le(232, 4) + zeros(56) + le(2, 4) + zeros(4) + header("__text", "__TEXT", 0, 16, 264, 2, 0, 0, 0x80000400)
+			+ header("__compact_unwind", "__LD", 16, 64, 280, 3, 344, 2, 0x02000000) + zeros(16) + entry(0, 0x04000101)
+			+ entry(8, 0x02000000) + le(0, 4) + le(1 | 3 << 25, 4) + le(32, 4) + le(1 | 3 << 25, 4))
+	const s = o.sections[1]
+	assert s.kind == Unwind && s.fixups.length == 1 && s.fixups[0].at == 24 + 8 && s.fixups[0].addend == 0
+	// The CIE, of no personality, its code's address 8 bytes pc-relative and the CFA sp; then the FDE of the first's 8
+	// bytes: CFA x29 + 16, then x30, x29, x19, x20, d8 and d9 at CFA - 8, - 16 and on.
+	const rules = "\x0c\x1d\x10\x05\x1e\x01\x05\x1d\x02\x05\x13\x03\x05\x14\x04\x05\x48\x05\x05\x49\x06"
+	assert s.bytes.slice(0, 24) == le(20, 4) + zeros(4) + "\x01zR\x00\x01\x78\x1e\x01\x10\x0c\x1f\x00" + zeros(4)
+		&& u(s.bytes, 24 + 4, 4) == 28
+		&& s.bytes.slice(24 + 16, 24 + 24) == le(8, 8)
+		&& s.bytes.slice(24 + 25, s.bytes.length) == rules + zeros(2)
+		&& s.bytes.length == 24 + 48
+}
+
+test "a kept dylib's signature hashes each page, of those a continued one has not written the old hashes" {
+	const l = new Linker(arm64, macho, new Bytes())
+	l.add(object("a", [section("text", Code), section("data", Data)]))
+	const again = new Linker(arm64, macho, new Bytes(mapped(file(l))))
+	again.add(object("b", [section("text", Code, "\xc0\x03\x5f\xd6\x00\x00\x00\x00")]))
+	const d = file(again)
+	// LC_CODE_SIGNATURE, of 16 bytes, is the last command.
+	const head = d.slice(0, 0x1000)
+	const at = u(head, (32 + u(head, 20, 4) - 16 + 8) as i32, 4)
+	const cd = d.slice(at + 24, at + 24 + 40)
+	const hashes = d.slice(at + 24 + big(cd, 16, 4), at + 24 + big(cd, 16, 4) + 32 * big(cd, 28, 4))
+	const zero = sha256(zeros(4096))
+	for (const p of 0 ... hashes.length / 32 - 1) {
+		const page = (p as u64) << 12
+		const hash = hashes.slice(32 * p, 32 * p + 32)
+		assert hash == zero && !d.written(page) || hash == sha256(d.slice(page, min(page + 4096, big(cd, 32, 4))))
+	}
+}
+
+test "a thread-local's descriptor has its offset in a thread's copy, and dyld knows its section and the copy's" {
+	const vars = section("__thread_vars", Data, zeros(48))
+	vars.fixups = [new Fixup(16, Desc, 1, 0), new Fixup(40, Desc, 1, 8)]
+	const o = object("a.o", [vars, section("__thread_data", Thread, zeros(16))])
+	o.symbols = [new Symbol("a", Global, 0), new Symbol("a$tlv$init", Global, 1)]
+	const l = new Linker(arm64, macho)
+	l.add(o)
+	l.export("a")
+	const d = mapped(file(l))
+	assert (u(d, 24, 4) & 0x800000) != 0 // MH_HAS_TLV_DESCRIPTORS
+	// Each section's header, of 80 bytes, past the 64 from its segment's name on, has its size at 40, its offset in
+	// the file at 48 and its type at 64.
+	const data = indexOf(d, pad("__DATA", 16)) + 64
+	assert u(d, data + 64, 4) == 0x13 && u(d, data + 40, 8) == 48 && u(d, data + 80 + 64, 4) == 0x11
+	const at = u(d, data + 48, 4) as i32
+	assert u(d, at + 16, 8) == 0 && u(d, at + 40, 8) == 8
+}
+
+test "a kept dylib's symbol table has each unit's symbols, those of one it holds as it had them" {
+	const text = (name: string) => {
+		const o = object(name, [section("text", Code)])
+		o.symbols = [new Symbol(name, Global, 0)]
+		return o
+	}
+	// The names of the entries in LC_SYMTAB, and the table's entries.
+	const symbols = (d: Bytes) => {
+		const head = d.slice(0, 0x1000)
+		let at = 32
+		while (u(head, at, 4) != 0x2) {
+			at += u(head, at + 4, 4) as i32
+		}
+		const [entries, n, strings] = [u(head, at + 8, 4), u(head, at + 12, 4), u(head, at + 16, 4)]
+		const names: string[] = []
+		for (const i of 0 ... (n as i32) - 1) {
+			const name = strings + d.get(entries + 16 * (i as u64), 4)
+			names.push(d.slice(name, name + 2))
+		}
+		return [names.filter(x => x != "\x00\x00").join(" "), d.slice(entries, entries + 16 * n)]
+	}
+	const l = new Linker(arm64, macho, new Bytes())
+	l.add(text("f"))
+	const d = file(l)
+	const [first, entries] = symbols(d)
+	const again = new Linker(arm64, macho, new Bytes(mapped(d)))
+	again.add(text("g"))
+	const [second, more] = symbols(file(again))
+	assert first == "_f" && second == "_f _g" && more.slice(0, entries.length) == entries
+}
+
+test "a kept dylib's symbol table names the units' symbols, local ones too, but marks, over generations" {
+	// Unit name, defining defines, a local symbol and a mark, of a call to calls if not "".
+	const text = (name: string, defines: string, calls: string) => {
+		const code = if (calls != "") "\x00\x00\x00\x94\xc0\x03\x5f\xd6" else zeros(8)
+		const o = object(name, [section("text", Code, code)])
+		o.symbols = [new Symbol(`loc_${name}`, Local, 0, 4), new Symbol(defines, Global, 0),
+			new Symbol(`~m${defines}`, Weak, 0)]
+		if (calls != "") {
+			o.symbols.push(new Symbol(calls, Global))
+			o.sections[0].fixups.push(new Fixup(0, Call, 3, 0))
+		}
+		return o
+	}
+	// The names of the entries in LC_SYMTAB, sorted, and how many are past its strings.
+	const symbols = (d: Bytes) => {
+		const head = d.slice(0, 0x1000)
+		let at = 32
+		while (u(head, at, 4) != 0x2) {
+			at += u(head, at + 4, 4) as i32
+		}
+		const [entries, n] = [u(head, at + 8, 4), u(head, at + 12, 4)]
+		const [strings, size] = [u(head, at + 16, 4), u(head, at + 20, 4)]
+		const names: string[] = []
+		let outside = 0
+		for (const i of 0 ... (n as i32) - 1) {
+			const x = d.get(entries + 16 * (i as u64), 4)
+			if (x != 0) {
+				outside += if (x >= size) 1 else 0
+				let end = strings + x
+				while (d.get(end, 1) != 0) {
+					end++
+				}
+				names.push(d.slice(strings + x, end))
+			}
+		}
+		sort(names)
+		return `${names.join(" ")} outside ${outside}`
+	}
+	const l = new Linker(arm64, macho, new Bytes())
+	l.add(text("f@1", "f", ""))
+	l.add(text("h@1", "h", "f"))
+	const d1 = file(l)
+	const l2 = new Linker(arm64, macho, new Bytes(mapped(d1)))
+	l2.remove("f@1")
+	l2.add(text("f@2", "f", ""))
+	l2.add(text("g@1", "g", "h"))
+	const d2 = file(l2)
+	const l3 = new Linker(arm64, macho, new Bytes(mapped(d2)))
+	l3.remove("h@1")
+	l3.add(text("h@2", "h", "g"))
+	const d3 = file(l3)
+	const [first, second, third] = [symbols(d1), symbols(d2), symbols(d3)]
+	assert first == "_f _h _loc_f@1 _loc_h@1 outside 0"
+		&& second == "_f _g _h _loc_f@2 _loc_g@1 _loc_h@1 outside 0"
+		&& third == "_f _g _h _loc_f@2 _loc_g@1 _loc_h@2 outside 0"
+}
+
+test "a link that grows a section but starts none elsewhere leaves the entries of the units held as they are" {
+	const text = (name: string) => {
+		const o = object(name, [section("text", Code)])
+		o.symbols = [new Symbol(name, Global, 0)]
+		return o
+	}
+	const l = new Linker(arm64, macho, new Bytes())
+	l.add(text("f"))
+	const d = file(l)
+	// f's entry, the first after the null one, said to be of another section, which only a link reading it rights.
+	const head = d.slice(0, 0x1000)
+	let at = 32
+	while (u(head, at, 4) != 0x2) {
+		at += u(head, at + 4, 4) as i32
+	}
+	const f = u(head, at + 8, 4) + 16
+	const sect = d.get(f + 5, 1)
+	d.put(f + 5, sect + 1, 1)
+	const again = new Linker(arm64, macho, new Bytes(mapped(d)))
+	again.add(text("g"))
+	const e = file(again)
+	const [held, added] = [e.get(f + 5, 1), e.get(f + 16 + 5, 1)]
+	assert held == sect + 1 && added == sect
+}
