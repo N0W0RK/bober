@@ -1,9 +1,9 @@
-//! HTML as the WHATWG's living standard parses it, into ./xml's Nodes, and Nodes back to HTML. Parsing never fails:
-//! as in a browser, any text makes a document, and parse errors are not reported. The input is UTF-8, the encoding is
-//! not sniffed, and scripts do not run. A template's contents are its children.
-
+//! HTML as the WHATWG's living standard parses it, into ./xml's Nodes, and back. As in a browser, parsing never fails
+//! and reports no errors; the input is UTF-8, not sniffed, and scripts do not run. A template's contents are its
+//! children.
 
 import { endsWith, indexOf, occurs, startsWith } from "../algo"
+
 import { ampersand as amp, exclamation, greater, isAlphabetic, isAlphanumeric, isDigit, less, minus, question, quote,
 	semicolon, slash, toLower, underscore, x } from "../ascii"
 
@@ -595,7 +595,7 @@ export class Tokenizer {
 }
 
 /// The code points that the references from &#x80; to &#x9F; stand for, as windows-1252 has them, or 0 for their own.
-const windows1252: i64[] = [0x20ac, 0, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039,
+const windows1252: i64[_] = [0x20ac, 0, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039,
 	0x152, 0, 0x17d, 0, 0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153,
 	0, 0x17e, 0x178]
 

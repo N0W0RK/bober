@@ -1,5 +1,5 @@
+import { ParseError } from "../types"
 import { decode, encode } from "./hex"
-import { ParseError } from "../string"
 
 test "encode" {
 	assert encode("") == ""

@@ -1,0 +1,139 @@
+//! Bytes, little-endian integers and LEB128 in strings of bytes, and integers in arrays of bytes.
+
+import { ParseError } from "../types"
+
+/// Appends to bytes.
+export class Writer {
+	/// What was written.
+	bytes = ""
+
+	u8(v: u8) { this.bytes += chr(v) }
+
+	/// v's low n bytes, little-endian.
+	fixed(v: u64, n: i32) {
+		for (const i of 0 ... n - 1) {
+			this.u8((v >> 8 * i) as u8)
+		}
+	}
+
+	/// v as unsigned LEB128.
+	uleb(v: u64) {
+		let x = v
+		while (x >= 0x80) {
+			this.u8((x | 0x80) as u8)
+			x = x >> 7
+		}
+		this.u8(x as u8)
+	}
+
+	/// v as signed LEB128.
+	sleb(v: i64) {
+		let x = v
+		while (x < -64 || x > 63) {
+			this.u8((x | 0x80) as u8)
+			x = x >> 7
+		}
+		this.u8((x & 0x7f) as u8)
+	}
+
+	raw(s: string) { this.bytes += s }
+}
+
+/// Reads bytes from pos on; reading past end is a syntax error at end, a LEB128 past 64 bits a range error at its
+/// start.
+export class Reader {
+	bytes: string
+	/// Where the next read starts.
+	pos = 0
+	/// Where reading stops, at first the end of bytes.
+	end: i32
+
+	constructor(bytes = "") {
+		this.bytes = bytes
+		this.end = bytes.length
+	}
+
+	u8(): u8 throws ParseError { return this.bytes[this.take(1)] }
+
+	/// The next n bytes as a little-endian integer.
+	fixed(n: i32): u64 throws ParseError {
+		const at = this.take(n)
+		let v: u64 = 0
+		for (const i of 0 ... n - 1) {
+			v = v | (this.bytes[at + i] as u64) << 8 * i
+		}
+		return v
+	}
+
+	uleb(): u64 throws ParseError {
+		const at = this.pos
+		let v: u64 = 0
+		let shift = 0
+		while (true) {
+			const b = this.u8()
+			if (shift == 63 && b > 1) {
+				throw new ParseError("range", at)
+			}
+			v = v | ((b & 0x7f) as u64) << shift
+			shift += 7
+			if (b < 0x80) {
+				return v
+			}
+		}
+	}
+
+	sleb(): i64 throws ParseError {
+		const at = this.pos
+		let v: i64 = 0
+		let shift = 0
+		while (true) {
+			const b = this.u8()
+			if (shift == 63 && b != 0 && b != 0x7f) {
+				throw new ParseError("range", at)
+			}
+			v = v | ((b & 0x7f) as i64) << shift
+			shift += 7
+			if (b < 0x80) {
+				return if (shift < 64 && (b & 0x40) != 0) v | (-1 as i64) << shift else v
+			}
+		}
+	}
+
+	/// The next n bytes.
+	raw(n: i32): string throws ParseError {
+		const at = this.take(n)
+		return this.bytes.slice(at, at + n)
+	}
+
+	/// pos, moved n bytes on.
+	private take(n: i32): i32 throws ParseError {
+		if (n > this.end - this.pos) {
+			throw new ParseError("syntax", this.end)
+		}
+		this.pos += n
+		return this.pos - n
+	}
+}
+
+/// The n bytes of b at at as a little-endian integer.
+export function get(b: u8[], at: i32, n: i32): u64 {
+	let v: u64 = 0
+	for (const i of 0 ... n - 1) {
+		v = v | (b[at + i] as u64) << 8 * i
+	}
+	return v
+}
+
+/// Puts the bytes of s at at of b.
+export function set(b: u8[], at: i32, s: string) {
+	for (const i of 0 ... s.length - 1) {
+		b[at + i] = s[i]
+	}
+}
+
+/// Puts v's low n bytes at at of b, little-endian.
+export function put(b: u8[], at: i32, v: u64, n: i32) {
+	for (const i of 0 ... n - 1) {
+		b[at + i] = (v >> 8 * i) as u8
+	}
+}

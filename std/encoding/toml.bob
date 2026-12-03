@@ -1,21 +1,27 @@
-//! Values as TOML 1.0: a class or object as a table of its fields in declaration order, plain fields first as
-//! `key = value`, then fields holding a class as [tables] and nonempty arrays of classes as [[arrays of tables]]. TOML
-//! has no null: a null field of a table is left out, and a null elsewhere, inline tables included, cannot be encoded.
-//! Decoding is strict as json's: no unknown keys, a class it makes takes no arguments, fields left out keep their
-//! initial values, a union's value is a member that fits, an integer if one does, and a key path through a union
-//! takes its first class. A Rest field takes the unknown keys, an unknown table's under its dotted path. A key or
-//! table defined twice is rejected. Dates and times are not supported.
+//! Values as TOML 1.0, a class or object as a table of its fields in declaration order. TOML has no null: a null field
+//! of a table is left out, and a null elsewhere cannot be encoded. Decoding is strict as json's; a Rest field takes the
+//! unknown keys. Dates and times are not supported.
 
 import * as ascii from "../ascii"
+import * as encoding from "../encoding"
 import { startsWith } from "../algo"
+
 import { apostrophe, backslash, digit, dot, equal, hash, isAlphanumeric, isControl, isDigit, lbrace, lbracket, lf,
 	minus, nul, plus, quote, rbrace, rbracket, space, tab, underscore, zero } from "../ascii"
+
 import { parseFloat } from "../float"
 import { inf, isFinite, isNaN, nan } from "../math"
-import { quoted, Unknown } from "./json"
-import { ParseError, parseInt, utf8 } from "../string"
-import { Decodable, Float, has, Integral } from "../types"
+import { quoted } from "./json"
+import { Unknown } from "../encoding"
+import { parseInt, utf8 } from "../string"
+import { Decodable, Float, has, Integral, ParseError } from "../types"
 
+/// ../encoding's Name, for TOML alone.
+export class Name[K extends string] {}
+/// ../encoding's Skip, for TOML alone.
+export class Skip {}
+/// ../encoding's OmitEmpty, for TOML alone.
+export class OmitEmpty {}
 /// Tags an Unknown[] field to take the keys no other field takes, and to encode them back.
 export class Rest {}
 
@@ -24,11 +30,11 @@ export class EncodeError {
 	path: string
 
 	constructor(path: string) { this.path = path }
+
+	toString(): string { return `TOML cannot hold the value at ${this.path}` }
 }
 
-export function encode[T](v: T): string throws EncodeError {
-	return table(v, "")
-}
+export function encode[T](v: T): string throws EncodeError { return table(v, "") }
 
 export function decode[T extends Decodable](s: string): T throws ParseError {
 	const d = new Decoder(s)
@@ -45,9 +51,8 @@ export function decode[T extends Decodable](s: string): T throws ParseError {
 					d.expect(rbracket)
 					if (array) {
 						d.expect(rbracket)
-					} else {
-						d.define(header, at)
 					}
+					d.header(header, array, at)
 					root = d.walk[T](root, header, 0, if (array) "array" else "table", at)
 				} else {
 					root = d.pair[T](root, header)
@@ -65,16 +70,15 @@ function table[T](v: T, path: string): string throws EncodeError {
 	const keys: string[] = []
 	const tables: string[] = []
 	switch (t.kind) {
-		case "class", "object", "interface":
-			for (const f of t.fields) {
-				if (has(f.tags, Rest) && f.type == Unknown[]) {
-					for (const [k, text] of v[f.name]) {
-						keys.push(`${k} = ${text}\n`)
-					}
-				} else {
-					field(keys, tables, path, f.name, v[f.name])
+		case "class", "object", "interface": for (const f of t.fields) {
+			if (has(f.tags, Rest) && f.type == Unknown[]) {
+				for (const [k, text] of v[f.name]) {
+					keys.push(`${k} = ${text}\n`)
 				}
+			} else if (!encoding.omits(f.tags, Skip, OmitEmpty, v[f.name])) {
+				field(keys, tables, path, encoding.key(f.tags, Name, f.name), v[f.name])
 			}
+		}
 		default: throw new EncodeError(path)
 	}
 	let out = keys.join("")
@@ -90,16 +94,19 @@ function field[T](keys: string[], tables: string[], path: string, name: string, 
 	const p = path + key(name)
 	switch (t.kind) {
 		case "null": return
-		case "union":
-			for (const M of t.members) {
-				if (v instanceof M) {
-					field(keys, tables, path, name, v)
-				}
+		case "union": for (const M of t.members) {
+			if (v instanceof M) {
+				field(keys, tables, path, name, v)
 			}
-		case "class", "object", "interface": tables.push(`[${p}]\n${table(v, `${p}.`)}`)
+		}
+		case "class", "object", "interface": if (encoding.marshal(v) == null) {
+			tables.push(`[${p}]\n${table(v, `${p}.`)}`)
+		} else {
+			keys.push(`${key(name)} = ${value(v, p)}\n`)
+		}
 		case "array":
 			if (t.elem.kind == "class" || t.elem.kind == "object" || t.elem.kind == "interface") {
-				if (v.length > 0) {
+				if (v.length > 0 && encoding.marshal(v[0]) == null) {
 					for (const x of v) {
 						tables.push(`[[${p}]]\n${table(x, `${p}.`)}`)
 					}
@@ -147,13 +154,18 @@ function value[T](v: T, path: string): string throws EncodeError {
 			}
 			return `[${items.join(", ")}]`
 		case "class", "object", "interface":
+			const text = encoding.marshal(v)
+			if (text != null) {
+				return quoted(text)
+			}
 			for (const f of t.fields) {
 				if (has(f.tags, Rest) && f.type == Unknown[]) {
 					for (const [k, text] of v[f.name]) {
 						items.push(`${k} = ${text}`)
 					}
-				} else {
-					items.push(`${key(f.name)} = ${value(v[f.name], `${path}.${key(f.name)}`)}`)
+				} else if (!encoding.omits(f.tags, Skip, OmitEmpty, v[f.name])) {
+					const k = key(encoding.key(f.tags, Name, f.name))
+					items.push(`${k} = ${value(v[f.name], `${path}.${k}`)}`)
 				}
 			}
 			return `{${items.join(", ")}}`
@@ -172,6 +184,13 @@ function key(k: string): string {
 
 function bare(ch: u8): bool { return isAlphanumeric(ch) || ch == underscore || ch == minus }
 
+/// What a key path is defined as: a value, a table by a [table] or by dotted keys, which more of them may add to, or
+/// an [[array]] of tables.
+type Defined = "value" | "table" | "dotted" | "array"
+
+/// The key path of keys, each quoted as need be.
+function joined(path: string[]): string { return path.map(key).join(".") }
+
 /// An inline table of any keys.
 class Keys {
 	all: Unknown[] @Rest = []
@@ -180,58 +199,58 @@ class Keys {
 class Decoder {
 	s: string
 	i = 0
-	/// The paths of the arrays of tables begun, which a [[header]] appends to rather than replaces.
-	arrays: string[] = []
-	/// The key paths of the keys and [tables] defined, which may not be again: in an inline table, its own.
-	defined: string[] = []
+	/// The key paths defined, and as what, which no key or [table] may define again: in an inline table, its own.
+	defined: [string, Defined][] = []
+	/// Whether the last [[header]] appends to an array begun before, rather than begins it.
+	begun = false
 
 	constructor(s: string) { this.s = s }
 
 	pair[T extends Decodable](v: T, table: string[]): T throws ParseError {
 		const at = this.i
 		const path = [...table, ...this.keys()]
-		this.define(path, at)
+		this.define(path, table.length, at)
 		this.expect(equal)
 		this.space()
 		return this.walk[T](v, path, 0, "value", at)
 	}
 
 	/// v with the value, table or new element of an array of tables at path[i…] set, or a ParseError at at.
-	walk[T extends Decodable](v: T, path: string[], i: i32, leaf: "value" | "table" | "array", at: i32): T throws ParseError {
+	walk[T extends Decodable](v: T, path: string[], i: i32, leaf: "value" | "table" | "array",
+		at: i32): T throws ParseError {
 		if (i == path.length && leaf == "value") {
 			return this.value[T]()
 		}
 		switch (T.kind) {
-			case "union":
-				for (const M of T.members) {
-					if (M.kind == "class") {
-						return this.walk[M](if (v instanceof M) v else new M(), path, i, leaf, at)
-					}
+			case "union": for (const M of T.members) {
+				if (M.kind == "class") {
+					return this.walk[M](if (v instanceof M) v else new M(), path, i, leaf, at)
 				}
-			case "class":
-				if (i == path.length) {
-					if (leaf == "table") {
+			}
+			case "class": if (i == path.length) {
+				if (leaf == "table") {
+					return v
+				}
+			} else {
+				for (const f of T.fields) {
+					if (path[i] == encoding.key(f.tags, Name, f.name) && !encoding.skips(f.tags, Skip)
+						&& !has(f.tags, Rest)) {
+						v[f.name] = this.walk[f.type](v[f.name], path, i + 1, leaf, at)
 						return v
 					}
-				} else {
-					for (const f of T.fields) {
-						if (path[i] == f.name && !has(f.tags, Rest)) {
-							v[f.name] = this.walk[f.type](v[f.name], path, i + 1, leaf, at)
-							return v
+				}
+				for (const f of T.fields) {
+					if (has(f.tags, Rest) && f.type == Unknown[]) {
+						if (leaf == "value") {
+							const start = this.i
+							this.skip()
+							const rest: Unknown[] = v[f.name]
+							rest.push([path.slice(i, path.length).map(key).join("."), this.s.slice(start, this.i)])
 						}
-					}
-					for (const f of T.fields) {
-						if (has(f.tags, Rest) && f.type == Unknown[]) {
-							if (leaf == "value") {
-								const start = this.i
-								this.skip()
-								const rest: Unknown[] = v[f.name]
-								rest.push([path.slice(i, path.length).map(key).join("."), this.s.slice(start, this.i)])
-							}
-							return v
-						}
+						return v
 					}
 				}
+			}
 			case "array":
 				if (i < path.length && v.length > 0) {
 					v[v.length - 1] = this.walk[T.elem](v[v.length - 1], path, i, leaf, at)
@@ -239,7 +258,7 @@ class Decoder {
 				}
 				if (T.elem.kind == "class") {
 					if (i == path.length && leaf == "array") {
-						const xs: T = if (this.again(path)) v else []
+						const xs: T = if (this.begun) v else []
 						xs.push(new T.elem())
 						return xs
 					}
@@ -249,22 +268,40 @@ class Decoder {
 		throw new ParseError("syntax", at)
 	}
 
-	/// Marks path defined, or throws a ParseError at at if it was.
-	define(path: string[], at: i32) throws ParseError {
-		const k = path.map(key).join(".")
-		if (this.defined.includes(k)) {
+	/// Defines path as a value of the table of its first n keys, the tables between as dotted, or throws a ParseError
+	/// at at if path or a key under it is defined, or a table between is not one of dotted keys.
+	define(path: string[], n: i32, at: i32) throws ParseError {
+		for (const i of n + 1 ... path.length - 1) {
+			const k = joined(path.slice(0, i))
+			const d = this.defined.find(e => e[0] == k)
+			if (d == null) {
+				this.defined.push([k, "dotted"])
+			} else if (d[1] != "dotted") {
+				throw new ParseError("syntax", at)
+			}
+		}
+		const k = joined(path)
+		if (this.defined.some(e => e[0] == k || startsWith(e[0], `${k}.`))) {
 			throw new ParseError("syntax", at)
 		}
-		this.defined.push(k)
+		this.defined.push([k, "value"])
 	}
 
-	/// Whether the array of tables at path was begun before, marking it begun and what is in its new element not.
-	again(path: string[]): bool {
-		const k = path.map(key).join(".")
-		const begun = this.arrays.includes(k)
-		this.arrays = [k, ...this.arrays.filter(a => a != k && !startsWith(a, `${k}.`))]
-		this.defined = this.defined.filter(a => !startsWith(a, `${k}.`))
-		return begun
+	/// Defines path as a [table], or as an [[array]] whose new element nothing under it is defined in yet, or throws a
+	/// ParseError at at if path is defined otherwise or under a value, or a new [[array]] has keys under it.
+	header(path: string[], array: bool, at: i32) throws ParseError {
+		const k = joined(path)
+		this.begun = array && this.defined.some(e => e[0] == k && e[1] == "array")
+		const taken = (e: [string, Defined]) => e[0] == k || (array && startsWith(e[0], `${k}.`))
+			|| e[1] == "value" && startsWith(k, `${e[0]}.`)
+		if (!this.begun && this.defined.some(taken)) {
+			throw new ParseError("syntax", at)
+		}
+		if (this.begun) {
+			this.defined = this.defined.filter(e => !startsWith(e[0], `${k}.`))
+		} else {
+			this.defined.push([k, if (array) "array" else "table"])
+		}
 	}
 
 	value[T extends Decodable](): T throws ParseError {
@@ -280,7 +317,8 @@ class Decoder {
 				}
 				return T.value
 			case "union":
-				// Integers first, as 1 fits a float too and the members are in canonical order (§4.4), not as written.
+				// Integers first, as 1 fits a float too and the members are in canonical order ([Unions]), not as
+				// written.
 				for (const ints of [true, false]) {
 					for (const M of T.members) {
 						if ((M.kind == "int") == ints) {
@@ -321,6 +359,9 @@ class Decoder {
 				this.need(!this.more(n))
 				return tuple
 			case "class":
+				if (encoding.unmarshals(T)) {
+					return encoding.unmarshal[T](this.string(), at)
+				}
 				let r = new T()
 				this.expect(lbrace)
 				this.space()
@@ -373,7 +414,12 @@ class Decoder {
 		const sign = this.sign()
 		let radix = 10
 		if (this.i == at && this.peek() == zero) {
-			radix = switch (this.peek(1)) { case ascii.x: 16; case ascii.o: 8; case ascii.b: 2; default: 10 }
+			radix = switch (this.peek(1)) {
+				case ascii.x: 16
+				case ascii.o: 8
+				case ascii.b: 2
+				default: 10
+			}
 			if (radix != 10) {
 				this.i += 2
 			}
@@ -602,7 +648,10 @@ class Decoder {
 		if (!this.eat(hash)) {
 			return false
 		}
-		while (this.i < this.s.length && this.s[this.i] != lf) {
+		while (this.i < this.s.length && this.s[this.i] != lf && !this.ahead("\r\n")) {
+			if (isControl(this.s[this.i]) && this.s[this.i] != tab) {
+				throw this.error()
+			}
 			this.i++
 		}
 		return true
@@ -615,10 +664,7 @@ class Decoder {
 		return this.eat(lf)
 	}
 
-	space() {
-		while (this.eat(space) || this.eat(tab)) {}
-	}
-
+	space() { while (this.eat(space) || this.eat(tab)) {} }
 	ahead(t: string): bool { return this.i + t.length <= this.s.length && this.s.slice(this.i, this.i + t.length) == t }
 
 	word(w: string) {

@@ -2,7 +2,7 @@
 
 import { indexOf } from "../algo"
 import { equal } from "../ascii"
-import { ParseError } from "../string"
+import { ParseError } from "../types"
 
 export type Alphabet = "std" | "url"
 export type Padding = "padded" | "raw"

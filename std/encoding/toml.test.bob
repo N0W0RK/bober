@@ -1,9 +1,9 @@
 import * as encoding from "../encoding"
 import { decode, encode, EncodeError, Name, OmitEmpty, Rest, Skip } from "./toml"
-import { Unknown } from "./json"
+import { Unknown } from "../encoding"
 import { isNaN } from "../math"
-import { ParseError } from "../string"
-import { Decodable } from "../types"
+import { Version } from "../semver"
+import { Decodable, ParseError } from "../types"
 
 class Point {
 	x: i32 = 0
@@ -220,6 +220,8 @@ test "decode is strict" {
 		assert decode[Text](`v = "a\nb"`) throws new ParseError("syntax", 6)
 		assert decode[Text](`v = "\\x41"`) throws new ParseError("syntax", 6)
 		assert decode[Ints]("v = [1 2]") throws new ParseError("syntax", 7)
+		assert decode[Int]("v = 1 #\x00") throws new ParseError("syntax", 7)
+		assert decode[Int]("v = 1 # \r\n").v == 1
 	}
 	test "tables" {
 		assert decode[Config](`mode = "slow"`) throws new ParseError("syntax", 7)
@@ -234,6 +236,17 @@ test "decode is strict" {
 		assert decode[Config]("[[points]]\nx = 1\n[[points]]\nx = 2").points.map(p => p.x) == [1, 2]
 		assert decode[Loose]("a = {x = 1}\nx = 2").x == 2
 	}
+	test "defined twice through dotted keys or an inline table" {
+		assert decode[Config]("origin.x = 1\norigin = {y = 2}") throws new ParseError("syntax", 13)
+		assert decode[Config]("origin = {x = 1}\norigin.y = 2") throws new ParseError("syntax", 17)
+		assert decode[Config]("origin.x = 1\n[origin]") throws new ParseError("syntax", 13)
+		assert decode[Config]("points = []\n[[points]]") throws new ParseError("syntax", 12)
+		assert decode[Config]("origin.x = 1\norigin.y = 2").origin.y == 2.0
+		const fruit = "[fruit]\napple.color = 'red'\n"
+		assert decode[Loose](`${fruit}[fruit.apple.texture]`).rest == [["fruit.apple.color", "'red'"]]
+		assert decode[Loose](`${fruit}[fruit.apple]`) throws new ParseError("syntax", 28)
+		assert decode[Loose]("[[s.a]]\n[s]\na.r = 2") throws new ParseError("syntax", 12)
+	}
 }
 
 class Loose {
@@ -247,4 +260,15 @@ test "rest takes unknown keys" {
 	assert v.rest == [["a", "[1, {b = 2}]"], [`s."t u".c`, "'q'"]]
 	assert encode(v) == "x = 2\na = [1, {b = 2}]\ns.\"t u\".c = 'q'\n"
 	assert decode[Loose](encode(v)) == v
+}
+
+class Pinned {
+	version = new Version()
+	all: Version[] = []
+}
+
+test "a class with a text form is a string" {
+	const p = decode[Pinned]("version = \"1.2.3\"\nall = [\"2.0.0\"]\n")
+	assert p.version.patch == 3 && encode(p) == "version = \"1.2.3\"\nall = [\"2.0.0\"]\n"
+	assert decode[Pinned]("version = \"1.2\"") throws new ParseError("syntax", 10)
 }

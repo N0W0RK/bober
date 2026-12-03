@@ -1,0 +1,452 @@
+import * as encoding from "../encoding"
+import { inf, isNaN, nan } from "../math"
+import { Decodable, ParseError } from "../types"
+import * as hex from "./hex"
+import { Case, decode, encode, Field, Fixed, Rest, Skip, ZigZag } from "./proto"
+
+/// v's protobuf in hex.
+function pb[T](v: T): string { return hex.encode(encode(v)) }
+/// The T that the protobuf in hex h spells.
+function from[T extends Decodable](h: string): T throws ParseError { return decode[T](hex.decode(h)) }
+
+function repeat(s: string, n: i32): string {
+	let out = ""
+	for (const _ of 1 ... n) {
+		out += s
+	}
+	return out
+}
+
+class Ints {
+	a: i32 = 0
+	b: i64 = 0
+	c: u32 = 0
+	d: u64 = 0
+	e: bool = false
+	f: u8 = 0
+}
+
+class Tagged {
+	s32: i32 @ZigZag = 0
+	s64: i64 @ZigZag = 0
+	f32: u32 @Fixed = 0
+	sf32: i32 @Fixed = 0
+	f64: u64 @Fixed = 0
+	sf64: i64 @Fixed = 0
+	fl: f32 = 0.0
+	db: f64 = 0.0
+}
+
+class Inner {
+	a: i32 = 0
+	b: string = ""
+	c: i32[] = []
+}
+
+class Outer {
+	name: string @Field[2] = ""
+	inner: Inner = new Inner()
+	maybe: Inner | null = null
+	ints: i32[] @Field[10] = []
+	strs: string[] = []
+	items: Inner[] = []
+	pairs: [string, i32][] = []
+	opt: i32 | null = null
+}
+
+class Shape {
+	id: i32 = 0
+	shape: f64 | Inner | string | null @Case[f64, 2] @Case[Inner, 3] @Case[string, 4] = null
+	after: i32 = 0
+}
+
+class Kept {
+	rest: string @Rest = ""
+	a: i32 = 0
+	b: i32 = 0
+}
+
+class Skipping {
+	a: i32 @Skip = 7
+	b: i32 @encoding.Skip = 8
+	c: i32 = 0
+}
+
+class Extra {
+	pair: [string, i32] = ["", 0]
+	optInts: i32[] | null = null
+	zs: i32[] @ZigZag = []
+	fs: u32[] @Fixed = []
+}
+
+class Chain {
+	next: Chain | null = null
+}
+
+// The examples of protobuf.dev/programming-guides/encoding, and the edges of each scalar.
+test "encode varints" {
+	const v = new Ints()
+	assert pb(v) == ""
+	v.a = 150
+	assert pb(v) == "089601"
+	v.a = -2
+	assert pb(v) == "08feffffffffffffffff01"
+	v.a = 0
+	v.b = -9223372036854775808
+	assert pb(v) == "1080808080808080808001"
+	v.b = 0
+	v.c = 4294967295
+	assert pb(v) == "18ffffffff0f"
+	v.c = 0
+	v.d = 18446744073709551615
+	assert pb(v) == "20ffffffffffffffffff01"
+	v.d = 0
+	v.e = true
+	v.f = 255
+	assert pb(v) == "280130ff01"
+}
+
+test "encode zigzag, fixed and floats" {
+	const t = new Tagged()
+	t.s32 = -1
+	assert pb(t) == "0801"
+	t.s32 = 1
+	assert pb(t) == "0802"
+	t.s32 = -2147483648
+	assert pb(t) == "08ffffffff0f"
+	t.s32 = 0
+	t.s64 = -9223372036854775808
+	assert pb(t) == "10ffffffffffffffffff01"
+	t.s64 = 0
+	t.f32 = 1
+	t.sf32 = -1
+	assert pb(t) == "1d0100000025ffffffff"
+	t.f32 = 0
+	t.sf32 = 0
+	t.f64 = 1
+	t.sf64 = -2
+	assert pb(t) == "29010000000000000031feffffffffffffff"
+	t.f64 = 0
+	t.sf64 = 0
+	t.fl = 1.0
+	t.db = -0.0
+	assert pb(t) == "3d0000803f410000000000000080"
+	t.fl = 0.0
+	t.db = inf
+	assert pb(t) == "41000000000000f07f"
+}
+
+test "encode strings, messages, repeated fields and tuples" {
+	const o = new Outer()
+	o.name = "testing"
+	assert pb(o) == "120774657374696e67" + "1a00" // a message field is always present
+	o.name = ""
+	o.inner.a = 150
+	assert pb(o) == "1a03089601"
+	o.inner.a = 0
+	assert pb(o) == "1a00"
+	o.ints = [3, 270, 86942]
+	assert pb(o) == "1a00520603" + "8e02" + "9ea705"
+	o.ints = []
+	o.strs = ["a", ""]
+	o.items = [new Inner(), new Inner()]
+	assert pb(o) == "1a005a01615a00" + "62006200"
+	o.strs = []
+	o.items = []
+	o.pairs = [["a", 1], ["b", 0]]
+	assert pb(o) == "1a00" + "6a050a01611001" + "6a030a0162"
+	o.pairs = []
+	o.opt = 0
+	o.maybe = new Inner()
+	assert pb(o) == "1a0022007000" // explicit presence keeps zero
+	assert pb({ a: 1, b: "x" }) == "0801120178"
+	const t: [string, f64] = ["", 0.5]
+	assert pb(t) == "11000000000000e03f"
+}
+
+test "decode scalars" {
+	const v = from[Ints]("089601" + "10ffffffffffffffffff01" + "18ffffffff0f" + "20ffffffffffffffffff01" + "2802"
+		+ "30ff01")
+	assert v.a == 150 && v.b == -1 && v.c == 4294967295 && v.d == 18446744073709551615 && v.e && v.f == 255
+	assert from[Ints]("08feffffffffffffffff01").a == -2
+	assert from[Ints]("0801" + "0802").a == 2 // the last one wins
+	const t = from[Tagged]("0803" + "10ffffffffffffffffff01" + "1dffffffff" + "25feffffff" + "29ffffffffffffffff"
+		+ "31feffffffffffffff" + "3d0000803f" + "41000000000000f0bf")
+	assert t.s32 == -2 && t.s64 == -9223372036854775808 && t.f32 == 4294967295 && t.sf32 == -2
+	assert t.f64 == 18446744073709551615 && t.sf64 == -2 && t.fl == 1.0 && t.db == -1.0
+	assert from[Tagged]("08feffffff0f").s32 == 2147483647
+	assert from[Inner]("1207" + hex.encode("testing")).b == "testing"
+	assert from[[string, i32]]("0a0161" + "1001") == ["a", 1]
+}
+
+test "decode messages and repeated fields" {
+	const o = from[Outer]("1a03089601")
+	assert o.inner.a == 150 && o.maybe == null && o.opt == null
+	// A message twice is merged: scalars the last, repeated fields appended.
+	const m = from[Outer]("1a0408011801" + "22020801" + "1a07120178" + "18021802" + "22020803")
+	assert m.inner.a == 1 && m.inner.b == "x" && m.inner.c == [1, 2, 2] && m.maybe!.a == 3
+	// Repeated numbers packed, not, or both; others one each.
+	assert from[Outer]("5001" + "52020203" + "5004").ints == [1, 2, 3, 4]
+	assert from[Inner]("1a00").c == []
+	const r = from[Outer]("5a01615a00" + "62020801" + "6200" + "6a050a01611001" + "6a00" + "7000")
+	assert r.strs == ["a", ""] && r.items.length == 2 && r.items[0].a == 1 && r.opt == 0
+	assert r.pairs.length == 2 && r.pairs[0] == ["a", 1] && r.pairs[1] == ["", 0]
+}
+
+test "a oneof holds its last case" {
+	const s = new Shape()
+	assert pb(s) == ""
+	s.shape = new Inner()
+	assert pb(s) == "1a00"
+	s.shape = -2.0
+	s.after = 1
+	assert pb(s) == "1100000000000000c0" + "2801" // the fields after it are numbered on from its largest case
+	const back = from[Shape]("1100000000000000c0" + "0801" + "1a020801")
+	assert back.id == 1 && back.shape instanceof Inner
+	const m = from[Shape]("1a020801" + "1a03120178") // a message case twice is merged
+	assert m.shape instanceof Inner && (m.shape as Inner).a == 1 && (m.shape as Inner).b == "x"
+	assert from[Shape]("1a00" + "2201" + hex.encode("x")).shape == "x"
+}
+
+test "unknown fields are skipped, or kept by Rest" {
+	// Fields 1 and 2 known (Rest does not consume a field number), 4 to 9 unknown: varint, fixed64, length-delimited,
+	// group with a group in it, fixed32.
+	const unknown = "20ff01" + "290102030405060708" + "320161" + "3b" + "4001" + "43" + "44" + "3c" + "4d01020304"
+	const k = from[Kept]("0801" + unknown + "1002")
+	assert k.a == 1 && k.b == 2 && k.rest == hex.decode(unknown)
+	assert pb(k) == unknown + "08011002"
+	assert from[Inner]("0801" + unknown).a == 1
+	// Skip and encoding.Skip do not consume field numbers, so c is field 1.
+	const s = from[Skipping]("080310021804")
+	assert s.a == 7 && s.b == 8 && s.c == 3
+	assert pb(s) == "0803"
+	s.c = 0
+	assert pb(s) == ""
+}
+
+test "round trips" {
+	const o = new Outer()
+	o.name = "n"
+	o.inner.c = [1, -1]
+	o.maybe = new Inner()
+	o.maybe!.b = "\x00\xff"
+	o.ints = [-5, 0, 7]
+	o.strs = ["", "b"]
+	o.items = [new Inner()]
+	o.pairs = [["k", -3]]
+	o.opt = 0
+	const back = decode[Outer](encode(o))
+	assert back.name == "n" && back.inner.c == [1, -1] && back.maybe!.b == "\x00\xff" && back.ints == [-5, 0, 7]
+	assert back.strs == ["", "b"] && back.items.length == 1 && back.pairs[0] == ["k", -3] && back.opt == 0
+	const t = new Tagged()
+	t.s32 = -123456
+	t.s64 = 9223372036854775807
+	t.sf32 = -2147483648
+	t.sf64 = -1
+	t.fl = -1.5
+	t.db = 1.0e300
+	const tb = decode[Tagged](encode(t))
+	assert tb.s32 == -123456 && tb.s64 == 9223372036854775807 && tb.sf32 == -2147483648 && tb.sf64 == -1
+	assert tb.fl == -1.5 && tb.db == 1.0e300
+	// Union encode, NaN float, nested tuple merging, nullable repeated, and tagged repeated scalars.
+	assert pb[Inner | null](null) == ""
+	assert pb[Inner | null](o.inner) == pb(o.inner)
+	const nt = new Tagged()
+	nt.db = nan
+	assert isNaN(decode[Tagged](encode(nt)).db)
+	const e = new Extra()
+	e.pair = ["k", 9]
+	e.optInts = []
+	assert pb(e) == "0a050a016b1009" // empty nullable repeated writes nothing
+	e.optInts = [1, 2]
+	e.zs = [-1, 1]
+	e.fs = [1, 2]
+	const eb = decode[Extra](encode(e))
+	assert eb.pair == ["k", 9] && eb.optInts! == [1, 2] && eb.zs == [-1, 1] && eb.fs == [1, 2]
+	// Nested tuple field seen twice merges its elements.
+	assert from[Extra]("0a030a0161" + "0a021007").pair == ["a", 7]
+}
+
+/// A Chain n deep.
+function chain(n: i32): string {
+	const c = new Chain()
+	let at = c
+	for (const _ of 1 ... n) {
+		const next = new Chain()
+		at.next = next
+		at = next
+	}
+	return encode(c)
+}
+
+test "decode is strict" {
+	assert from[Ints]("08") throws new ParseError("syntax", 1)
+	assert from[Ints]("0896") throws new ParseError("syntax", 2)
+	assert from[Ints]("08ffffffffffffffffff02") throws new ParseError("range", 1) // past 64 bits
+	assert from[Ints]("08ffffffffffffffffffff01") throws new ParseError("range", 1) // 11 bytes
+	assert from[Ints]("0001") throws new ParseError("syntax", 0) // field 0
+	assert from[Ints]("808080801001") throws new ParseError("syntax", 0) // field 2^29
+	assert from[Ints]("0e00") throws new ParseError("syntax", 0) // wire type 6
+	assert from[Ints]("3f00") throws new ParseError("syntax", 0) // wire type 7, unknown field 7
+	assert from[Ints]("0c") throws new ParseError("syntax", 0) // a group's end outside one
+	assert from[Ints]("3b0801") throws new ParseError("syntax", 3) // a group without an end
+	assert from[Ints]("3b44") throws new ParseError("syntax", 1) // another group's end
+	assert from[Ints]("0a0100") throws new ParseError("syntax", 0) // an int as length-delimited
+	assert from[Inner]("1205616263") throws new ParseError("syntax", 5)
+	assert from[Outer]("1a031205616263") throws new ParseError("syntax", 5) // past the end of its message
+	assert from[Tagged]("0d00000000") throws new ParseError("syntax", 0) // fixed32 for a sint32
+	assert from[Tagged]("1d0000") throws new ParseError("syntax", 3)
+	assert from[Ints]("088080808008") throws new ParseError("range", 1) // 2^31 as an i32
+	assert from[Ints]("08ffffffff0f") throws new ParseError("range", 1) // -1 as a 32-bit varint
+	assert from[Ints]("18ffffffffffffffffff01") throws new ParseError("range", 1) // -1 as a u32
+	assert from[Ints]("308002") throws new ParseError("range", 1) // 256 as a u8
+	assert from[Tagged]("088080808010") throws new ParseError("range", 1) // 2^31 zigzag-decoded
+	assert from[Extra]("2203010000") throws new ParseError("syntax", 5) // truncated packed fixed32
+	// Each level a message, or a group: 128 deep decode, the 129th fails.
+	const ok = async decode[Chain](chain(128))
+	assert (await ok).next != null
+	assert decode[Chain](chain(129)) throws new ParseError("range", 321)
+	const groups = async decode[Chain](hex.decode(repeat("13", 128) + repeat("14", 128)))
+	assert (await groups).next == null
+	assert from[Chain](repeat("13", 129) + repeat("14", 129)) throws new ParseError("range", 128)
+}
+
+class Lookup {
+	key: string | Inner | i64 | Ints | null @Case[string, 3] @Case[Inner, 4] @Case[i64, 5] @Case[Ints, 2] = null
+	after: i32 = 0
+}
+
+test "a oneof numbers each member by its case, in any order" {
+	const l = new Lookup()
+	l.key = new Ints()
+	l.after = 1
+	assert pb(l) == "1200" + "3001"
+	l.key = 7
+	assert pb(l) == "2807" + "3001"
+	l.key = "k"
+	assert pb(l) == "1a016b" + "3001"
+	assert from[Lookup]("2807" + "1a016b" + "1200").key instanceof Ints
+	assert from[Lookup]("1200" + "22020801" + "2807").key == 7
+	assert from[Lookup]("2a00") throws new ParseError("syntax", 0) // a length-delimited i64
+}
+
+const idle = 0
+const busy = 1
+const gone = -1
+
+type Status = idle | busy | gone
+
+class Job {
+	status: Status = idle
+	history: Status[] = []
+	maybe: Status | null = null
+}
+
+test "a union of integer constants is a closed enum" {
+	const j = new Job()
+	assert pb(j) == "0800" // always written
+	j.status = busy
+	assert pb(j) == "0801"
+	j.status = gone
+	j.history = [busy, idle]
+	assert pb(j) == "08ffffffffffffffffff01" + "12020100" // packed
+	const back = decode[Job](encode(j))
+	assert back.status == gone && back.history == [busy, idle]
+	assert from[Job]("1001" + "1000").history == [busy, idle] // unpacked
+	assert from[Job]("0802") throws new ParseError("range", 1)
+}
+
+type Kind = "circle" | "square"
+
+class Drawing {
+	kind: Kind = "circle"
+	maybe: Kind | null = null
+	kinds: Kind[] = []
+}
+
+test "a union of string constants is a string" {
+	const d = new Drawing()
+	assert pb(d) == "0a06" + hex.encode("circle") // always written
+	d.kind = "square"
+	d.kinds = ["square", "circle"]
+	const back = decode[Drawing](encode(d))
+	assert back.kind == "square" && back.maybe == null && back.kinds == ["square", "circle"]
+	assert from[Drawing]("1206" + hex.encode("square")).maybe == "square"
+	assert from[Drawing]("0a01" + hex.encode("x")) throws new ParseError("range", 1)
+	assert from[Drawing]("0801") throws new ParseError("syntax", 0)
+}
+
+test "an enum or null is left out if null, else written, 0 too" {
+	const j = new Job()
+	j.maybe = idle
+	assert pb(j) == "0800" + "1800"
+	assert decode[Job](encode(j)).maybe == idle && from[Job]("0800").maybe == null
+	j.maybe = gone
+	assert decode[Job](encode(j)).maybe == gone
+	const d = new Drawing()
+	d.maybe = "square"
+	assert pb(d) == "0a06" + hex.encode("circle") + "1206" + hex.encode("square")
+	assert decode[Drawing](encode(d)).maybe == "square"
+}
+
+type ByName @Distinct = string
+type ByEmail @Distinct = string
+type ById @Distinct = i64
+
+class User {
+	key: ByName | ByEmail | ById | null @Case[ByName, 1] @Case[ByEmail, 2] @Case[ById, 3] = null
+	name: ByName = ""
+}
+
+test "a oneof of distinct types" {
+	const u = new User()
+	u.key = "ann" as ByName
+	u.name = "bob"
+	assert pb(u) == "0a03" + hex.encode("ann") + "2203" + hex.encode("bob")
+	const back = decode[User](encode(u))
+	assert back.key instanceof ByName && back.key == ("ann" as ByName) && back.name == "bob"
+	u.key = "a@b" as ByEmail
+	assert pb(u) == "1203" + hex.encode("a@b") + "2203" + hex.encode("bob")
+	assert decode[User](encode(u)).key instanceof ByEmail
+	u.key = 7 as ById
+	assert pb(u) == "1807" + "2203" + hex.encode("bob")
+	assert decode[User](encode(u)).key == (7 as ById)
+	assert from[User]("1807" + "1201" + hex.encode("x")).key == ("x" as ByEmail) // the last one wins
+}
+
+test "u64's largest round trips, i64's smallest by ZigZag" {
+	const v = new Ints()
+	v.d = 18446744073709551615
+	assert decode[Ints](encode(v)).d == 18446744073709551615
+	const t = new Tagged()
+	t.s64 = -9223372036854775808
+	assert decode[Tagged](encode(t)).s64 == -9223372036854775808
+}
+
+test "a packed field past its message, or a known field as a group, fails" {
+	assert from[Outer]("1a031a0501" + "0203") throws new ParseError("syntax", 5)
+	assert from[Ints]("0b0c") throws new ParseError("syntax", 0)
+}
+
+class Grid {
+	cells: i32[2] = [0, 0]
+	b: i32 = 0
+}
+
+test "a fixed array is left out, and skipped as unknown" {
+	const g = new Grid()
+	g.cells = [1, 2]
+	g.b = 3
+	assert pb(g) == "1003"
+	const back = from[Grid]("0a020102" + "1003")
+	assert back.cells[0] == 0 && back.cells[1] == 0 && back.b == 3
+}
+
+test "a tuple of a message and a repeated field round trips" {
+	const inner = new Inner()
+	inner.a = 7
+	inner.c = [1, 2]
+	const t: [string, Inner, string[]] = ["x", inner, ["y"]]
+	const back = decode[[string, Inner, string[]]](encode(t))
+	assert back[0] == "x" && back[1].a == 7 && back[1].c == [1, 2] && back[2] == ["y"]
+}
