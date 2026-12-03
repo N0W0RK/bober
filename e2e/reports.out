@@ -1,0 +1,41 @@
+# 1 of 1 tests passed
+{"t":[data.txt]}
+# 1 of 1 tests passed
+{"t":[data.txt]}
+# 1 of 1 tests passed
+{"t":[]}
+# 1 of 1 tests passed
+kept
+# 1 of 1 tests passed
+{"t":[]}
+# 2 of 2 tests passed
+{"f":[],"g":[]}
+# 2 of 2 tests passed
+{"g":[]}
+# 1 of 1 tests passed
+{"t":[]}
+"alias.test.bob:4:15: expected string, got untyped int"
+exit 1
+# 2 of 2 tests passed
+{"a":[],"b":[]}
+# 2 of 2 tests passed
+kept
+# 2 of 2 tests passed
+{"a":[]}
+# 2 of 2 tests passed
+{"a":[]}
+# 2 of 2 tests passed
+{"a":[],"b":[]}
+# 2 of 2 tests passed
+{"a":[],"b":[]}
+# 2 of 2 tests passed
+{"a":[]}
+# 2 of 2 tests passed
+{"a":[]}
+# 2 of 2 tests passed
+kept
+# 2 of 2 tests passed
+{"a":[],"b":[]}
+# 2 of 2 tests passed
+{"a":[],"b":[]}
+exit 0

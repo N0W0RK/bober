@@ -1,0 +1,26 @@
+# A trap's line, at -O1 of a cast that does not fit, at -O2 after an edit above it.
+cat > cast.bob <<'X'
+interface HasSide { side: f64 }
+class S { side = 1.0 }
+function side(n: HasSide | null): f64 { return n!.side }
+function main() { print(`${side(new S())}`); side(null) }
+X
+"$bober" run -O1 cast.bob || echo "exit $?"
+cat > zero.bob <<'X'
+class C {}
+function zero[T](): [T] {
+	const z: T | null = null
+	return [z as T]
+}
+function main() {
+	zero[C | null]()
+	print("n")
+	zero[C]()
+}
+X
+"$bober" run -O1 zero.bob || echo "exit $?"
+echo 'export function at(xs: i32[]): i32 { return xs[1] }' > lib.bob
+printf 'import { at } from "./lib"\nfunction main() { at([]) }\n' > main.bob
+"$bober" run -O2 main.bob || echo "exit $?"
+printf '\nexport function at(xs: i32[]): i32 { return xs[1] }\n' > lib.bob
+"$bober" run -O2 main.bob || echo "exit $?"

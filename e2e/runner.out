@@ -1,0 +1,11 @@
+# 2 of 2 files passed
+# 2 of 2 files passed
+0
+# 2 of 2 files passed
+{"a":"ok"}
+{"b":"ok"}
+group:
+  b.test.bob: "group/b.test.bob:1:19: nope is not declared"
+# 1 of 2 files passed
+exit 1
+exit 0
