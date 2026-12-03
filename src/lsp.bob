@@ -1,0 +1,1018 @@
+//! bober lsp: a language server over stdin and stdout. It rechecks the open files together on each change; a
+//! declaration with an error is handed on typed as far as checking got. Positions count utf-16 units, as the protocol
+//! does.
+
+import { endsWith, indexOf, stableSort, startsWith } from "../std/algo"
+import { dot, lf } from "../std/ascii"
+import { fromCString } from "../std/c"
+import { HashMap } from "../std/collections/hashmap"
+import { Rest, Unknown, decode, quoted } from "../std/encoding/json"
+import { glob } from "../std/fs"
+import { dir, join, stem } from "../std/fs/path"
+import { Identity } from "../std/hash"
+import { Writer, stdin, stdout } from "../std/io"
+import { min } from "../std/math"
+import { lower, parseInt, split, trim } from "../std/string"
+import { ParseError, values } from "../std/types"
+import { escape, unescape } from "../std/url"
+import * as decl from "./bc/decl"
+import { read } from "./bc/file"
+import { Program, body } from "./bc/program"
+import { signature } from "./bc/source"
+import { Checked, Fix, Node, Origin, TypeError, after, check, child, handsOnFailed, has, isTok, operands, patternNames,
+	prelude, reached, show, sourceOf, start, stop, tellsNames } from "./check"
+import { CompileError } from "./error"
+import { format, organized } from "./format"
+import { Keyword, Loc, SyntaxError, Tok, isIdentChar } from "./lex"
+import { Lift, compilerId, stdBundle } from "./lift"
+import { Parser } from "./parse"
+import { builtin, root } from "./root"
+import { Null, Type, basics } from "./type"
+import { getcwd } from "unistd.h"
+
+/// The kinds of names semantic tokens tell, by index, and a keyword, which completion offers.
+const kinds = ["namespace", "type", "class", "interface", "typeParameter", "parameter", "variable", "property",
+	"function", "method", "keyword"]
+
+/// Their modifiers, by bit.
+const modifiers = ["declaration", "readonly", "static", "defaultLibrary"]
+/// The constructs that scope the names declared in them.
+const scopes = ["block", "function", "class", "method", "arrow", "for", "case", "catch", "test"]
+/// The kind of completion and of symbol of each of kinds, a keyword's no symbol.
+const completions = [9, 22, 7, 8, 25, 6, 6, 10, 3, 2, 14]
+const symbols = [3, 5, 5, 11, 26, 13, 13, 7, 12, 6]
+
+const capabilities = `{"capabilities":{"textDocumentSync":1,"hoverProvider":true,`
+	+ `"definitionProvider":true,"documentFormattingProvider":true,"semanticTokensProvider":`
+	+ `{"legend":{"tokenTypes":[${kinds.map(quoted).join(",")}],"tokenModifiers":[${modifiers.map(quoted).join(",")}]},`
+	+ `"full":true},"completionProvider":{"triggerCharacters":["."]},`
+	+ `"codeActionProvider":{"codeActionKinds":["quickfix","source.organizeImports"]},"referencesProvider":true,`
+	+ `"renameProvider":true,"documentSymbolProvider":true,"inlayHintProvider":true}}`
+
+/// Serves the messages on stdin until exit or its end, checking with the C headers of includes.
+export function serve(includes: string[]) {
+	handsOnFailed = true
+	tellsNames = true
+	const s = new Server(includes, stdout)
+	let buf = ""
+	try {
+		while (true) {
+			const head = indexOf(buf, "\r\n\r\n")
+			if (head >= 0) {
+				const at = indexOf(buf, "Content-Length: ") + 16
+				const n = parseInt(buf.slice(at, indexOf(buf, "\r\n", at)))
+				if (buf.length >= head + 4 + n) {
+					if (!s.serve(buf.slice(head + 4, head + 4 + n))) {
+						return
+					}
+					buf = buf.slice(head + 4 + n, buf.length)
+					continue
+				}
+			}
+			const c = stdin.read(1 << 16)
+			if (c == null) {
+				return
+			}
+			buf += c
+		}
+	} catch (e: IoError | ParseError) {}
+}
+
+/// A message, its id and params left as text.
+class Message {
+	method = ""
+	rest: Unknown[] @Rest = []
+}
+
+class Doc {
+	uri = ""
+	text = ""
+	rest: Unknown[] @Rest = []
+}
+
+class Pos {
+	line: i32 = 0
+	character: i32 = 0
+}
+
+class Range {
+	start = new Pos()
+	end = new Pos()
+}
+
+/// The params of each message served, with the fields it has.
+class Params {
+	textDocument = new Doc()
+	position = new Pos()
+	range = new Range()
+	newName = ""
+	contentChanges: Doc[] = []
+	rest: Unknown[] @Rest = []
+}
+
+class Server implements Checked {
+	private root = fromCString(getcwd(0, 0)) + "/"
+	private includes: string[]
+	private out: Writer
+	/// The open files' text, by path.
+	private open = new HashMap[string, string]()
+	private paths: string[] = []
+	/// From the last check: the modules checked, each one's source and checked top-level declarations.
+	private modules: string[] = []
+	private srcs = new HashMap[string, string]()
+	private decls = new HashMap[string, Node[]]()
+	/// What each name declared or used names, as the checker told.
+	private names = new HashMap[Tok, Origin, Identity[Tok]]()
+	/// The top-level names of each module checked, each with its declaration.
+	private tops = new HashMap[string, [Node, Node][]]()
+	private errors: TypeError[] = []
+	/// The parse of each module checked, which holds its doc comments.
+	private parsers = new HashMap[string, Parser]()
+	/// The bundle's modules (src/lift.bob), which have no source, and what the last check linked of them.
+	bundle = stdBundle()
+	private lift = new Lift()
+
+	constructor(includes: string[], out: Writer) {
+		this.includes = includes
+		this.out = out
+	}
+
+	done(path: string, p: Parser, names: Tok[], at: Origin[]) {
+		this.parsers.set(path, p)
+		for (const i of 0 ... names.length - 1) {
+			const d = source(this.names.get(names[i]))
+			if (d == null || d[1] != names[i]) {
+				this.names.set(names[i], at[i]) // a declaration's name names it, also where it is used
+			}
+		}
+	}
+
+	declare(n: Node, path: string, src: string) {}
+
+	decl(n: Node, path: string, src: string) {
+		if (indexOf(path, ": ") >= 0) {
+			return // a C header's, which has no file of its own (src/check.bob, Modules.header)
+		}
+		this.srcs.set(path, src)
+		const ds = this.decls.get(path)
+		if (ds == null) {
+			this.decls.set(path, [n])
+			this.modules.push(path)
+		} else {
+			ds.push(n)
+		}
+		const ts = this.tops.get(path) ?? []
+		this.tops.set(path, ts)
+		for (const t of if (n.kind == "test" || n.kind == "import") [] else patternNames(operands(n)[0])) {
+			ts.push([n, t])
+		}
+	}
+
+	/// Serves the message body; false on exit.
+	serve(body: string): bool throws IoError {
+		let m = new Message()
+		let p = new Params()
+		let id = ""
+		try {
+			m = decode[Message](body)
+			for (const [k, v] of m.rest) {
+				if (k == "id") {
+					id = v.text
+				} else if (k == "params" && startsWith(v.text, "{")) {
+					p = decode[Params](v.text)
+				}
+			}
+		} catch (e: ParseError) {
+			m.method = "" // still answered, if a request
+		}
+		const path = this.path(p.textDocument.uri)
+		const at = offset(this.open.get(path) ?? "", p.position)
+		let result = "null"
+		switch (m.method) {
+			case "initialize": result = capabilities
+			case "exit": return false
+			case "textDocument/didOpen":
+				this.open.set(path, p.textDocument.text)
+				this.paths.push(path)
+				this.check()
+			case "textDocument/didChange":
+				for (const c of p.contentChanges) {
+					this.open.set(path, c.text) // each the whole text, as the capabilities ask
+				}
+				this.check()
+			case "textDocument/didClose":
+				this.open.delete(path)
+				this.paths = this.paths.filter(q => q != path)
+				this.publish(path, [])
+			case "textDocument/hover":
+				const u = this.named(path, at, true)
+				const t = u ?? this.find(path, at, n => n.type != null)
+				const [code, doc] = if (t == null) ["", ""] else this.about(t!)
+				if (code != "") {
+					const md = "```bober\n" + code + "\n```" + (if (doc == "") "" else "\n" + doc)
+					result = `{"contents":{"kind":"markdown","value":${quoted(md)}}}`
+				}
+			case "textDocument/definition":
+				const d = this.place(this.named(path, at))
+				const s = source(d)
+				if (d instanceof string) {
+					result = this.location(d, Loc.at(0, 0)) // a namespace's module
+				} else if (s != null) {
+					result = this.location(s[0], s[1].loc)
+				}
+			case "textDocument/references":
+				const d = this.place(this.named(path, at))
+				if (d != null) {
+					result = `[${this.uses(d, this.modules).map(u => this.location(u[0], u[1])).join(",")}]`
+				}
+			case "textDocument/rename":
+				// one used only in its module, which is checked, and its tests, which are not: a local, else a top-level
+				// name not exported that no test names; not a member, as a shorthand field names a variable too
+				const u = this.named(path, at)
+				const d = source(this.place(u))
+				const w = if (d == null || d[0] != path) null else this.declaration(d)
+				const src = this.open.get(path) ?? ""
+				const name = if (u == null) "" else text(src, u!)
+				const r = if (w == null) null else this.meaning(u!)
+				const isTop = w != null && w[0] == w[1]
+				if (r != null
+					&& kinds[r[0]] != "property"
+					&& kinds[r[0]] != "method"
+					&& (!isTop || !has(w![0], "export") && !tested(name))) {
+					// a shorthand field keeps its key
+					const edit = (u: [string, Loc, bool]) => `{"range":${range(src, u[1])},`
+						+ `"newText":${quoted((if (u[2]) name + ": " else "") + p.newName)}}`
+					const edits = this.uses(d!, [path]).map(edit)
+					result = `{"changes":{${quoted(this.uri(path))}:[${edits.join(",")}]}}`
+				}
+			case "textDocument/documentSymbol":
+				const ts = (this.tops.get(path) ?? [])
+				stableSort(ts, (a, b) => a[1].t.loc.pos < b[1].t.loc.pos)
+				result = `[${ts.map(t => this.symbol(path, t)).join(",")}]`
+			case "textDocument/completion": result = `[${this.complete(path, at).join(",")}]`
+			case "textDocument/codeAction":
+				const src = this.open.get(path) ?? ""
+				result = `[${this.fixes(path, offset(src, p.range.start), offset(src, p.range.end)).join(",")}]`
+			case "textDocument/semanticTokens/full": result = `{"data":[${this.tokens(path)}]}`
+			case "textDocument/inlayHint":
+				const src = this.open.get(path) ?? ""
+				const [from, to] = [offset(src, p.range.start), offset(src, p.range.end)]
+				const hs: Hint[] = []
+				for (const n of this.decls.get(path) ?? []) {
+					hints(src, n, hs, c => this.params(c))
+				}
+				result = `[${hs.filter(h => from <= h[0] && h[0] <= to).map(h => hint(src, h)).join(",")}]`
+			case "textDocument/formatting":
+				const src = this.open.get(path) ?? ""
+				try {
+					result = `[{"range":${range(src, Loc.at(0, src.length))},"newText":${quoted(format(src))}}]`
+				} catch (e: SyntaxError) {}
+		}
+		if (id != "") {
+			this.send(`{"jsonrpc":"2.0","id":${id},"result":${result}}`)
+		}
+		return true
+	}
+
+	/// The names of the params call or new c passes its arguments to, up to a rest or a pattern, as what it calls declares
+	/// them: a function, method or constructor, or a function a variable or field is initialized by.
+	private params(c: Node): string[] {
+		const f = if (c.kind == "new") c else if (c.parts![0].kind == "member") c.parts![0].parts![1] else c.parts![0]
+		const d = source(this.place(f))
+		const w = this.declaration(d)
+		const v = if (w == null) null else w![1]
+		const ps = if (v == null) null
+			else child(if (v.kind == "var" || v.kind == "prop") after(v, "=") ?? v else v, "params")
+		const names: string[] = []
+		for (const p of ps?.parts ?? []) {
+			if (p.parts![0].kind != "token") {
+				break
+			}
+			names.push(text(this.srcs.get(d![0])!, p.parts![0]))
+		}
+		return names
+	}
+
+	/// What hovering n tells: of a name, its declaration, as shown gives it, and its doc, or of the bundle's, which has
+	/// no source, its decl's signature and doc; else n's type.
+	private about(n: Node): [string, string] {
+		const d = this.place(n)
+		const s = source(d)
+		const w = this.declaration(s)
+		const p = if (w == null) null else this.parsers.get(s![0])
+		if (p != null) {
+			const v = w![1]
+			const doc: string[] = []
+			for (const i of 0 ... p.comments.length - 1) {
+				if (p.docs[i] == v.t.loc.pos) {
+					doc.push(body(p.src.slice(p.comments[i].loc.pos + 2, p.comments[i].loc.end())))
+				}
+			}
+			// a new's is its constructor's
+			const t = if (n.kind == "new") n.type?.member("constructor") else n.type
+			return [shown(p.src, v, s![1], t ?? v.type), doc.join("\n")]
+		}
+		if (d instanceof i32) {
+			const q = this.lift.prog
+			try {
+				return [signature(q, d, false), q.strings[q.decls[d].doc]]
+			} catch (e: CompileError) {}
+		}
+		return [if (n.type == null) "" else show(n.type!), ""]
+	}
+
+	/// The innermost name at byte at in path that the last check told of, also the new it is the type of if made.
+	private named(path: string, at: i32, made = false): Node | null {
+		return this.find(path, at, n => (made || n.kind != "new") && this.names.has(n.t))
+	}
+
+	/// What name n names, if the last check told.
+	private place(n: Node | null): Origin | null { return if (n == null) null else this.names.get(n!.t) }
+
+	/// Where the name of token p[1] of module p[0] is declared in the modules checked: the top-level declaration around
+	/// it and the construct in that declaring the name, else its token; null if none.
+	private declaration(p: [string, Tok] | null): [Node, Node] | null {
+		if (p == null) {
+			return null
+		}
+		const at = p[1]
+		const top = this.decls.get(p[0])?.find(n => start(n).pos <= at.loc.pos && at.loc.pos < stop(n))
+		const v = if (top == null) null else declaring(top!, at)
+		return if (v == null) null else [top!, v!]
+	}
+
+	/// Checks the open files and publishes their errors and the imports they don't use, if it is to.
+	private check(publish = true) throws IoError {
+		this.srcs = new HashMap[string, string]()
+		this.modules = []
+		this.decls = new HashMap[string, Node[]]()
+		this.names = new HashMap[Tok, Origin, Identity[Tok]]()
+		this.tops = new HashMap[string, [Node, Node][]]()
+		this.parsers = new HashMap[string, Parser]()
+		this.lift = new Lift()
+		this.lift.bundle = this.bundle
+		this.errors = check(this.paths, this.includes, q => this.open.get(q), this, this.lift)
+		for (const path of if (publish) this.paths else []) {
+			const src = this.open.get(path)!
+			const ds: string[] = []
+			for (const e of this.errors) {
+				if (e.path == path) {
+					ds.push(`{"range":${range(src, e.loc)},"severity":${if (e.warning) 2 else 1},"source":"bober","message":${quoted(e.msg)}}`)
+				}
+			}
+			const o = organized(src)
+			for (const l of if (o == null) [] else o[2]) {
+				const msg = quoted(`${src.slice(l.pos, l.end())} is not used`)
+				ds.push(`{"range":${range(src, l)},"severity":4,"tags":[1],"source":"bober","message":${msg}}`)
+			}
+			this.publish(path, ds)
+		}
+	}
+
+	private publish(path: string, diagnostics: string[]) throws IoError {
+		this.send(`{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":${quoted(this.uri(path))},`
+			+ `"diagnostics":[${diagnostics.join(",")}]}}`)
+	}
+
+	private send(body: string) throws IoError { this.out.write(`Content-Length: ${body.length}\r\n\r\n${body}`) }
+
+	/// The innermost construct or token of path's declarations at byte at that has what it takes.
+	private find(path: string, at: i32, has: (n: Node) => bool): Node | null {
+		for (const n of this.decls.get(path) ?? []) {
+			const f = innermost(n, at, has)
+			if (f != null) {
+				return f
+			}
+		}
+		return null
+	}
+
+	/// What may be written at byte at in path, as completion items: after a dot, the members of what is before it, else
+	/// the names in scope there. They are found by a server of its own, that checks the open files with the name being
+	/// typed made a call, as a name or none after a dot is a statement the parser takes for an error; in a type it still
+	/// is one, which leaves out the construct it is in.
+	private complete(path: string, at: i32): string[] throws IoError {
+		const src = this.open.get(path) ?? ""
+		let [from, to] = [at, at]
+		while (from > 0 && isIdentChar(src[from - 1])) {
+			from--
+		}
+		while (to < src.length && isIdentChar(src[to])) {
+			to++
+		}
+		const s = new Server(this.includes, this.out)
+		s.paths = this.paths
+		s.bundle = this.bundle
+		for (const q of this.paths) {
+			s.open.set(q, this.open.get(q)!)
+		}
+		s.open.set(path, `${src.slice(0, to)}_()${src.slice(to, src.length)}`)
+		s.check(false)
+		const o = if (from > 0 && src[from - 1] == dot) s.find(path, from - 1, n => n.kind == "member")?.parts![0]
+			else null
+		const host = s.decls.get(path)?.find(n => n.kind == "class" && start(n).pos <= from && from <= stop(n))
+		const space = s.place(o)
+		return if (o == null) s.inScope(path, from, src.slice(from, to))
+			else if (o.type == null) []
+			else if (space instanceof string) s.members(path, space)
+			else reached(o.type!, host?.type).map(member)
+	}
+
+	/// The names in scope at byte at in path, as completion items: the keywords, the basic types', the prelude's, those
+	/// path declares at its top level and those its declarations declare before at, each name's innermost; and if a
+	/// name is being typed, those other modules export that begin with its letter, each with the edit that imports it.
+	private inScope(path: string, at: i32, typed: string): string[] {
+		const items = new HashMap[string, string]()
+		for (const k of values[Keyword]()) {
+			items.set(k, item(k, role("keyword"), null, "language"))
+		}
+		for (const t of basics) {
+			items.set(show(t), item(show(t), role("type", "defaultLibrary"), null, "language"))
+		}
+		const exports = this.exports(path)
+		for (const e of exports) {
+			if (builtin(e[0]) && prelude.includes(e[1])) {
+				items.set(e[1], this.exported(e, "language"))
+			}
+		}
+		const src = this.open.get(path) ?? ""
+		for (const [n, t] of (this.tops.get(path) ?? [])) {
+			items.set(text(src, t), item(text(src, t), declares(n)[1], t.type, "module"))
+		}
+		for (const n of this.decls.get(path) ?? []) {
+			this.declarations(n, (t, r, top) => {
+				if (kinds[r[0]] != "property" && kinds[r[0]] != "method") {
+					items.set(text(src, t), item(text(src, t), r, t.type, if (top) "module" else "local"))
+				}
+			}, at)
+		}
+		for (const e of if (typed == "") [] else exports) {
+			if (!items.has(e[1])
+				&& !builtin(e[0])
+				&& e[0] != path
+				&& lower(e[1].slice(0, 1)) == lower(typed.slice(0, 1))) {
+				const f = this.importing(path, e[0], e[1])
+				items.set(e[1],
+					this.exported(e, "other",
+						`,"labelDetails":{"description":${quoted(spec(path, e[0]))}},`
+							+ `"additionalTextEdits":[${edit(src, f)}]`))
+			}
+		}
+		return items.values()
+	}
+
+	/// The exports of module m, from path, as completion items.
+	private members(path: string, m: string): string[] {
+		const items = new HashMap[string, string]()
+		for (const e of this.exports(path)) {
+			if (e[0] == m) {
+				items.set(e[1], this.exported(e))
+			}
+		}
+		const src = this.srcs.get(m) ?? ""
+		for (const [n, t] of (this.tops.get(m) ?? []).filter(t => has(t[0], "export"))) {
+			items.set(text(src, t), item(text(src, t), marked(declares(n)[1], "defaultLibrary", library(m)), t.type))
+		}
+		return items.values()
+	}
+
+	/// An export as a completion item, of its type if checked, as near as near, with more fields.
+	private exported(e: Export, near: Near = "local", more = ""): string {
+		const src = this.srcs.get(e[0]) ?? ""
+		const d = (this.tops.get(e[0]) ?? []).find(t => text(src, t[1]) == e[1])
+		return item(e[1], role(e[2]), if (d == null) null else d[1].type, near, more)
+	}
+
+	/// What the modules of builtin/, std and path's directory export: as the bundle holds them, else as their source
+	/// tells, the open files' as they are.
+	private exports(path: string): Export[] {
+		bundled = bundled ?? fromBundle()
+		const out = [...bundled!]
+		try {
+			const ms = glob(join(dir(path), "*.bob"))
+			if (out.length == 0) {
+				ms.append(glob(join(root, "builtin/*.bob")))
+				ms.append(glob(join(root, "std/**/*.bob")).filter(m => dir(m) != dir(path)))
+			}
+			for (const m of ms.filter(m => !endsWith(m, ".test.bob"))) {
+				for (const [name, kind] of exportsOf(this.open.get(m) ?? readFile(m) ?? "")) {
+					out.push([m, name, kind])
+				}
+			}
+		} catch (e: IoError) {}
+		return out
+	}
+
+	/// The fixes of path's errors between from and to, as code actions: the checker's, and for a name not declared an
+	/// import of each module of std or by path that exports it. Then, where it changes them, the organizing of its
+	/// imports (src/format.bob), also as the fix of an import not used there.
+	private fixes(path: string, from: i32, to: i32): string[] {
+		const src = this.open.get(path) ?? ""
+		const fixes: Fix[] = []
+		let exports: Export[] | null = null
+		for (const e of this.errors.filter(e => e.path == path && e.loc.pos <= to && from <= e.loc.end())) {
+			const name = src.slice(e.loc.pos, e.loc.end())
+			if (e.msg == `${name} is not declared`) {
+				exports = exports ?? this.exports(path)
+				for (const x of exports!) {
+					if (x[1] == name && x[0] != path && !builtin(x[0])) {
+						fixes.push(this.importing(path, x[0], name))
+					}
+				}
+			}
+			if (e.fix != null) {
+				fixes.push(e.fix!)
+			}
+		}
+		const uri = quoted(this.uri(path))
+		const out = fixes.map(f => action(uri, src, f, "quickfix"))
+		const o = organized(src)
+		if (o != null && src.slice(o[0].pos, o[0].end()) != o[1]) {
+			const f: Fix = ["Organize imports", o[0], o[1]]
+			out.push(action(uri, src, f, "source.organizeImports"))
+			if (o[2].some(l => l.pos <= to && from <= l.end())) {
+				out.push(action(uri, src, f, "quickfix"))
+			}
+		}
+		return out
+	}
+
+	/// The edit that imports name from module m into path: among the names it imports from m, else on a line of its own
+	/// among its imports, each where organizing them sorts it (src/format.bob).
+	private importing(path: string, m: string, name: string): Fix {
+		const title = `Import ${name} from "${spec(path, m)}"`
+		const from = quoted(spec(path, m))
+		const src = this.open.get(path) ?? ""
+		let [first, after] = [-1, -1] // where its imports begin, and the end of the line of the last of a module before m
+		for (const n of (this.decls.get(path) ?? []).filter(n => n.kind == "import")) {
+			const names = n.parts![0].parts ?? []
+			if (n.symbol == m + ":" && n.parts![0].kind == "object" && names.length > 0) {
+				const next = names.find(q => sourceOf(src, q) > name)
+				return if (next == null) [title, Loc.at(stop(names[names.length - 1]), 0), `, ${name}`]
+					else [title, Loc.at(start(next!).pos, 0), `${name}, `]
+			}
+			first = if (first < 0) start(n).pos else first
+			if (sourceOf(src, n.parts!.find(p => isTok(p, "string"))!) < from) {
+				const eol = indexOf(src, "\n", stop(n))
+				after = if (eol < 0) src.length else eol
+			}
+		}
+		const line = `import { ${name} } from ${from}`
+		if (after >= 0) {
+			return [title, Loc.at(after, 0), "\n" + line]
+		}
+		if (first >= 0) {
+			return [title, Loc.at(first, 0), line + "\n"]
+		}
+		let doc = 0 // after the module's doc comment, if it has one
+		while (startsWith(src.slice(doc, src.length), "//!") && indexOf(src, "\n", doc) > 0) {
+			doc = indexOf(src, "\n", doc) + 1
+		}
+		return [title, Loc.at(doc, 0), `${if (doc > 0) "\n" else ""}${line}\n`]
+	}
+
+	/// The names of path's declarations as semantic tokens: each five numbers, its line and start relative to the one
+	/// before, its length, kind and modifiers.
+	private tokens(path: string): string {
+		const src = this.open.get(path) ?? ""
+		const names: [Node, Role][] = []
+		for (const n of this.decls.get(path) ?? []) {
+			this.using(n, names)
+		}
+		stableSort(names, (a, b) => a[0].t.loc.pos < b[0].t.loc.pos)
+		const data: string[] = []
+		let pos = 0
+		let at: [i32, i32] = [0, 0] // the line and character of pos
+		for (const [n, r] of names) {
+			const loc = n.t.loc
+			if (loc.pos != pos || data.length == 0) {
+				const next = lineCol(src, loc.pos, pos, at)
+				const start = if (next[0] == at[0]) next[1] - at[1] else next[1]
+				data.push(`${next[0] - at[0]},${start},${lineCol(src, loc.end(), loc.pos)[1]},${r[0]},${r[1]}`)
+				pos = loc.pos
+				at = next
+			}
+		}
+		return data.join(",")
+	}
+
+	/// Adds each name n and its parts declare or use, with what it names, a declaration's where it names itself and
+	/// an import's; else a token by its type: a member, as of an object type, which is structural, or a basic type,
+	/// which nothing declares.
+	private using(n: Node, out: [Node, Role][], member = false) {
+		const t = n.type
+		const typed = if (t == null || n.kind != "token") null
+			else if (member) role(if (t.kind == "function") "method" else "property")
+			else if (basics.includes(t!)) role("type", "defaultLibrary")
+			else null
+		const d = source(this.names.get(n.t))
+		const r = if (n.t.kind == "ident") this.meaning(n) ?? typed else null
+		if (r != null) {
+			out.push([n, marked(r!, "declaration", d != null && d[1] == n.t)])
+		}
+		for (const a of if (n.kind == "import") aliases(n) else []) {
+			const m = this.meaning(a)
+			if (m != null) {
+				out.push([a, marked(m!, "declaration")]) // before its use, which tokens leaves out
+			}
+		}
+		for (const p of n.parts ?? []) {
+			this.using(p, out, n.kind == "member" && p == n.parts![1])
+		}
+	}
+
+	/// What the name of token n names, as the last check told: what declares it is, a namespace or a decl of the bundle.
+	private meaning(n: Node): Role | null {
+		const o = this.names.get(n.t)
+		if (o instanceof string) {
+			return role("namespace")
+		} else if (o instanceof i32) {
+			return decled(this.lift.prog, o)
+		}
+		const s = source(o)
+		const w = this.declaration(s)
+		return if (w == null) null else marked(declares(w[1])[1], "defaultLibrary", w[0] == w[1] && library(s![0]))
+	}
+
+	/// Calls out with each name n and its parts declare, what it is and whether n declares it, an import's name as what
+	/// it names; up to until if given: what starts after it is left out, and so is what a scope closed before it declares.
+	private declarations(n: Node, out: (t: Node, r: Role, top: bool) => void, until: i32 | null = null, top = true) {
+		const closed = until != null && scopes.includes(n.kind) && stop(n) <= until!
+		if (until != null && n.t.loc.pos >= until! || closed && n.kind != "function" && n.kind != "class") {
+			return // a function or class closed before declares its name still, but nothing in it
+		}
+		const [ts, r] = if (n.kind == "import") [aliases(n), role("variable")] else declares(n)
+		for (const t of ts.filter(t => t.t.kind == "ident")) {
+			const m = if (n.kind == "import") this.meaning(t) else r
+			if (m != null) {
+				out(t, m!, top)
+			}
+		}
+		for (const p of if (closed || n.kind == "import") [] else n.parts ?? []) {
+			this.declarations(p, out, until, false)
+		}
+	}
+
+	/// Where the name declared at place d is declared and used in the modules of paths, each by module and location and
+	/// whether a shorthand field.
+	private uses(d: Origin, paths: string[]): [string, Loc, bool][] {
+		const out: [string, Loc, bool][] = []
+		for (const path of paths) {
+			for (const n of this.decls.get(path) ?? []) {
+				this.naming(n, d, (t, short) => out.push([path, t.loc, short]))
+			}
+		}
+		return out
+	}
+
+	/// Calls found with the token of each name of n and its parts that names the declaration at, and whether a field of
+	/// an object or pattern of part of n, of; but a new's, and a param's once, which shares its token with its name.
+	private naming(n: Node, at: Origin, found: (t: Tok, short: bool) => void, of: Node | null = null): void {
+		const d = this.names.get(n.t)
+		if (d != null && same(d!, at) && n.kind != "new" && n.parts?.at(0)?.t != n.t) {
+			found(n.t, of?.kind == "object" && n.kind == "prop" && after(n, ":") == null)
+		}
+		for (const p of n.parts ?? []) {
+			this.naming(p, at, found, n)
+		}
+	}
+
+	/// A top-level name of module path, with its declaration, as a document symbol.
+	private symbol(path: string, d: [Node, Node]): string {
+		const r = declares(d[0])[1]
+		const kind = if ((r[1] & 2) != 0) 14 else symbols[r[0]] // a constant's, else by what it is
+		return `{"name":${quoted(text(this.srcs.get(path)!, d[1]))},"kind":${kind},`
+			+ `"location":${this.location(path, d[1].t.loc)}}`
+	}
+
+	private location(path: string, loc: Loc): string {
+		return `{"uri":${quoted(this.uri(path))},"range":${range(this.srcs.get(path) ?? "", loc)}}`
+	}
+
+	/// The path of a file's uri, relative to the directory the server runs in, as the checker's paths are.
+	private path(uri: string): string {
+		const p = unescape(if (startsWith(uri, "file://")) uri.slice(7, uri.length) else uri, "path")
+		return if (startsWith(p, this.root)) p.slice(this.root.length, p.length) else p
+	}
+
+	private uri(path: string): string {
+		return "file://" + escape((if (startsWith(path, "/")) "" else this.root) + path, "path")
+	}
+}
+
+/// Whether a test of the package may name name, as by its text it does; unknown, it may.
+function tested(name: string): bool {
+	try {
+		return glob("**/*.test.bob").some(t => holds(readFile(t) ?? "", name))
+	} catch (e: IoError) {
+		return true
+	}
+}
+
+/// A name a module exports: the module's path, the name, and what it names, one of kinds.
+type Export = [string, string, string]
+
+/// The exports of the modules of the bundle, once read (src/lift.bob); none in the repo, which has their sources.
+let bundled: Export[] | null = null
+
+/// The exports of the bundle's modules, as their index holds them.
+function fromBundle(): Export[] {
+	const p = new Program()
+	const files = stdBundle().values()
+	try {
+		read(p, files, compilerId(), files.map(_ => 0 as u64), root)
+	} catch (e: ParseError | IoError) {}
+	const out: Export[] = []
+	for (const m of p.modules) {
+		for (const d of m.decls.map(d => p.decls[d]).filter(d => (d.mods & decl.Export) != 0 && d.kind != decl.Test)) {
+			const kind = decl.names[d.kind]
+			out.push([m.path, p.strings[d.name], if (kind == "var") "variable" else kind])
+		}
+	}
+	return out
+}
+
+/// The names src exports, by its text, each with what it names.
+function exportsOf(src: string): [string, string][] {
+	const out: [string, string][] = []
+	const parts = split("\n" + src, "\nexport ")
+	for (const s of parts.slice(1, parts.length)) {
+		const space = indexOf(s, " ")
+		const k = if (space < 0) "" else s.slice(0, space)
+		let end = space + 1
+		while (end < s.length && isIdentChar(s[end])) {
+			end++
+		}
+		const kind = switch (k) {
+			case "function", "class", "interface", "type": k
+			case "const", "let": "variable"
+			default: ""
+		}
+		if (kind != "" && end > space + 1) {
+			out.push([s.slice(space + 1, end), kind])
+		}
+	}
+	return out
+}
+
+/// How path imports module m: by ./ if in its directory, else by std/.
+function spec(path: string, m: string): string {
+	return if (dir(m) == dir(path)) `./${stem(m)}` else `std/${m.slice(join(root, "std").length + 1, m.length - 4)}`
+}
+
+/// A fix's edit of a module of source src.
+function edit(src: string, f: Fix): string { return `{"range":${range(src, f[1])},"newText":${quoted(f[2])}}` }
+
+/// A fix of the module at uri, of source src, as a code action of a kind.
+function action(uri: string, src: string, f: Fix, kind: string): string {
+	return `{"title":${quoted(f[0])},"kind":"${kind}","edit":{"changes":{${uri}:[${edit(src, f)}]}}}`
+}
+
+/// Whether src holds text, not as the start of a longer name.
+function holds(src: string, text: string): bool {
+	const rs = split(src, text)
+	return rs.slice(1, rs.length).some(r => r.length == 0 || !isIdentChar(r[0]))
+}
+
+/// A completion item of name, which is what r tells, of type t, ranked by how near it is, with more fields.
+function item(name: string, r: Role, t: Type | null, near: Near = "local", more = ""): string {
+	const detail = if (t == null) "" else `,"detail":${quoted(show(t!))}`
+	return `{"label":${quoted(name)},"kind":${completions[r[0]]},"sortText":"${nears.indexOf(near)}"${detail}${more}}`
+}
+
+/// How near a completion item's name is to where it is written, nearest first: declared by the function or block
+/// there, declared or imported by its module, the language's (a keyword, the prelude's or a basic type, all of which
+/// are known by heart), else exported by another module, which completing it imports.
+type Near = "local" | "module" | "language" | "other"
+
+const nears: Near[] = ["local", "module", "language", "other"]
+
+/// A completion item of member m, by name and type.
+function member(m: [string, Type]): string {
+	return item(m[0], role(if (m[1].kind == "function") "method" else "property"), m[1])
+}
+
+/// What a name is: the index of its kind in kinds, and its modifiers' bits.
+type Role = [i32, i32]
+
+function role(kind: string, ...mods: string[]): Role {
+	let bits = 0
+	for (const m of mods) {
+		bits |= if (m == "") 0 else 1 << modifiers.indexOf(m)
+	}
+	return [kinds.indexOf(kind), bits]
+}
+
+/// r with modifier m too, if on.
+function marked(r: Role, m: string, on = true): Role {
+	return [r[0], r[1] | (if (on) 1 << modifiers.indexOf(m) else 0)]
+}
+
+/// The names construct n declares and what they are; none if it declares none.
+function declares(n: Node): [Node[], Role] {
+	const kind = switch (n.kind) {
+		case "class": if (n.t.kind == "interface") "interface" else "class"
+		case "function", "type", "method": n.kind
+		case "typeParam": "typeParameter"
+		case "param": "parameter"
+		case "prop": "property"
+		default: "variable"
+	}
+	const p = switch (n.kind) {
+		case "function", "class", "type", "var": operands(n)[0]
+		case "param", "catch": n.parts![0]
+		case "for": after(n, "const") ?? after(n, "let")
+		default: null
+	}
+	const ts = if (["prop", "method", "typeParam"].includes(n.kind)) [n] else if (p == null) [] else patternNames(p!)
+	const readonly = n.t.kind == "const" || has(n, "readonly") || n.kind == "for" && isTok(n.parts![0], "const")
+	return [ts, role(kind, if (readonly) "readonly" else "", if (has(n, "static")) "static" else "")]
+}
+
+/// The names import n declares.
+function aliases(n: Node): Node[] {
+	const names = if (n.parts![0].kind == "object") n.parts![0].parts! else [n.parts![0]]
+	return names.map(q => if (q.kind == "binary") q.parts![1] else q)
+}
+
+/// What decl x of bundle q names: a member a method or property, else by its kind, a top-level one the library's.
+function decled(q: Program, x: i32): Role {
+	const d = q.decls[x]
+	const member = d.owner >= 0 && q.decls[d.owner].kind <= decl.Interface
+	const kind = if (member) (if (d.kind == decl.Function) "method" else "property") else decl.names[d.kind]
+	return role(if (kind == "var") "variable" else kind, if ((d.mods & decl.Readonly) != 0) "readonly" else "",
+		if ((d.mods & decl.Static) != 0) "static" else "", if (d.owner < 0) "defaultLibrary" else "")
+}
+
+/// Place o if of a module's token, else null.
+function source(o: Origin | null): [string, Tok] | null {
+	return if (o == null || o instanceof i32 || o instanceof string) null else o
+}
+
+/// Whether places a and b are the same: of a module, by the token, as a type param checked twice has two.
+function same(a: Origin, b: Origin): bool {
+	const [s, t] = [source(a), source(b)]
+	return if (s == null || t == null) a == b else s[1] == t[1]
+}
+
+/// Adds the hints n and its parts take, of a module of source src: the types left out, each where it would be written,
+/// of a variable or param not initialized by a literal or a new and of a function's result, if not null; and before
+/// each argument the name of its param, as params gives them for a call, unless one of their names begins the other.
+function hints(src: string, n: Node, out: Hint[], params: (call: Node) => string[]): void {
+	switch (n.kind) {
+		case "var", "param":
+			const init = after(n, "=")
+			if (!has(n, ":")
+				&& (init == null || init.kind != "new" && (init.kind != "token" || init.t.kind == "ident"))) {
+				named(operands(n)[0], out)
+			}
+		case "for": named(after(n, "const") ?? after(n, "let"), out)
+		case "function":
+			const result = n.type?.base
+			if (!has(n, ":") && result != null && result.kind != "null") {
+				out.push([stop(child(n, "params")!), ": " + show(result)])
+			}
+		case "call", "new":
+			const names = params(n)
+			for (const i of 1 ... min(names.length, n.parts!.length - 1)) {
+				const a = n.parts![i]
+				if (a.t.kind == "...") {
+					break
+				}
+				const name = if (a.kind == "member") a.parts![1] else if (a.t.kind == "ident") a else null
+				const [arg, param] = [lower(if (name == null) "" else text(src, name!)), lower(names[i - 1])]
+				if (arg == "" || !startsWith(arg, param) && !startsWith(param, arg)) {
+					out.push([start(a).pos, names[i - 1] + ":"])
+				}
+			}
+	}
+	for (const p of n.parts ?? []) {
+		hints(src, p, out, params)
+	}
+}
+
+/// Adds the types of the names pattern p declares, each after its name, if known and one that can be written.
+function named(p: Node | null, out: Hint[]) {
+	for (const t of if (p == null) [] else patternNames(p!)) {
+		if (t.type != null && !t.type!.isUntyped()) {
+			out.push([t.t.loc.end(), ": " + show(t.type!)])
+		}
+	}
+}
+
+/// An inlay hint, at its byte in src: of a type, its label after a colon, else of a param's name.
+type Hint = [i32, string]
+
+function hint(src: string, h: Hint): string {
+	const kind = if (startsWith(h[1], ":")) `"kind":1` else `"kind":2,"paddingRight":true`
+	return `{"position":${position(src, h[0])},"label":${quoted(h[1])},${kind}}`
+}
+
+/// The text of token n of a module of source src.
+function text(src: string, n: Node): string { return src.slice(n.t.loc.pos, n.t.loc.end()) }
+
+/// Declaration v of the name at, of a module of source src, as hovering a use of it of type t tells: as header gives
+/// it, else up to the name, alone if in a pattern, then of a function its params by name, as t types them, its result and errors; else t.
+function shown(src: string, v: Node, at: Tok, t: Type | null): string {
+	if (v.kind == "class" || v.kind == "type" || v.kind == "typeParam") {
+		return header(src, v)
+	}
+	const plain = v.t == at || ["function", "class", "type", "var"].includes(v.kind) && operands(v)[0].t == at
+	const name = src.slice(if (plain) start(v).pos else at.loc.pos, at.loc.end())
+	const ps = child(v, "params")?.parts
+	if (t == null || ps == null || t.kind != "function") {
+		return if (t == null) name else `${name}: ${show(t!)}`
+	}
+	const tps = child(v, "typeParams")
+	const out: string[] = []
+	for (const i of 0 ... min(ps!.length, t.types.length) - 1) {
+		const d = after(ps![i], "=")
+		out.push(`${sourceOf(src, ps![i].parts![0])}: ${show(t.types[i])}${if (d == null) "" else " = " + sourceOf(src, d!)}`)
+	}
+	return name + (if (t.params.length > 0 && tps != null) sourceOf(src, tps!) else "") + `(${out.join(", ")})`
+		+ (if (t.base == null || t.base == Null) "" else `: ${show(t.base!)}`)
+		+ (if (t.errors.length == 0) "" else ` throws ${t.errors.map(show).join(" | ")}`)
+}
+
+/// The construct in n that declares the name at, the outermost: a declaration, param, catch or for whose pattern has
+/// it, or the member or type param it names.
+function declaring(n: Node, at: Tok): Node | null {
+	if (declares(n)[0].some(t => t.t == at)) {
+		return n
+	}
+	for (const p of n.parts ?? []) {
+		const f = if (start(p).pos <= at.loc.pos && at.loc.pos < stop(p)) declaring(p, at) else null
+		if (f != null) {
+			return f
+		}
+	}
+	return null
+}
+
+/// Declaration n's source, of a module of source src, up to its body or a variable's value.
+function header(src: string, n: Node): string {
+	const body = n.parts!.find(p => p.kind == "block" || p.kind == "members" || isTok(p, "="))
+	return trim(src.slice(start(n).pos, if (body == null) stop(n) else start(body!).pos))
+}
+
+/// Whether the module of path is bober's own, builtin or of std.
+function library(path: string): bool { return builtin(path) || startsWith(path, join(root, "std") + "/") }
+
+/// The innermost of n and its parts whose token covers at and that has what it takes, a member's also its name and a
+/// new's also its type.
+function innermost(n: Node, at: i32, has: (n: Node) => bool): Node | null {
+	for (const p of n.parts ?? []) {
+		const f = innermost(p, at, has)
+		if (f != null) {
+			return if ((n.kind == "member" && f == n.parts![1] || n.kind == "new" && f == n.parts![0]) && has(n)) n
+				else f
+		}
+	}
+	return if (n.t.loc.pos <= at && at <= n.t.loc.end() && has(n)) n else null
+}
+
+/// The byte offset in src of a position.
+function offset(src: string, p: Pos): i32 {
+	let i = 0
+	let line = 0
+	while (line < p.line && i < src.length) {
+		if (src[i] == lf) {
+			line++
+		}
+		i++
+	}
+	let units = 0
+	while (i < src.length && src[i] != lf && (units < p.character || utf16(src[i]) == 0)) {
+		units += utf16(src[i])
+		i++
+	}
+	return i
+}
+
+function range(src: string, loc: Loc): string {
+	return `{"start":${position(src, loc.pos)},"end":${position(src, loc.end())}}`
+}
+
+function position(src: string, pos: i32): string {
+	const [line, character] = lineCol(src, pos)
+	return `{"line":${line},"character":${character}}`
+}
+
+/// The line of pos in src and its character there, counting from byte from, which is at line and character at.
+function lineCol(src: string, pos: i32, from = 0, at: [i32, i32] = [0, 0]): [i32, i32] {
+	let [line, units] = at
+	let i = from
+	while (i < pos && i < src.length) {
+		if (src[i] == lf) {
+			line++
+			units = 0
+		} else {
+			units += utf16(src[i])
+		}
+		i++
+	}
+	return [line, units]
+}
+
+/// How many utf-16 units the character that the utf-8 byte b starts takes: none if b continues one.
+function utf16(b: u8): i32 { return if ((b & 0xc0) == 0x80) 0 else if (b >= 0xf0) 2 else 1 }

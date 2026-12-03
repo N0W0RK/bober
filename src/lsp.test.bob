@@ -1,0 +1,333 @@
+import { indexOf } from "../std/algo"
+import { parseInt, quoted, split } from "../std/string"
+import { handsOnFailed, tellsNames } from "./check"
+import { bundle, compilerId, stdBundle, unbundle } from "./lift"
+import { lower } from "./lower"
+import { Server, kinds, modifiers } from "./lsp"
+
+/// What the server sends, each message's body.
+class Sent {
+	bodies: string[] = []
+
+	write(s: string) { this.bodies.push(s.slice(indexOf(s, "\r\n\r\n") + 4, s.length)) }
+}
+
+/// A server of a bundle, with the file /t.bob of source src open.
+function opened(src: string, bundled = stdBundle()): [Server, Sent] {
+	handsOnFailed = true
+	tellsNames = true
+	const sent = new Sent()
+	const s = new Server([], sent)
+	s.bundle = bundled
+	s.serve(`{"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///t.bob","text":${quoted(src)}}}}`)
+	return [s, sent]
+}
+
+/// The result of request method at line and character of /t.bob.
+function ask(s: [Server, Sent], method: string, line: i32, character: i32): string {
+	s[0].serve(`{"id":1,"method":${quoted(method)},"params":{"textDocument":{"uri":"file:///t.bob"},`
+		+ `"position":{"line":${line},"character":${character}}}}`)
+	const r = s[1].bodies.pop()!
+	return r.slice(indexOf(r, "\"result\":") + 9, r.length - 1)
+}
+
+/// What hover answers of Markdown md.
+function hovered(md: string): string { return `{"contents":{"kind":"markdown","value":${quoted(md)}}}` }
+
+test "hover tells a construct's type, also in a declaration with an error and after one" {
+	const s = opened("function f(a: i32): string {\n\tconst b = a + 1\n\treturn b\n}\nconst c = [2.5]")
+	assert ask(s, "textDocument/hover", 1, 7) == hovered("```bober\nconst b: i32\n```")
+	assert ask(s, "textDocument/hover", 4, 10) == hovered("```bober\nf64[]\n```")
+}
+
+test "hover tells the declaration of a name or member as written up to its body or value, and its doc" {
+	const s = opened("/// Adds b.\n/// To a.\nfunction f(a: i32, b = 2): i32 { return a + b }\nfunction h(a: i32) { return a }\n"
+		+ "class P {\n\t/// The size.\n\tn = 1\n\tgrow(k: i32) { this.n += k }\n\tstatic of(): P { return new P() }\n}\n"
+		+ "const x = f(1) + h(2) + P.of().n\nfunction g(p: P) { p.grow(x) }")
+	assert ask(s, "textDocument/hover", 10, 10)
+		== hovered("```bober\nfunction f(a: i32, b: i32 = 2): i32\n```\nAdds b.\nTo a.")
+	assert ask(s, "textDocument/hover", 10, 6) == hovered("```bober\nconst x: i32\n```")
+	assert ask(s, "textDocument/hover", 10, 17) == hovered("```bober\nfunction h(a: i32): i32\n```")
+	assert ask(s, "textDocument/hover", 10, 26) == hovered("```bober\nstatic of(): P\n```")
+	assert ask(s, "textDocument/hover", 10, 31) == hovered("```bober\nn: i32\n```\nThe size.")
+	assert ask(s, "textDocument/hover", 11, 22) == hovered("```bober\ngrow(k: i32)\n```")
+	assert ask(s, "textDocument/hover", 11, 11) == hovered("```bober\np: P\n```")
+}
+
+test "hover tells a local or param, a generic at the types of its use, what new calls and an interface's member" {
+	const s = opened(lookups)
+	assert ask(s, "textDocument/hover", 13, 8) == hovered("```bober\nconst n: string\n```\nThe count.")
+	assert ask(s, "textDocument/hover", 11, 11) == hovered("```bober\nj: J\n```")
+	assert ask(s, "textDocument/hover", 13, 13) == hovered("```bober\nfunction id(x: string): string\n```\nGives x.")
+	assert ask(s, "textDocument/hover", 1, 10) == hovered("```bober\nfunction id[T](x: T): T\n```\nGives x.")
+	assert ask(s, "textDocument/hover", 14, 15) == hovered("```bober\nconstructor(k: i32)\n```\nMakes one of k.")
+	const m = hovered("```bober\nm(): string\n```\nTells.")
+	assert ask(s, "textDocument/hover", 15, 3) == m && ask(s, "textDocument/hover", 16, 3) == m // J's from I, I's
+	const g = opened("function g({ a }: { a: i32 }, ...xs: i32[]) { return a }\nconst y = g({ a: 1 })")
+	assert ask(g, "textDocument/hover", 1, 10)
+		== hovered("```bober\nfunction g({ a }: { a: i32 }, ...xs: i32[]): i32\n```")
+	assert ask(g, "textDocument/hover", 0, 13) == hovered("```bober\na: i32\n```")
+}
+
+test "hover tells a declaration of the bundle, which has no source, by its decl" {
+	const lib = "/// Halves n.\nexport function half(n: i32): i32 { return n / 2 }\n"
+		+ "export class Q {\n\t/// Doubles k.\n\tdouble(k: i32): i32 { return 2 * k }\n}"
+	const b = bundle(lower(["/lib.bob"], [], [], p => if (p == "/lib.bob") lib else readFile(p)), compilerId())
+	const s = opened("import * as l from \"./lib\"\nconst a = l.half(new l.Q().double(1))", unbundle(b))
+	assert ask(s, "textDocument/hover", 1, 13) == hovered("```bober\nexport function half(n: i32): i32\n```\nHalves n.")
+	assert ask(s, "textDocument/hover", 1, 28) == hovered("```bober\ndouble(k: i32): i32\n```\nDoubles k.")
+}
+
+/// The semantic tokens of /t.bob of source src, each its text, kind and modifiers, as text:kind.modifier.
+function tokens(s: [Server, Sent], src: string): string {
+	const r = ask(s, "textDocument/semanticTokens/full", 0, 0)
+	const ns = split(r.slice(9, r.length - 2), ",").map(n => parseInt(n))
+	const lines = split(src, "\n")
+	const out: string[] = []
+	let [line, at] = [0, 0]
+	for (const i of 0 ... ns.length / 5 - 1) {
+		const [dl, dc, length, kind, mods] = ns.slice(5 * i, 5 * i + 5)
+		at = if (dl == 0) at + dc else dc
+		line += dl
+		let t = `${lines[line].slice(at, at + length)}:${kinds[kind]}`
+		for (const m of 0 ... modifiers.length - 1) {
+			t += if ((mods & 1 << m) != 0) `.${modifiers[m]}` else ""
+		}
+		out.push(t)
+	}
+	return out.join(" ")
+}
+
+test "semantic tokens tell what each name is" {
+	const src = "class P[T] {\n\tstatic s = 1\n\tm(y: T): T { return y }\n}\nclass Q { static s = 1 }\nlet k = Q.s + new P[i32]().m(2)"
+	const classes = tokens(opened(src), src)
+	assert classes
+		== "P:class.declaration T:typeParameter.declaration s:property.declaration.static "
+			+ "m:method.declaration y:parameter.declaration T:typeParameter T:typeParameter y:parameter Q:class.declaration "
+			+ "s:property.declaration.static k:variable.declaration Q:class s:property.static P:class i32:type.defaultLibrary "
+			+ "m:method"
+	const imports = "import { indexOf as at } from \"std/algo\"\nimport * as ascii from \"std/ascii\"\n"
+	const fn = "function f(xs: i32[]): i32 {\n\tfor (const [i, v] of xs.map(x => [x, x])) { print(v + ascii.lf) }\n"
+		+ "\ttry { g() } catch (e: IoError) { return xs[0] }\n\tconst { a } = { a: 1 }\n\treturn at(\"ab\", a) + b\n}\n"
+		+ "function g() throws IoError {}"
+	const names = tokens(opened(imports + fn), imports + fn)
+	assert names
+		== "indexOf:function.defaultLibrary at:function.declaration.defaultLibrary ascii:namespace.declaration "
+			+ "f:function.declaration xs:parameter.declaration i32:type.defaultLibrary i32:type.defaultLibrary "
+			+ "i:variable.declaration.readonly v:variable.declaration.readonly xs:parameter map:method "
+			+ "x:parameter.declaration x:parameter x:parameter print:function.defaultLibrary v:variable.readonly "
+			+ "ascii:namespace lf:variable.readonly.defaultLibrary g:function e:variable.declaration "
+			+ "IoError:class.defaultLibrary xs:parameter a:variable.declaration.readonly a:property.declaration "
+			+ "at:function.defaultLibrary a:variable.readonly g:function.declaration IoError:class.defaultLibrary"
+	const o = "function h(o: { y: i32 }) { return o.y }"
+	assert tokens(opened(o), o)
+		== "h:function.declaration o:parameter.declaration y:property.declaration i32:type.defaultLibrary o:parameter "
+			+ "y:property"
+}
+
+/// Which of the names in want label a completion item at line and character of /t.bob of source src.
+function completed(src: string, line: i32, character: i32, want: string[]): string {
+	const r = ask(opened(src), "textDocument/completion", line, character)
+	return want.filter(w => indexOf(r, `"label":"${w}"`) >= 0).join(" ")
+}
+
+test "completion offers the members after a dot, also before a name follows, else the names in scope" {
+	const p = "class P {\n\tstatic s = 1\n\tx = 2\n\tprivate h = 3\n\tm(): i32 { return this.h }\n}\n"
+	assert completed(p + "function f(p: P) { p. }", 6, 21, ["x", "m", "s", "h"]) == "x m"
+	assert completed(p + "function f(p: P) { p.m }", 6, 22, ["x", "m", "s"]) == "x m"
+	assert completed(p + "const k = P.", 6, 12, ["x", "m", "s"]) == "s"
+	assert completed("import * as ascii from \"std/ascii\"\nconst k = ascii.", 1, 16, ["lf", "isDigit", "table"])
+		== "lf isDigit"
+	const scope = "function f(a: i32) {\n\tfor (const b of [1]) {}\n\tconst c = 1\n\tc\n\tconst d = 2\n}\nconst e = 3"
+	assert completed(scope, 3, 2, ["a", "b", "c", "d", "e", "f", "print", "i32", "k"]) == "a c e f print i32"
+	const outside = "class P[T] { m(a: T) {} }\nconst f = (b: i32) => b\nfunction g[U](c: U) {}\n"
+	assert completed(outside, 3, 0, ["P", "T", "m", "a", "f", "b", "g", "U", "c"]) == "P f g"
+}
+
+/// The code actions of a kind at line and character of /t.bob of source src, each its title, the line and character
+/// its edit starts at, and its text.
+function fixes(src: string, line: i32, character: i32, kind = "quickfix"): string {
+	const s = opened(src)
+	const at = `{"line":${line},"character":${character}}`
+	s[0].serve(`{"id":1,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///t.bob"},`
+		+ `"range":{"start":${at},"end":${at}}}}`)
+	const out: string[] = []
+	const actions = split(s[1].bodies.pop()!, "{\"title\":")
+	for (const a of actions.slice(1, actions.length).filter(a => indexOf(a, `"kind":${quoted(kind)}`) >= 0)) {
+		const between = (from: string, to: string) => a.slice(indexOf(a, from) + from.length, indexOf(a, to))
+		out.push(`${between("", ",\"kind\"")} ${between("\"start\":{\"line\":", ",\"character")}:`
+			+ `${between("\"character\":", "},\"end")} ${between("\"newText\":", "}]")}`)
+	}
+	return out.join(" | ")
+}
+
+test "code actions import a name not declared and list an error neither caught nor listed" {
+	assert fixes("const m = new HashMap[string, i32]()", 0, 15)
+		== `"Import HashMap from \\"std/collections/hashmap\\"" 0:0 `
+			+ `"import { HashMap } from \\"std/collections/hashmap\\"\\n"`
+	const imports = "import { indexOf } from \"std/algo\"\nimport { lf } from \"std/ascii\"\n"
+	assert fixes(imports + "const k = endsWith(\"a\", \"b\")", 2, 11)
+		== `"Import endsWith from \\"std/algo\\"" 0:9 "endsWith, "`
+	assert fixes(imports + "const k = tab", 2, 11) == `"Import tab from \\"std/ascii\\"" 1:11 ", tab"`
+	assert fixes("//! m\n\nconst k = tab", 2, 11)
+		== `"Import tab from \\"std/ascii\\"" 1:0 "\\nimport { tab } from \\"std/ascii\\"\\n"`
+	const throwing = "import { mkdir } from \"std/fs\"\nimport { ParseError } from \"std/types\"\n"
+		+ "export function f() { mkdir(\"d\") }\nexport function g(): i32 throws ParseError { mkdir(\"d\"); return 1 }"
+	assert fixes(throwing, 2, 27) == `"List IoError" 2:19 " throws IoError"`
+	assert fixes(throwing, 3, 50) == `"List IoError" 3:42 " | IoError"`
+	assert fixes("const s = 'abc", 0, 14) == ""
+}
+
+test "references, rename of a name only its module uses, and document symbols" {
+	const s = opened("class P {}\nconst k = 1\nfunction f(p: P): P { return p }\nconst q = f(new P())")
+	const uses = ask(s, "textDocument/references", 3, 16)
+	assert uses
+		== `[{"uri":"file:///t.bob","range":${at(0, 6, 7)}},`
+			+ `{"uri":"file:///t.bob","range":${at(2, 14, 15)}},{"uri":"file:///t.bob","range":${at(2, 18, 19)}},`
+			+ `{"uri":"file:///t.bob","range":${at(3, 16, 17)}}]`
+	assert renamed(s, 2, 9) == "null" // as a test names f
+	const z = "zq" + "w" // spelled apart, so that no test names it
+	assert renamed(opened(`function ${z}() {}\nconst r = ${z}()`), 0, 9)
+		== `{"changes":{"file:///t.bob":[{"range":${at(0, 9, 12)},"newText":"g"},{"range":${at(1, 10, 13)},"newText":"g"}]}}`
+	const symbols = split(ask(s, "textDocument/documentSymbol", 0, 0), "\"name\":")
+	assert symbols.slice(1, symbols.length).map(d => d.slice(0, indexOf(d, ",\"location"))).join(" ")
+		== `"P","kind":5 "k","kind":14 "f","kind":12 "q","kind":14`
+}
+
+/// A module of a generic function, a class with a constructor, an interface, one extending it, and a function using
+/// them, with their docs.
+const lookups = "/// Gives x.\nfunction id[T](x: T): T { return x }\nclass P {\n\t/// Makes one of k.\n\tconstructor(k: i32) {}\n}\n"
+	+ "interface I {\n\t/// Tells.\n\tm(): string\n}\ninterface J extends I {}\n"
+	+ "function f(j: J, i: I) {\n\t/// The count.\n\tconst n = id(\"a\")\n\tconst p = new P(n.length)\n\tj.m()\n\ti.m()\n\treturn n\n}"
+
+test "definition, references and rename of a local and a member" {
+	const s = opened(lookups)
+	assert ask(s, "textDocument/definition", 17, 9) == `{"uri":"file:///t.bob","range":${at(13, 7, 8)}}`
+	const n = [at(13, 7, 8), at(14, 17, 18), at(17, 8, 9)]
+	assert ask(s, "textDocument/references", 14, 17)
+		== `[${n.map(r => `{"uri":"file:///t.bob","range":${r}}`).join(",")}]`
+	assert renamed(s, 17, 8)
+		== `{"changes":{"file:///t.bob":[${n.map(r => `{"range":${r},"newText":"g"}`).join(",")}]}}`
+	const m = [at(8, 1, 2), at(15, 3, 4), at(16, 3, 4)]
+	assert ask(s, "textDocument/references", 15, 3)
+		== `[${m.map(r => `{"uri":"file:///t.bob","range":${r}}`).join(",")}]`
+	assert renamed(s, 15, 3) == "null" // as a test names m
+	const z = "zq" + "w"
+	// not a member, as a shorthand field names a variable too
+	assert renamed(opened(`class C {\n\tprivate ${z}() {}\n\tg() { this.${z}() }\n}`), 2, 13) == "null"
+	const b = opened("class B[T] {\n\tx: T\n\tget(): T { return this.x }\n}")
+	assert ask(b, "textDocument/references", 0, 8)
+		== `[${[at(0, 8, 9), at(1, 4, 5), at(2, 8, 9)].map(r => `{"uri":"file:///t.bob","range":${r}}`).join(",")}]`
+	assert renamed(opened(`export const [${z}, b] = [1, 2]`), 0, 14) == "null"
+}
+
+test "rename of a shorthand field's variable keeps the field" {
+	assert renamed(opened("function h(y: i32) { return { y } }"), 0, 11)
+		== `{"changes":{"file:///t.bob":[{"range":${at(0, 11, 12)},"newText":"g"},{"range":${at(0, 30, 31)},"newText":"y: g"}]}}`
+	assert renamed(opened("function h(o: { y: i32 }) { const { y } = o\n\treturn y }"), 1, 8)
+		== `{"changes":{"file:///t.bob":[{"range":${at(0, 36, 37)},"newText":"y: g"},{"range":${at(1, 8, 9)},"newText":"g"}]}}`
+	const z = "zq" + "w"
+	assert renamed(opened(`const o = { ${z}: 1 }\nconst { ${z} } = o\nconst z = ${z}`), 2, 10)
+		== `{"changes":{"file:///t.bob":[{"range":${at(1, 8, 11)},"newText":"${z}: g"},{"range":${at(2, 10, 13)},"newText":"g"}]}}`
+}
+
+/// The result of renaming what is at line and character of /t.bob to g.
+function renamed(s: [Server, Sent], line: i32, character: i32): string {
+	s[0].serve(`{"id":1,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///t.bob"},`
+		+ `"position":{"line":${line},"character":${character}},"newName":"g"}}`)
+	const r = s[1].bodies.pop()!
+	return r.slice(indexOf(r, "\"result\":") + 9, r.length - 1)
+}
+
+/// The range on line from character from to to.
+function at(line: i32, from: i32, to: i32): string {
+	return `{"start":{"line":${line},"character":${from}},"end":{"line":${line},"character":${to}}}`
+}
+
+/// The inlay hints of /t.bob of source src on the lines before line to, each its line, character and label.
+function hints(src: string, to = 99): string {
+	const s = opened(src)
+	s[0].serve(`{"id":1,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///t.bob"},`
+		+ `"range":{"start":{"line":0,"character":0},"end":{"line":${to},"character":0}}}}`)
+	const out: string[] = []
+	const hs = split(s[1].bodies.pop()!, "{\"position\":{\"line\":")
+	for (const h of hs.slice(1, hs.length)) {
+		const between = (from: string, to: string) => h.slice(indexOf(h, from) + from.length, indexOf(h, to))
+		out.push(`${between("", ",")}:${between("\"character\":", "},")} ${between("\"label\":\"", "\",\"kind")}`)
+	}
+	return out.join(" | ")
+}
+
+test "inlay hints tell the types left out, not those a literal or new spells" {
+	const src = "class P {}\nconst a = 1 << 4\nlet b = 1\nconst p = new P()\nconst { c } = { c: 2.5 }\n"
+		+ "function f(n: i32, k = 2) {\n\tfor (const [i, v] of [[n]]) {}\n\treturn [n].map(x => x * 2)\n}\n"
+		+ "function g(n: i32): i32 { return n }\nfunction h() {}"
+	assert hints(src) == "4:9 : f64 | 5:25 : i32[] | 6:14 : i32 | 6:17 : i32 | 7:16 f: | 7:17 : i32"
+	assert hints(src, 5) == "4:9 : f64"
+}
+
+test "inlay hints name the param an argument is passed to, unless one name begins the other" {
+	const src = "import * as s from \"std/string\"\n"
+		+ "class C {\n\tconstructor(tree: i32) {}\n\tm(insecure: bool, xs: i32[]) {}\n\tstatic k(n: i32) {}\n}\n"
+		+ "function f(treePosition: i32, b = 2, ...rest: i32[]) {}\nconst g = (k: i32) => k\n"
+		+ "const Tree = 1\nconst c = new C(Tree)\nfunction h(xs: i32[]) {\n\tc.m(true, xs)\n\tf(Tree, -1, 4)\n"
+		+ "\tg(xs[0] + 1)\n\tC.k(xs.length)\n\ts.lower(\"A\")\n\tnew C(1)\n\txs.slice(0, 1)\n}"
+	assert hints(src)
+		== "7:7 : (i32) => i32 | 11:5 insecure: | 12:9 b: | 13:3 k: | 14:5 n: | 15:9 s: | 16:7 tree: "
+			+ "| 17:10 from: | 17:13 to:"
+}
+
+test "completion after a dot in a class offers its private members, not the constructor, also amid syntax errors" {
+	const p = "class P {\n\tprivate h = 3\n\tconstructor() {}\n\tm(): i32 { return this. }\n}"
+	assert completed(p, 3, 24, ["h", "m", "constructor"]) == "h m"
+	const broken = "class P {\n\tm() {\n\t\tconst a = )\n\t}\n\tn(): i32 { return 1 }\n}\nconst k = new P()."
+	assert completed(broken, 6, 18, ["m", "n"]) == "m n"
+	assert completed("function f(s: string) {\n\tconst t = s.", 1, 13, ["length", "f"]) == "length"
+}
+
+test "completion of a name another module exports imports it" {
+	const r = ask(opened("import { lf } from \"std/ascii\"\nconst k = isDig"), "textDocument/completion", 1, 15)
+	const item = r.slice(indexOf(r, "{\"label\":\"isDigit\""), r.length)
+	assert item.slice(0, indexOf(item, "}]}"))
+		== `{"label":"isDigit","kind":3,"sortText":"3","detail":"(u8) => bool",`
+			+ `"labelDetails":{"description":"std/ascii"},`
+			+ `"additionalTextEdits":[{"range":{"start":{"line":0,"character":9},"end":{"line":0,"character":9}},`
+			+ `"newText":"isDigit, "`
+}
+
+/// The sortText of the completion item of each of the names in want, at line and character of /t.bob of source src.
+function ranked(src: string, line: i32, character: i32, want: string[]): string {
+	const r = ask(opened(src), "textDocument/completion", line, character)
+	return want.map(w => split(split(r, `"label":"${w}"`)[1], `"sortText":"`)[1].slice(0, 1)).join(" ")
+}
+
+test "completion ranks a local first, then a name the module declares or imports, a keyword, else one it would import" {
+	const src = "import { lf } from \"std/ascii\"\nconst k = 1\nfunction f(a: i32) {\n\tconst b = 2\n\ti\n}"
+	assert ranked(src, 4, 2, ["b", "a", "k", "f", "lf", "if", "as", "print", "i32", "isDigit"]) == "0 0 1 1 1 2 2 2 2 3"
+	assert completed("const s = \"\"\nconst n = s.", 1, 12, ["length", "if", "return"]) == "length"
+}
+
+test "completion in a destructuring pattern, which a call is not, leaves the server up" {
+	const src = "const o = { a: 1 }\nconst { a } = o\nconst b = o."
+	assert completed(src, 1, 9, ["a", "o"]) + " | " + completed(src, 2, 12, ["a", "o"]) == "a o | a"
+}
+
+test "an import not used is greyed out, and organizing the imports, also its fix, sorts them and drops it" {
+	const src = "import { tab, lf } from \"std/ascii\"\nimport { indexOf } from \"std/algo\"\nconst k = lf"
+	const s = opened(src)
+	const published = s[1].bodies.pop()!
+	assert published.slice(indexOf(published, "\"diagnostics\":"), published.length)
+		== `"diagnostics":[{"range":${at(0, 9, 12)},"severity":4,"tags":[1],"source":"bober","message":"tab is not used"},`
+			+ `{"range":${at(1, 9, 16)},"severity":4,"tags":[1],"source":"bober","message":"indexOf is not used"}]}}`
+	const organizing = `"Organize imports" 0:0 "import { lf } from \\"std/ascii\\""`
+	assert fixes(src, 0, 10) == organizing && fixes(src, 2, 10) == ""
+	assert fixes(src, 2, 10, "source.organizeImports") == organizing
+	assert fixes("import { lf } from \"std/ascii\"\nconst k = lf", 1, 10, "source.organizeImports") == ""
+}
+
+test "an import added goes where organizing the imports sorts it" {
+	const imports = "import { lf } from \"std/ascii\" // lf\n// strings\nimport { split } from \"std/string\"\n"
+	assert fixes(imports + "const m = new HashMap[string, i32]()", 3, 15)
+		== `"Import HashMap from \\"std/collections/hashmap\\"" 0:36 `
+			+ `"\\nimport { HashMap } from \\"std/collections/hashmap\\""`
+}
