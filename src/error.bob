@@ -1,0 +1,18 @@
+//! CompileError, what a command fails with, and Unkept.
+
+/// Why compiling, formatting or documenting fails, starting with the path:line:col where that is known.
+export class CompileError {
+	msg: string
+
+	constructor(msg: string) { this.msg = msg }
+	toString(): string { return this.msg }
+}
+
+/// What relink throws when the image lacks the unit of a module mono kept (Module.kept), which a linker's supplier
+/// throws on.
+export class Unkept {
+	msg: string
+
+	constructor(msg: string) { this.msg = msg }
+	toString(): string { return this.msg }
+}

@@ -1,0 +1,2818 @@
+//! bober, the compiler's driver. It finds its own files by src/root.bob; build/boot bootstraps it (boot/README.md).
+//!
+//! # Introduction
+//!
+//! Bober is a statically typed, compiled language with the surface of TypeScript and the object layout of C. This spec
+//! defines its syntax and semantics; the standard library, which defines `Trap` ([Traps]) and `process`, is specified
+//! elsewhere. Grammar is given in `grammar` blocks, examples in plain ones.
+//!
+//! An implementation shall reject a program that violates a rule stated with *shall* with a diagnostic, except noted
+//! otherwise. A *trap* stops the isolate that hits it ([Traps]); it cannot be caught. A *throw* is an exception a `try`
+//! can catch. *implementation-defined* behavior is chosen by the implementation; a program shall not depend on
+//! implementation-defined behavior.
+
+import { endsWith, indexOf, lastIndexOf, sort, sortBy, startsWith, unique } from "../std/algo"
+import { fromCString } from "../std/c"
+import * as base64 from "../std/encoding/base64"
+import { Reader, Writer } from "../std/encoding/binary"
+import { Keys, decode as decodeJson, encode, quoted } from "../std/encoding/json"
+import * as yaml from "../std/encoding/yaml"
+import * as optarg from "../std/encoding/optarg"
+import { appendFile, exists, found, glob, mapFile, mkdirAll, open, readDir, readFile, remove, removeAll, rename,
+	stat } from "../std/fs"
+import { base, dir as parent, isAbs, join, rel } from "../std/fs/path"
+import { HashMap } from "../std/collections/hashmap"
+import { max, min } from "../std/math"
+import { Set } from "../std/collections/set"
+import { isDigit, isLower } from "../std/ascii"
+import { combine, fnv } from "../std/hash"
+import { File, stderr, stdin, stdout } from "../std/io"
+import { ParseError } from "../std/types"
+import { arch, cross, host, os } from "./target"
+import { codePoint, lower as lowercase, replace, split, trim, utf8 } from "../std/string"
+import * as decl from "./bc/decl"
+import * as kind from "./bc/kind"
+import { Bodies, Reached, abi, header, namesC, readFacts, readUnit, sigMarks, signatures, write, writeFacts,
+	writeUnit } from "./bc/file"
+import { Module, Program } from "./bc/program"
+import { show } from "./bc/show"
+import { glue, includesOf, sysroot } from "./c/bind"
+import { link, object } from "./c/bobcc"
+import { cache } from "./cache"
+import { doc } from "./doc"
+import { Facts, Options, Tune, emit, emitUnits, entry, learn, symbolPath } from "./emit"
+import { check, checking, deflation, loads, lowered as always, normal } from "./check"
+import { CompileError, Unkept } from "./error"
+import { formatFile } from "./format"
+import { located } from "./graph"
+import { Backend } from "./backend/backend"
+import { bober_lldb, bober_lldb_server } from "./backend/llvm/lld.h"
+import { LLVM, options, shutdown, triple } from "./backend/llvm"
+import { Tpde } from "./backend/tpde"
+import { Bound, Lift, bound, bundle, bundleName, compilerId, compilerIdOf, hashed, hashing, launched } from "./lift"
+import { members } from "./link/ar"
+import { arm64 } from "./link/arm64"
+import { elf } from "./link/elf"
+import { macho, named } from "./link/macho"
+import { pe } from "./link/pe"
+import { x64 } from "./link/x64"
+import { Bytes, store, u } from "./link/bytes"
+import { stamp, stamped, storer } from "./link/keep"
+import { Linker, Stale, key } from "./link/link"
+import { Const, Global, Kept, Object, Section, Symbol, Weak } from "./link/object"
+import { SyntaxError } from "./lex"
+import { js } from "./js"
+import { lower, readSource } from "./lower"
+import { serve } from "./lsp"
+import { digest, mono, shapes } from "./mono"
+import { Parser } from "./parse"
+import { builtin, root } from "./root"
+import { CLib, Identity, Package, builds, dir, given, here, isName, load, nearest, out } from "./pkg"
+import { notice, update, version } from "./update"
+import { wasm } from "./wasm"
+import * as process from "../std/process"
+import { kill } from "signal.h"
+import { atoi, setenv, unsetenv } from "stdlib.h"
+import { PRIO_PROCESS, setpriority } from "sys/resource.h"
+import { chmod } from "sys/stat.h"
+import { bober_jobs, bober_reserve } from "./rt.h"
+import { chdir, execvp, getcwd, getpid, isatty, link as hardLink, unlink } from "unistd.h"
+
+/// What a command line gives bober, spelled as a C compiler's: these options anywhere on it, a command's after the
+/// command; their docs are bober's help.
+class Flags @optarg.Cc {
+	/// print help
+	h: bool = false
+	/// with help or -h, print all of it
+	v: bool = false
+	/// The command and its arguments.
+	command: Command | null @optarg.Rest = null
+}
+
+type Command = Run | Install | Test | Check | Format | Init | Help | Version | Update | Report | Skill | Build | Bundle
+	| Lower | CompileUnit | Reconcile | Doc | Lsp | Lldb | Gdbserver
+
+/// The options of the commands that read C headers.
+class Headers @optarg.Cc {
+	/// add a directory of C headers
+	I: string[] @optarg.Verbose = []
+}
+
+/// The options of the commands that build a program.
+export class Compile @optarg.Cc {
+	headers: ...Headers
+	/// optimize with LLVM
+	release: bool = false
+	/// each module by TPDE, fastest to compile; by default where CI is set
+	O1: bool @optarg.Verbose = process.env("CI") != null
+	/// as -O1, each module by LLVM: runs fastest but release, slow to compile; with no level given where CI is not set,
+	/// a module once a command finds it unchanged
+	O2: bool @optarg.Verbose = false
+	/// compile to WebAssembly GC, run by node
+	wasm: bool = false
+	/// compile to JavaScript, run by node
+	js: bool = false
+	/// -release for the first x86-64 CPUs, not x86-64-v2, those since about 2009
+	baseline: bool @optarg.Verbose = false
+	/// pass an option to LLVM, as clang's -mllvm
+	mllvm: string[] @optarg.Verbose = []
+	/// set a constant of bober's heuristics, as small=32, one of those under tune
+	tune: string[] @optarg.Verbose = []
+	/// The constants -tune sets.
+	tuned: Tune @optarg.Skip = new Tune()
+	/// The units the command compiled, which it holds but does not find unchanged.
+	compiled: HashMap[string, bool] @optarg.Skip = new HashMap[string, bool]()
+	/// TPDE's units that reconcile has LLVM compile, of the modules mono then does not keep.
+	due: HashMap[string, bool] @optarg.Skip = new HashMap[string, bool]()
+}
+
+/// build a program and run it, a file or @ns/name's main.bob, or with -target build it and print its path
+export class Run @optarg.Cc {
+	compile: ...Compile
+	/// build for another OS and CPU than bober's, as x86_64-linux, with its C library in build/<target>/musl, as the
+	/// build/musl of that target's bundle
+	target: string @optarg.Verbose = ""
+	args: string[] @optarg.Rest = []
+}
+
+/// build -release the main.bob of home's package, or of @ns/name in its deps or devDeps, into build/bin/<name>
+class Install @optarg.Cc {
+	/// into ~/.local/bin/<name> instead
+	g: bool = false
+	/// into this file instead
+	o: string @optarg.Verbose = ""
+	args: string[] @optarg.Rest = []
+}
+
+/// run a file's tests, or each file's here and below
+class Test @optarg.Cc {
+	compile: ...Compile
+	/// run at most this many tests at once, by default the processors, but one where CI is not set
+	j: i32 = 0
+	args: string[] @optarg.Rest = []
+}
+
+/// report type errors and lint in files, directories or, with none, here and below
+class Check @optarg.Cc {
+	headers: ...Headers
+	args: string[] @optarg.Rest = []
+}
+
+/// rewrite files, directories or, with none, here and below in their one layout
+class Format @optarg.Cc { args: string[] @optarg.Rest = [] }
+/// write a bober.pkg here
+class Init @optarg.Cc { args: string[] @optarg.Rest = [] }
+/// print help
+class Help {}
+/// print the build of bober, for a bug report
+class Version {}
+/// replace bober's package by the latest edge
+class Update {}
+/// print an issue for bober's tracker: a bug, a slowness or a wish, and files that show it
+class Report { args: string[] @optarg.Rest = [] }
+/// print the agent skill for writing Bober
+class Skill {}
+
+/// link the package's image, or with -o one module's object, or with -wasm or -js the program's WebAssembly or
+/// JavaScript; for CI but -wasm and -js
+export class Build @optarg.Cc @optarg.Verbose {
+	compile: ...Compile
+	/// the object, or with -wasm or -js the program, to write
+	o: string = ""
+	/// with -o, write the file's LLVM IR, as LLVM gets it, instead
+	emitLLVM: bool @optarg.Name["emit-llvm"] @optarg.Verbose = false
+	args: string[] @optarg.Rest = []
+}
+
+/// write builtin/ and std/ as the lib/ of bober's package
+class Bundle @optarg.Cc @optarg.Verbose { args: string[] @optarg.Rest = [] }
+
+/// print the bytecode of files
+class Lower @optarg.Cc @optarg.Verbose {
+	headers: ...Headers
+	args: string[] @optarg.Rest = []
+}
+
+/// compile a module's unit (src/bc/file.bob) into the object -O2 makes of it, of nothing else; for remote builds
+class CompileUnit @optarg.Cc @optarg.Verbose @optarg.Name["compile-unit"] {
+	/// the object to write
+	o: string = ""
+	/// compile for another OS and CPU than the unit was lowered for, as x86_64-linux, if it names no C (src/bc/file.bob)
+	target: string @optarg.Verbose = ""
+	args: string[] @optarg.Rest = []
+}
+
+/// compile by LLVM the modules whose TPDE units builds found unchanged in the image; started by those builds
+class Reconcile @optarg.Verbose {}
+/// print a module's docs, as std/fs, or list a directory's modules, as std
+class Doc @optarg.Cc { args: string[] @optarg.Rest = [] }
+/// serve the language server protocol on stdin and stdout
+class Lsp @optarg.Cc @optarg.Verbose { headers: ...Headers }
+/// debug a program with lldb, the arguments lldb's, its options after --
+class Lldb @optarg.Cc { args: string[] @optarg.Rest = [] }
+/// serve lldb, as lldb-server gdbserver does, which lldb runs on Linux
+class Gdbserver @optarg.Cc @optarg.Verbose { args: string[] @optarg.Rest = [] }
+
+/// The help of command c, else of all, all of it if verbose.
+function usage(c: Command | null, verbose: bool): string {
+	const compiles = c instanceof Run || c instanceof Test || c instanceof Build
+	const tune = if (verbose && compiles) "tune:\n" + replace(optarg.help[Tune](), "  --", "  ") else ""
+	for (const M of Command.members) {
+		if (c instanceof M) {
+			return [M.doc, optarg.help[M](verbose), tune].filter(l => l != "").join("\n")
+		}
+	}
+	return `usage: bober <command> [args]\n${optarg.help[Command](verbose)}\noptions:\n${optarg.help[Flags](verbose)}`
+}
+
+/// The machine and the format of the images src/link writes for the target; TPDE's objects are ELF everywhere.
+export const machine = if (arch == "arm64") arm64 else x64
+const mac = os == "macos"
+export const format = if (mac) macho else if (os == "windows") pe else elf
+
+/// Links the objects and linker options args into the executable out by bobcc's link, with libc++ for C++ libraries:
+/// folding identical code, on ELF with a build ID (compilerId) and each segment at the same distance from its offset in
+/// the file, as perf's DWARF unwinder takes it; throws a CompileError if it fails.
+export function ld(args: string[], out: string) {
+	// On macOS lldb's system libraries, which a program that does not use them does not load.
+	const flags = if (os == "macos") ["-lc++", "-framework", "Foundation", "-framework", "CoreFoundation", "-framework",
+		"CoreServices", "-framework", "Security", "-lcompression", "-lobjc", "-dead_strip_dylibs"]
+		else ["--build-id", "-z", "separate-loadable-segments", "-lc++", "-lc++abi"]
+	if (link(sysroot, ["--icf=all", ...args, ...flags], out) != 0) {
+		throw new CompileError(`cannot link ${out}`)
+	}
+}
+
+/// p, which is rooted or under cwd, rooted.
+const under = (cwd: string, p: string) => if (isAbs(p)) p else join(cwd, p)
+/// p rooted, as run runs the command it is in where bober was started.
+const rooted = (p: string) => under(fromCString(getcwd(0, 0)), p)
+
+/// The CMake toolchain file of C library c, built in cwd: bober's defaults for the target, its triple, the sysroot and on
+/// ELF static executables, with the compilers CMake finds, run by ccache if found with paths under cwd made relative,
+/// so that checkouts share hits, and so without precompiled headers, then c's toolchain file, which may override them.
+/// Its stamps hold it, but CI's cache key does not (.github/actions/setup): a change here wants one there too.
+export const toolchain = (c: CLib, cwd: string) => `set(CMAKE_C_COMPILER_TARGET ${triple})
+set(CMAKE_CXX_COMPILER_TARGET ${triple})
+set(CMAKE_ASM_COMPILER_TARGET ${triple})
+${if (os == "macos") `set(CMAKE_OSX_SYSROOT "${sysroot}")` else `set(CMAKE_SYSROOT "${under(cwd, sysroot)}")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")`}
+find_program(CCACHE ccache)
+if(CCACHE)
+	set(CMAKE_C_COMPILER_LAUNCHER \${CCACHE} "base_dir=${cwd}")
+	set(CMAKE_CXX_COMPILER_LAUNCHER \${CCACHE} "base_dir=${cwd}")
+	set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON)
+endif()
+${if (c.toolchain == "") "" else `include("${under(cwd, c.toolchain)}")\n`}`
+
+function main(): u8 {
+	const argv = args()
+	let f = new Flags()
+	try {
+		f = optarg.decode[Flags](argv)
+	} catch (e: ParseError) {
+		print(`bad argument ${argv[e.at]}`)
+		return 2
+	}
+	const c = f.command
+	if (f.h || c instanceof Help) {
+		print(usage(if (c instanceof Help) null else c, f.v))
+		return 0
+	}
+	if (c == null) {
+		print(usage(null, false))
+		return 2
+	}
+	const ignores = if (c instanceof Run || c instanceof Test || c instanceof Build) ignored(c) else null
+	if (ignores != null) {
+		print(ignores)
+		return 2
+	}
+	const asked = if ((c instanceof Run || c instanceof CompileUnit) && c.target != "") c.target
+		else if (c instanceof CompileUnit && c.args.length == 1) loweredFor(given(c.args[0]))
+		else cross
+	const target = if (c instanceof CompileUnit && asked == host) "" else asked
+	const crosses = c instanceof CompileUnit
+		&& ["x86_64-linux", "arm64-linux", "x86_64-macos", "arm64-macos"].includes(target)
+		|| c instanceof Run && c.compile.release && exists(join(root, "build", target, "musl"))
+	if (target != "" && !crosses) {
+		print(`bober: -target is of compile-unit, as x86_64-linux, or of run -release in bober's checkout, whose`
+			+ ` build/${target}/musl holds its C library`)
+		return 2
+	}
+	if (target != cross) {
+		setenv("BOBER_TARGET", target, 1) // which the target's consts take as bober starts (src/target.bob)
+		chdir(here ?? ".")
+		exec([process.executable(), ...argv])
+	}
+	if (c instanceof Run || c instanceof Test || c instanceof Build) {
+		bober_reserve(512 << 20) // a build of little, as of one module edited, ends before it would collect
+		c.compile.headers.I = c.compile.headers.I.map(given)
+		try {
+			c.compile.tuned = optarg.decode[Tune](c.compile.tune.map(t => `--${t}`))
+		} catch (e: ParseError) {
+			print(`bad -tune ${c.compile.tune[e.at]}`)
+			return 2
+		}
+		deflation = if (c.compile.release) 9 else 1
+	}
+	notice()
+	try {
+		const mllvm = if (c instanceof Run || c instanceof Test || c instanceof Build) c.compile.mllvm else []
+		options(mllvm)
+		reconciles = true
+		if (here != null
+			&& (c instanceof Run
+				|| c instanceof Install
+				|| c instanceof Test
+				|| c instanceof Build
+				|| c instanceof Check)) {
+			load(".") // home's, as the bober it needs
+		}
+		const status = command(c)
+		if (mllvm.length > 0) {
+			shutdown()
+		}
+		return status as u8
+	} catch (e: CompileError | IoError | ParseError) {
+		if (e instanceof ParseError) {
+			// of a code the image holds, read once asked (Decl.code)
+			print(`bober: ${dir}/image.so is malformed, so removed: build again`)
+			try {
+				remove(`${dir}/image.so`)
+			} catch (e: IoError) {}
+			return 1
+		}
+		print(e)
+		return 1
+	}
+}
+
+/// Runs command c; returns the exit status or throws a CompileError or IoError.
+function command(c: Command): i32 {
+	switch (c) {
+		case Test:
+			const jobs = bober_jobs(c.j)
+			const main = given(if (c.args.length == 0) "." else c.args[0])
+			if (exists(main) && stat(main).isDirectory) {
+				return testAll(main, c.compile, jobs)
+			}
+			const [status, report] = runTests([main], c.args.slice(1, c.args.length), c.compile)[0]()
+			stdout.write(yamlOf(report))
+			return status
+		case Build:
+			if (process.env("CI") == null && !c.compile.wasm && !c.compile.js) {
+				stderr.write("warning: build is for CI; run and test build what they need\n")
+			}
+			if (c.args.length == 0) {
+				buildPackage(c.compile)
+			} else if (c.o == "") {
+				throw new CompileError("build <file.bob> takes -o <out>")
+			} else if (c.compile.wasm || c.compile.js) {
+				toTarget(given(c.args[0]), false, c.compile, given(c.o))
+			} else {
+				inspect(given(c.args[0]), given(c.o), c.compile, c.emitLLVM)
+			}
+			return 0
+		case Run: if (c.args.length > 0) {
+			const named = isName(c.args[0])
+			if (named) {
+				elsewhere(c.args[0], args())
+			}
+			const argv = build(if (named) "main.bob" else given(c.args[0]), false, c.compile, true)
+			if (cross != "") {
+				print(argv[0])
+				return 0
+			}
+			unsetenv("BOBER_BUILD") // this build's, not of a bober the program runs
+			setenv("BOBER_HOME", fromCString(getcwd(0, 0)), 1) // where its traps find their modules
+			chdir(here ?? ".") // the program runs where bober was started
+			if (c.compile.mllvm.length > 0) {
+				shutdown()
+			}
+			exec([...argv, ...c.args.slice(1, c.args.length)])
+		}
+		case Install: if (c.args.length == 1 || c.args.length == 0 && here != null) {
+			const n = if (c.args.length == 1) c.args[0] else load(".").name
+			const to = if (c.o != "") given(c.o)
+				else join(if (c.g) join(process.env("HOME") ?? "", ".local/bin") else join(builds, "bin"), base(n))
+			elsewhere(n, ["install", "-o", rooted(to), n])
+			const f = new Compile()
+			f.release = true
+			deflation = 9
+			const exe = build("main.bob", false, f, true)[0]
+			mkdirAll(parent(to))
+			const tmp = `${to}.${getpid()}` // renamed whole, that a copy running reads on
+			save(tmp, mapFile(exe))
+			chmod(tmp, 0o755)
+			rename(tmp, to)
+			return 0
+		}
+		case Check: if (c.args.length > 0 || here != null) {
+			let status = 0
+			for (const e of check(sourcesOf(c.args), c.headers.I.map(given))) {
+				print(e)
+				status = if (e.warning) status else 1
+			}
+			return status
+		}
+		case Format: if (c.args.length > 0 || here != null) {
+			let status = 0
+			for (const path of sourcesOf(c.args)) {
+				try {
+					formatFile(path)
+				} catch (e: CompileError) {
+					print(e.msg)
+					status = 1
+				}
+			}
+			return status
+		}
+		case Doc: if (c.args.length > 0) {
+			stdout.write(c.args.map(doc).join("\n"))
+			return 0
+		}
+		case Skill:
+			stdout.write(readFile(join(root, "skills/bober/SKILL.md")))
+			return 0
+		case Lsp:
+			serve(c.headers.I.map(given))
+			return 0
+		case Lldb:
+			if (!mac) {
+				setenv("LLDB_DEBUGSERVER_PATH", process.executable(), 0) // lldb runs it as bober gdbserver
+			}
+			chdir(here ?? ".")
+			return bober_lldb(c.args.length + 1, ["lldb", ...c.args])
+		case Gdbserver:
+			chdir(here ?? ".")
+			return bober_lldb_server(c.args.length + 2, ["lldb-server", "gdbserver", ...c.args])
+		case Init:
+			init(if (c.args.length == 0) "" else c.args[0])
+			return 0
+		case Version:
+			print(version())
+			return 0
+		case Update: return update()
+		case Report: if (c.args.length > 0) {
+			let r = `${c.args[0]}\n\n${version()}, ${os} ${arch}\n`
+			for (const f of c.args.slice(1, c.args.length)) {
+				r += `\n${f}:\n\`\`\`bober\n${trim(readFile(given(f)))}\n\`\`\`\n`
+			}
+			stdout.write(r)
+			stderr.write(`bober: file it by piping it into gh issue create -R bober-lang/bober -t "<bug|slow|wish>: <title>" -F -
+bober: or paste it at https://github.com/bober-lang/bober/issues/new/choose\n`)
+			return 0
+		}
+		case Bundle: if (c.args.length > 0) {
+			pack(given(c.args[0]))
+			return 0
+		}
+		case Lower: if (c.args.length > 0) {
+			const paths = c.args.map(given)
+			const p = lower(paths, c.headers.I.map(given))
+			for (const path of paths) {
+				print(show(p, p.module(normal(path))))
+			}
+			return 0
+		}
+		case CompileUnit: if (c.args.length == 1 && c.o != "") {
+			save(given(c.o), compileUnit(readFile(given(c.args[0]))))
+			return 0
+		}
+		case Reconcile:
+			setpriority(PRIO_PROCESS, 0, 10) // nice, as it runs in the background
+			reconcile()
+			return 0
+	}
+	print(usage(c, false))
+	return 2
+}
+
+/// Unless n is home's package, runs bober again in place of this one with argv as the root of package n, which home
+/// lists in deps or devDeps, though where it was started, building in the cache's b/ if n is fetched into its p/.
+function elsewhere(n: Identity, argv: string[]) {
+	const p = if (here == null) new Package() else load(".")
+	if (p.name == n) {
+		return
+	}
+	const dep = [...p.deps, ...p.devDeps].find(e => e[0] == n)
+	if (dep == null) {
+		throw new CompileError(if (here == null) `no bober.pkg here or above lists ${n} in its deps or devDeps`
+			else `${p.name} does not list ${n} in its deps or devDeps`)
+	}
+	const src = dep![1]
+	const d = located(src, cache)
+	const named = load(d).name
+	if (named != n) {
+		throw new CompileError(`${d} is ${named}, not ${n}`) // lest bober run again there for n
+	}
+	if (!(src instanceof string)) {
+		setenv("BOBER_BUILD", rooted(join(cache, "b", rel(join(cache, "p"), d)!)), 1)
+	}
+	setenv("BOBER_PKG", rooted(d), 1)
+	chdir(here!)
+	exec([process.executable(), ...argv])
+}
+
+/// Writes bober.pkg in the directory bober was started in, of the package name, else the one asked for on a terminal,
+/// else @local/<the directory's name>, lowercased, with a dash for each character not a letter, digit or dash.
+function init(name: string) {
+	if (exists(given("bober.pkg"))) {
+		throw new CompileError("bober.pkg exists")
+	}
+	let n = name
+	if (n == "") {
+		n = "@local/"
+		for (const ch of lowercase(base(join(fromCString(getcwd(0, 0)), here ?? ".")))) {
+			n += if (isLower(ch) || isDigit(ch)) chr(ch) else "-"
+		}
+		if (isatty(0) != 0) {
+			stdout.write(`name (${n}): `)
+			let line = ""
+			let c = stdin.read(1)
+			while (c != null && c != "\n") {
+				line += c
+				c = stdin.read(1)
+			}
+			if (trim(line) != "") {
+				n = trim(line)
+			}
+		}
+	}
+	if (!isName(n)) {
+		throw new CompileError(`${n} is not @namespace/name, of lowercase letters, digits and dashes`)
+	}
+	save(given("bober.pkg"), `{\n\t"name": ${quoted(n)}\n}\n`)
+}
+
+/// Runs the tests of testFiles(d) as test without main.bob prints them; 0 if all passed. A failed file's YAML starts
+/// with a line for each of its directories, of which those the last failed file printed are left out. Each file starts
+/// once compiled, at most jobs at once (runTests), their initializations and tests taking turns by the tokens of one
+/// pool (bober_jobs), and is reported once all are started; under GitHub Actions, GITHUB_STEP_SUMMARY is given a line
+/// each of how much of the checks, the compiling and the tests their caches kept (loads, compiles, runs).
+function testAll(d: string, f: Compile, jobs: i32): i32 {
+	const files = testFiles(d)
+	clear = if (isatty(1) != 0) "\r\x1b[K" else ""
+	if (clear != "") {
+		checking = path => stdout.write(`${clear}checking ${split(path, ": ")[0]}`)
+	}
+	const started = runTests(files, [], f, jobs) // what waits for each file, in order
+	let dirs: string[] = [] // of the last failed file
+	let failed = 0
+	for (const i of 0 ... files.length - 1) {
+		if (clear != "") {
+			stdout.write(`${clear}[${i + 1}/${files.length}] ${files[i]}`)
+		}
+		const [s, r] = started[i]()
+		if (s != 0) {
+			const parts = split(files[i], "/")
+			const lines = split(yamlOf(parts.map(p => `{${quoted(p)}:`).join("") + r + parts.map(p => "}").join(""),
+				parts.length), "\n")
+			let k = 0
+			while (k < dirs.length && k < parts.length - 1 && dirs[k] == parts[k]) {
+				k++
+			}
+			stdout.write(clear + lines.slice(k, lines.length).join("\n"))
+			dirs = parts.slice(0, parts.length - 1)
+			failed++
+		}
+	}
+	stdout.write(`${clear}# ${files.length - failed} of ${files.length} files passed\n`)
+	const github = process.env("GITHUB_STEP_SUMMARY")
+	if (github != null) {
+		const hits = (cache: string, n: i32[], of: string) => {
+			const all = n[0] + n[1]
+			return `- ${cache}: ${n[0] * 100 / max(all, 1)}% (${n[0]} of ${all} ${of})\n`
+		}
+		appendFile(github!,
+			"bober cache hits:\n" + hits("parse", loads, "modules") + hits("compile", compiles, "modules")
+				+ hits("test", runs, "tests"))
+	}
+	return if (failed == 0) 0 else 1
+}
+
+/// Of the tests runTests started, how many it kept the result of and how many ran.
+let runs = [0, 0]
+/// On a terminal, what takes the line of testAll, and of checking and compiling the modules, back to its start, erased;
+/// else "".
+let clear = ""
+
+/// The files that have tests in d and below, but in build/, hidden directories and builtin/, which no program tests.
+function testFiles(d: string): string[] {
+	const files: string[] = []
+	const es = readDir(d)
+	sortBy(es, (a, b) => a.name < b.name)
+	for (const e of es) {
+		const p = join(d, e.name)
+		if (e.isDirectory && e.name != "build" && !startsWith(e.name, ".")) {
+			files.push(...testFiles(p))
+		} else if (endsWith(e.name, ".bob") && !builtin(p) && hasTests(p)) {
+			files.push(p)
+		}
+	}
+	return files
+}
+
+/// The report, JSON, as YAML of the tests that failed, each byte not UTF-8, which YAML cannot hold, as U+FFFD, then a
+/// comment of how many passed; the tests are depth maps deep, a map of one entry each.
+export function yamlOf(report: string, depth = 0): string {
+	let s = ""
+	let i = 0
+	while (i < report.length) {
+		const [c, end] = codePoint(report, i)
+		s += if (c == 0xfffd) utf8(c) else report.slice(i, end)
+		i = end
+	}
+	try {
+		const docs = yaml.documents(s)
+		let n = if (docs.length == 1) docs[0].root else null
+		for (const d of 1 ... depth) {
+			n = if (n instanceof yaml.Map) n.values[0] else null
+		}
+		const tests = n
+		if (!(tests instanceof yaml.Map)) {
+			return yaml.emit(docs)
+		}
+		const all = tests.keys.length
+		const passed = all - failed(tests)
+		return `${if (depth == 0 && passed == all) "" else yaml.emit(docs)}# ${passed} of ${all} tests passed\n`
+	} catch (e: ParseError | yaml.EncodeError) {
+		return s + "\n" // not a report
+	}
+}
+
+/// Leaves in m, and in its maps of subtests, the tests that failed; how many.
+function failed(m: yaml.Map): i32 {
+	const keys: yaml.Node[] = []
+	const values: yaml.Node[] = []
+	for (const i of 0 ... m.keys.length - 1) {
+		const v = m.values[i]
+		if (v instanceof yaml.Map) {
+			failed(v)
+		}
+		if (!(v instanceof yaml.Scalar && v.value == "ok")) {
+			keys.push(m.keys[i])
+			values.push(v)
+		}
+	}
+	m.keys = keys
+	m.values = values
+	return keys.length
+}
+
+/// The report of a program's tests kept (runTests), by the compiler, the include directories and their args: whole
+/// while the files their build and they read are as they were, else of each test that passed, while the code it runs
+/// (Reached) and the files it read are, and those of the build that are not bober's sources or are builtin/'s, which
+/// the compiler calls by name.
+class TestCache {
+	code = ""
+	/// The report, if every test passed, else "".
+	report = ""
+	/// Each file's path, time and size (stampOf), and hash (hashOf).
+	files: [string, string, string][] = []
+	/// Each test that passed: its name, the hash of the code it runs, and the files it read.
+	passed: [string, string, string[]][] = []
+	/// The files the module's initialization read, which each test depends on too.
+	init: string[] = []
+}
+
+/// Starts the tests of each of mains, built as f says, with args, unless their report is kept and f builds natively,
+/// each once the one started jobs before it exited, if jobs > 0: what waits for each, giving its exit status and its
+/// report, the JSON object src/rt.c prints, ended by the exit status if a crash cut it off, or else what failed as a
+/// JSON string.
+export function runTests(mains: string[], args: string[], f: Compile, jobs = 0): (() => [i32, string])[] {
+	const code = if (f.wasm || f.js) "" else [`${compilerId()}`, ...f.headers.I, "--", ...args].map(quoted).join(" ")
+	const held = mains.map(main => hold(main, code))
+	const command = together(held.filter(h => h instanceof Held).map(h => (h as Held).main), f)
+	const started: (() => [i32, string])[] = []
+	return held.map(x => {
+		if (!(x instanceof Held)) {
+			return x
+		}
+		const h = x
+		try {
+			const cmd = [...command(h.main), ...args]
+			const files = built
+			const tests = hashes
+			const passed = passing(h.kept, files, tests)
+			runs[0] += passed.length
+			runs[1] += tests.length - passed.length
+			if (tests.length > 0 && passed.length == tests.length) {
+				return () => tested(null, h, code, files, tests, passed)
+			}
+			if (jobs > 0 && started.length >= jobs) {
+				started[started.length - jobs]()
+			}
+			setenv("BOBER_TMP", `${dir}/tmp/${flat(h.main)}`, 1)
+			setenv("BOBER_PASSED", passed.map(t => `${t[0]}\n`).join(""), 1)
+			const p = process.start(cmd, `${dir}/tmp/${flat(h.main)}.log`)
+			let r: [i32, string] | null = null
+			const wait = () => {
+				r ??= tested(p, h, code, files, tests, passed)
+				return r!
+			}
+			started.push(wait)
+			return wait
+		} catch (e: CompileError | IoError) {
+			h.lock.close()
+			return () => failure(e)
+		}
+	})
+}
+
+/// The name of main's files in build/tmp and build/kept, which no other path has.
+function flat(main: string): string { return replace(replace(normal(main), "%", "%25"), "/", "%2F") }
+
+/// The tests of main to run: the lock of their log, held till their report is kept, which a bober test running them at
+/// once waits for, when, by the files' clock, before their build reads any, and what is kept of them by the same code.
+class Held {
+	main: string
+	lock: File
+	since: i64
+	kept: TestCache | null
+
+	constructor(main: string, lock: File, since: i64, kept: TestCache | null) {
+		this.main = main
+		this.lock = lock
+		this.since = since
+		this.kept = kept
+	}
+}
+
+/// main's tests, made to run, with their directory made anew, unless their report is kept by code, which is then what
+/// gives it, or what could not be done.
+function hold(main: string, code: string): Held | (() => [i32, string]) {
+	let lock: File | null = null
+	try {
+		const tmp = `${dir}/tmp/${flat(main)}`
+		mkdirAll(`${dir}/tmp`)
+		const l = open(`${tmp}.log`, "a")
+		lock = l
+		l.lock(false, true)
+		let kept: TestCache | null = null
+		try {
+			const k = decodeJson[TestCache](readFile(`${dir}/kept/${flat(main)}`))
+			if (code != "" && k.code == code && k.report != "" && k.files.every(unchanged)) {
+				l.close()
+				runs[0] += k.passed.length
+				return () => [0, k.report]
+			}
+			kept = if (code != "" && k.code == code) k else null
+		} catch (e: IoError | ParseError) {}
+		if (exists(tmp)) {
+			removeAll(tmp)
+		}
+		mkdirAll(tmp)
+		return new Held(main, l, stat(tmp).modified, kept)
+	} catch (e: IoError) {
+		lock?.close()
+		return () => failure(e)
+	}
+}
+
+/// What builds the tests of each of mains as f says: natively of a package's at once, one program, but those of one
+/// that fails to compile, each alone.
+function together(mains: string[], f: Compile): (main: string) => string[] throws CompileError {
+	const commands = new HashMap[string, (main: string) => string[] throws CompileError]()
+	return main => {
+		if (!commands.has(main)) {
+			const w = world(main)
+			const g = if (f.wasm || f.js || f.release) [main] else mains.filter(x => x == main || w.includes(normal(x)))
+			let c: (x: string) => string[] throws CompileError = x => build(x, true, f, true)
+			if (g.length > 1) {
+				try {
+					c = programs(g, true, f, true)
+				} catch (e: CompileError) {}
+			}
+			for (const x of g) {
+				commands.set(x, c)
+			}
+		}
+		return commands.get(main)!(main)
+	}
+}
+
+/// The tests of kept k that pass still, by tests, each the name of one and the hash of the code it runs: of the same
+/// hash, while the files it read are as they were, and those the initialization read, and those of the build's files
+/// that are not bober's sources or are builtin/'s.
+function passing(k: TestCache | null, built: string[], tests: [string, string][]): [string, string, string[]][] {
+	const files = new HashMap[string, bool]()
+	for (const f of k?.files ?? []) {
+		files.set(f[0], unchanged(f))
+	}
+	const same = (x: string) => files.get(x) ?? false
+	const other = built.filter(x => !endsWith(x, ".bob") || builtin(x))
+	return if (k == null || ![...other, ...k.init].every(same)) []
+		else k.passed.filter(t => tests.some(x => x[0] == t[0] && x[1] == t[1]) && t[2].every(same))
+}
+
+/// Kept k's files by path.
+function byPath(k: TestCache | null): HashMap[string, [string, string, string]] {
+	const files = new HashMap[string, [string, string, string]]()
+	for (const f of k?.files ?? []) {
+		files.set(f[0], f)
+	}
+	return files
+}
+
+/// What runTests gives of the tests p runs, held as h, built of files, kept by code unless code is "": of tests, each
+/// its name and the hash of the code it runs, all but those passed, which pass still, or none if p is null.
+function tested(p: process.Process | null, h: Held, code: string, files: string[], tests: [string, string][],
+	passed: [string, string, string[]][]): [i32, string] {
+	const out = `${dir}/tmp/${flat(h.main)}.log`
+	try {
+		const status = p?.wait() ?? 0
+		// The report, which a crash cuts off after the key of the test it was in, then the files each test read, and
+		// those the initialization read.
+		const text = if (p == null) `{${tests.map(t => `${quoted(t[0])}:"ok"`).join(",")}}\n{}\n${encode(h.kept!.init)}`
+			else trim(readFile(out))
+		const nl = indexOf(text, "\n")
+		const report = if (nl < 0) text else text.slice(0, nl)
+		for (const r of [report, `${report}${quoted(`exit ${status}`)}}`]) {
+			try {
+				const entries = decodeJson[Keys](r).all
+				if (code != "" && nl >= 0) {
+					const k = new TestCache()
+					k.code = code
+					k.passed = passed
+					const lines = split(text.slice(nl + 1, text.length), "\n")
+					k.init = decodeJson[string[]](lines[lines.length - 1])
+					for (const [name, reads] of decodeJson[Keys](lines[0]).all) {
+						const t = tests.find(x => x[0] == name)
+						const ok = entries.some(e => e[0] == name && e[1].text == `"ok"`)
+						if (t != null && reads.text != "null" && ok && indexOf(name, "\n") < 0) {
+							// as BOBER_PASSED lists them
+							k.passed.push([name, t[1], decodeJson[string[]](reads.text)])
+						}
+					}
+					k.report = if (status == 0 && k.passed.length == tests.length) r else ""
+					const all = [...files, ...k.init]
+					for (const t of k.passed) {
+						all.push(...t[2])
+					}
+					sortBy(all, (a, b) => a < b)
+					const kept = byPath(h.kept)
+					k.files = unique(all).map(x => {
+						const stamp = stampOf(x)
+						const f = kept.get(x)
+						return [x, stamp,
+							if (f != null && f[1] == stamp && f[2] != "changed") f[2] else hashOf(x, stamp, h.since)]
+					})
+					mkdirAll(`${dir}/kept`)
+					save(`${dir}/kept/${flat(h.main)}`, encode(k))
+				}
+				return [status, r]
+			} catch (e: ParseError) {}
+		}
+		return [if (status == 0) 1 else status, quoted(trim(`${text}\nexit ${status}`))]
+	} catch (e: IoError) {
+		return failure(e)
+	} finally {
+		h.lock.close()
+	}
+}
+
+/// What runTests gives of tests that could not run for e.
+function failure(e: CompileError | IoError): [i32, string] { return [1, quoted(`${e}`)] }
+
+/// The hash of the bytes of the file at path, of stamp, its stampOf just before, "" if there is none, "changed" if it
+/// changed at since or after, as read before; read once for each path and stamp (seen).
+function hashOf(path: string, stamp: string, since: i64 = 0): string {
+	try {
+		const hash = seen.get(`${path} ${stamp}`) ?? `${fnv(readFile(path))}`
+		const s = stat(path)
+		if (since > 0 && s.modified >= since) {
+			return "changed"
+		}
+		if (`${s.modified} ${s.size}` == stamp) { // not changed while read
+			seen.set(`${path} ${stamp}`, hash)
+		}
+		return hash
+	} catch (e: IoError) {
+		return ""
+	}
+}
+
+/// The time and size of the file at path, "" if there is none.
+function stampOf(path: string): string {
+	try {
+		const s = found(path)
+		return if (s == null) "" else `${s!.modified} ${s!.size}`
+	} catch (e: IoError) {
+		return ""
+	}
+}
+
+/// The hash of each file hashOf read, by its path, time and size.
+let seen = new HashMap[string, string]()
+
+/// Whether the file of a kept report is as it was: of the time and size it had, else of its hash, as after a checkout;
+/// not if it changed while the tests ran.
+function unchanged(f: [string, string, string]): bool {
+	const stamp = stampOf(f[0])
+	return if (stamp == f[1]) f[2] != "changed" else hashOf(f[0], stamp) == f[2]
+}
+
+/// Whether the file at path declares a test, or does not parse, which its test run then reports.
+function hasTests(path: string): bool {
+	const p = new Parser(readFile(path))
+	try {
+		let t = p.parse()
+		while (t != null && t.kind != "test") {
+			t = p.parse()
+		}
+		return t != null
+	} catch (e: SyntaxError) {
+		return true
+	}
+}
+
+/// Compiles the program of main into the image, each module monomorphized of its package, by TPDE at -O1, by LLVM at
+/// -O2, and with no level given by TPDE, by LLVM once unchanged (image); -O2 counts over -O1. If release, each so by
+/// LLVM, optimized, and of the objects of these the executable build/<name>, or with tests build/<name>.test, is linked
+/// (executable). Returns the command that runs it, or its tests: the executable, or the launcher on the image's entry,
+/// named with the program's version, run by the C library's loader where it is the sysroot's, the image as image has it
+/// if pin. Throws the errors, or what failed, as a CompileError or IoError.
+export function build(main: string, tests: bool, f: Compile, pin: bool): string[] {
+	return if (f.wasm || f.js) toTarget(main, tests, f) else programs([main], tests, f, pin)(main)
+}
+
+/// The files the program build built last, natively, is built of (inputs), by which its tests' results are kept
+/// (runTests), and its tests, each its name and the hash of the code it runs (Reached).
+let built: string[] = []
+let hashes: [string, string][] = []
+/// The sources of the C the builds compiled or found current (newer, cmake).
+let made: string[] = []
+
+/// The files the program of p's module main is built of, as any -O builds it: the sources of main, of the modules it
+/// imports and of builtin/'s every program holds, however many more -O lowers, the files read to bind or locate the C
+/// headers they import, the bober.pkg of their packages, and the C made.
+function inputs(p: Program, main: i32): string[] {
+	const files = [...made]
+	const looked = new HashMap[string, bool]() // the directories nearest looked above
+	for (const path of imported(p, main).map(m => p.modules[m].path)) {
+		const source = split(path, ": ")[0]
+		files.push(...[source, ...(bound.get(path)?.reads ?? []).map(r => r[0])])
+		const d = if (looked.has(parent(source))) null else nearest(source)
+		looked.set(parent(source), true)
+		if (d != null) {
+			files.push(join(d, "bober.pkg"))
+		}
+	}
+	return files
+}
+
+/// The modules of the program of p's module main: it, those of builtin/ every program holds, and those they import or
+/// their code names (Module.deps), which a module imported for an alias alone is not.
+function imported(p: Program, main: i32): i32[] {
+	const ms = [main, ...always.map(b => p.module(b))]
+	let i = 0
+	while (i < ms.length) {
+		const x = p.modules[ms[i]]
+		for (const d of [...x.imports.map(y => y.module), ...x.deps]) {
+			if (!ms.includes(d)) {
+				ms.push(d)
+			}
+		}
+		i++
+	}
+	return ms
+}
+
+/// Of each of p's modules mains, each test: its name and the hash of the code it runs (Reached), with the inits of its
+/// program.
+function testHashes(p: Program, mains: i32[]): [string, string][][] {
+	const r = new Reached(p, p.lang("mark"))
+	return mains.map(main => {
+		const inits: i32[] = []
+		for (const m of imported(p, main)) {
+			inits.push(...p.modules[m].inits)
+		}
+		const tests = p.modules[main].decls.filter(d => p.decls[d].kind == decl.Test)
+		return tests.map(d => [p.strings[p.decls[d].name], `${r.of([d, ...inits])}`])
+	})
+}
+
+/// Compiles the programs of mains into the image as build does, monomorphized as one of their package (ofWorld), but if
+/// release of themselves alone; returns what gives the command of one of them, linking the image again only
+/// where another build wrote it (done), and once it failed, what it threw. Should the image lack the unit of a module
+/// mono kept, as a build since changed it, another command's or of another of mains, all are compiled again,
+/// monomorphized whole.
+export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
+	whole = false): (main: string) => string[] throws CompileError {
+	const [p, hashed] = monomorphized(mains, tests, f, whole)
+	const ms = mains.map(m => p.module(normal(m)))
+	const o = { main: -1, tests: false, tune: f.tuned }
+	const [files, cxx] = linked(p, program(p, ms), tests, f.headers.I)
+	let failed: CompileError | null = null
+	let instead: ((main: string) => string[] throws CompileError) | null = null
+	return main => {
+		if (instead != null) {
+			return instead!(main)
+		} else if (failed != null) {
+			throw failed!
+		}
+		let made: [string, u64] = ["", 0]
+		try {
+			made = image(p, ms, files, cxx, pin || f.release, o, f)
+		} catch (e: Unkept | CompileError) {
+			if (e instanceof Unkept) {
+				instead = programs(mains, tests, f, pin, true)
+				return instead!(main)
+			}
+			failed = e
+			throw e
+		}
+		const [at, version] = made
+		const command = if (f.release) [rooted(executable(p, ms, files, at, main, tests))]
+			else [...(if (mac) [] else [rooted(`${sysroot}/usr/lib/libc.so`)]),
+				rooted(if (packaged()) join(root, "lib/launch.c.exe") else launcher(shared)), rooted(at),
+				`${entry(p, p.module(normal(main)), tests)}@${version}`]
+		built = if (tests) inputs(p, p.module(normal(main))) else []
+		hashes = if (tests) hashed[mains.indexOf(main)] else []
+		return command
+	}
+}
+
+/// The Program of mains as programs compiles it, lowered, and with tests of each of mains the hashes of its tests
+/// (testHashes); monomorphized as one of their package, the modules kept that the image holds as they are
+/// (keep), unless whole, and read again with those whose units name what mono decides otherwise now (changed) made
+/// anew too, till there are none, or all whole.
+function monomorphized(mains: string[], tests: bool, f: Compile, whole: bool): [Program, [string, string][][]] {
+	const stale: string[] = []
+	let round = 0
+	let part = !whole
+	monoRead = 0
+	while (true) {
+		const p = if (f.release) lowered(mains, f.headers.I) else ofWorld(mains, f.headers.I, round == 0 && part)
+		const ms = mains.map(m => p.module(normal(m)))
+		if (p.need != null && !sought(p, ms)) {
+			part = false
+			continue
+		}
+		const hashed = if (tests) testHashes(p, ms) else [] // before mono changes the code
+		if (clear != "") {
+			stdout.write(`${clear}compiling ${p.modules.length} modules`)
+		}
+		sigMarks(p)
+		for (const x of 0 ... p.modules.length - 1) {
+			p.modules[x].bc = if (p.modules[x].bc != "") p.modules[x].bc else write(p, x, compilerId())
+		}
+		p.marks = marksOf(p)
+		const units = keep(p, ms, f, stale, whole || f.release || round == 3)
+		if (units == null) {
+			part = false
+			continue
+		}
+		let fits = true // of a world lowered in part, the unions as they were, one of which a class may no longer fit
+		monoRead += p.modules.length
+		try {
+			mono(p, ms[0], true, if (f.release) f.tuned.small else 0)
+		} catch (e: CompileError) {
+			if (p.need == null) {
+				throw e
+			}
+			fits = false
+		}
+		if (p.need != null && (!fits || p.modules.some(x => !same(p, x)))) {
+			part = false
+			continue
+		}
+		p.derived = derived(p)
+		const more = if (p.need != null) [] else changed(p)
+		// A module kept by its bytecode alone is of the program now: its unit is to be made.
+		more.append(program(p, ms).filter(m => p.modules[m].kept && !units[m]))
+		if (more.length == 0) {
+			monoKept = p.modules.filter(m => m.kept).length
+			return [p, hashed]
+		}
+		stale.append(more.map(m => p.modules[m].path))
+		round++
+	}
+}
+
+/// Marks kept (Module.kept), its facts and uses read from the world's fold unit (Program.fold), each of p's modules
+/// but those of the paths stale of which the image holds the unit as relink names it, or the bytecode alone, and the
+/// fold unit the facts of that version; but those whose unit names a mark of p's modules' decls (Program.marks) that
+/// one of another version or a module gone defined but none of p's does; none if none, or the mark of builtin/'s
+/// signatures is another. Returns whether each is kept by its unit.
+function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool): bool[] | null {
+	const units = p.modules.map(_ => false)
+	if (decoded == null || none) {
+		return units
+	}
+	const l = decoded![1]
+	const has = (name: string) => l.holds(key(name)).includes(name)
+	try {
+		const fold = folded(p.world)
+		if (fold == null || fold![0] != marker(p.marks[1])) {
+			return if (p.need != null) null else units
+		}
+		p.fold = fold![1]
+		// Of the modules of another version, the units held and the marks their decls define now.
+		const old = gone(p, l)
+		const defined = new Set()
+		const tuned = encode(f.tuned)
+		for (const m of 0 ... p.modules.length - 1) {
+			const x = p.modules[m]
+			const spec = symbolPath(p, m)
+			const v = unitVersion(p, m, x.bc, tuned)
+			const [fast, opt] = [`${spec}^O1${v}`, `${spec}^O2${v}`]
+			const alone = has(`${x.path}^bc@${fnv(madeOf(p, m, x.bc))}`)
+			const e = p.fold.get(x.path)
+			if (e == null || e![1] != v) {
+				old.append([...l.holds(`${spec}^O1`), ...l.holds(`${spec}^O2`),
+					...l.holds(`${spec}^G`)].filter(h => h != fast && h != opt))
+				for (const h of [...p.marks[0][m], anchor(p, m)]) {
+					defined.add(marker(h))
+				}
+			} else if (!stale.includes(x.path)) {
+				// at -O1 its glue of the version the fold unit has
+				units[m] = if (f.O1 && !f.O2) alone && l.holds(`${spec}^G`).length > 0
+					else has(opt) || has(fast) && !f.O2 && !f.due.has(fast)
+				x.kept = units[m] || alone
+			}
+		}
+		for (const m of naming(p, l, old, "~", n => !defined.has(n))) {
+			p.modules[m].kept = false
+		}
+		for (const x of if (p.need == null) p.modules.filter(x => x.kept) else []) {
+			try {
+				readFacts(p, p.fold.get(x.path)![2])
+			} catch (e: ParseError) {
+				x.kept = false // its facts name a decl or module gone: made again, as a stale one is
+			}
+		}
+	} catch (e: ParseError | CompileError) {
+		if (p.need != null) {
+			return null
+		}
+		for (const x of p.modules) {
+			x.kept = false
+		}
+	}
+	for (const m of 0 ... p.modules.length - 1) {
+		units[m] = units[m] && p.modules[m].kept
+	}
+	for (const m of program(p, mains).filter(m => !units[m])) {
+		p.modules[m].kept = false
+	}
+	return units
+}
+
+/// Of p's modules mono kept as of the image, those whose unit names a mark of what mono decides that the world's marks
+/// unit defines but p's does not (Program.derived); none once it is p's (marksUnit).
+function changed(p: Program): i32[] {
+	if (decoded == null || !p.modules.some(x => x.kept)) {
+		return []
+	}
+	const l = decoded![1]
+	const held = l.holds(`bober.marks.${p.world}`)
+	if (held.includes(marksUnit(p))) {
+		return []
+	}
+	const now = new Set(p.derived)
+	return naming(p, l, held, "~~", n => !now.has(n)).filter(m => p.modules[m].kept)
+}
+
+/// The units l holds of the modules the world's fold unit holds the facts of (Program.fold) that p lacks: gone; none if
+/// p is lowered of part of its world, which lacks those it did not link.
+function gone(p: Program, l: Linker): string[] {
+	const out: string[] = []
+	if (p.need != null) {
+		return out
+	}
+	for (const e of p.fold.values().filter(e => p.module(e[0]) < 0)) {
+		for (const v of ["O1", "O2", "G"]) {
+			out.append(l.holds(`${e[0]}^${p.world}^${v}`))
+		}
+		out.append(l.holds(`${e[0]}^bc`)) // at -O1, a program's too
+	}
+	return out
+}
+
+/// The modules of p whose units l holds that name a mark starting with of that one of units defines, but those not
+/// gone. Throws if one is of a module of p's world not lowered (Program.need).
+function naming(p: Program, l: Linker, units: string[], of: string,
+	gone: (n: string) => bool): i32[] throws CompileError {
+	const out: i32[] = []
+	for (const u of units) {
+		for (const n of l.defines(u, of).filter(gone)) {
+			for (const v of l.naming(n)) {
+				const m = p.module(home(v))
+				if (m < 0 && p.need != null && p.fold.has(home(v))) {
+					throw new CompileError(`${home(v)} names ${n}`)
+				} else if (m >= 0 && !out.includes(m)) {
+					out.push(m)
+				}
+			}
+		}
+	}
+	return out
+}
+
+/// The marks of what mono decides that p's modules name (decided), which the world's marks unit defines.
+function derived(p: Program): string[] {
+	const hs: u64[] = []
+	for (const ms of if (p.need == null) p.modules.map(x => x.marks) else p.fold.values().map(e => unmarked(e[3]))) {
+		hs.append(ms)
+	}
+	sort(hs)
+	return unique(hs).map(h => decided(p, h))
+}
+
+/// The marks of what mono decides, of each 8 bytes, as relink keeps them (Program.fold); and those marks.
+function marked(hs: u64[]): string {
+	const w = new Writer()
+	for (const h of hs) {
+		w.fixed(h, 8)
+	}
+	return w.bytes
+}
+
+function unmarked(bytes: string): u64[] {
+	const hs: u64[] = []
+	for (const i of 0 ... bytes.length / 8 - 1) {
+		hs.push(u(bytes, 8 * i, 8))
+	}
+	return hs
+}
+
+/// Of p lowered of part of its world, whether module x, monomorphized again, has the facts, uses and marks the fold
+/// unit holds of it, so that what mono decided of all, which it did not decide again, is as it was; kept, whether its
+/// marks are of those.
+function same(p: Program, x: Module): bool {
+	const e = p.fold.get(x.path)
+	if (e != null && x.kept) {
+		const was = unmarked(e![3])
+		return x.marks.every(h => was.includes(h)) // of the methods of it spreads bind, those of modules not read lacking
+	}
+	if (e == null || marked(x.marks) != e![3]) {
+		return false
+	}
+	const [facts, uses] = [x.facts, x.uses]
+	const now = digest(p, x)
+	const n = p.modules.length
+	try {
+		readFacts(p, e![2]) // as sought read it, which linked the modules it names
+	} catch (e: ParseError) {
+		return false
+	}
+	const was = digest(p, x)
+	x.facts = facts
+	x.uses = uses
+	return now == was && p.modules.length == n
+}
+
+/// Of p lowered of part of its world, read from the fold unit's entries (Program.fold), the facts and uses of each
+/// module of the program of mains as it was, linking the modules they name (Program.need); false if one is not of it.
+function sought(p: Program, mains: i32[]): bool {
+	const done = new HashMap[i32, bool]()
+	const lowered = p.modules.map(x => p.module(x.path))
+	try {
+		while (true) {
+			const todo = [...lowered, ...program(p, mains)].filter(m => !done.has(m))
+			if (todo.length == 0) {
+				return true
+			}
+			for (const m of todo) {
+				done.set(m, true)
+				const e = p.fold.get(p.modules[m].path)
+				if (e == null) {
+					return false
+				}
+				readFacts(p, e![2])
+			}
+		}
+	} catch (e: ParseError) {
+		return false
+	}
+}
+
+/// Of the image as lowering read it (decoded), the world's fold unit, copied, as another build may write the image in
+/// place before relink reads it: the mark of builtin/'s signatures it was made with and its entries (Program.fold);
+/// null if none.
+function folded(world: u64): [string, HashMap[string, [string, string, string, string]]] | null throws ParseError {
+	const fold = if (decoded == null) [] else decoded![1].holds(`bober.fold.${world}`)
+	if (fold.length != 1) {
+		return null
+	}
+	const r = new Reader(decoded![1].sections("bober_fold", key(fold[0])).join("").copy())
+	const text = () => r.raw(r.uleb() as i32)
+	const mark = text()
+	const entries = new HashMap[string, [string, string, string, string]]()
+	while (r.pos < r.bytes.length) {
+		const e = [text(), text(), text(), text()]
+		entries.set(e[0], [e[0], e[1], e[2], e[3]])
+	}
+	return [mark, entries]
+}
+
+/// The mark of hash h of what mono decides (Module.marks), of p's world, as another's of the same hash is of other
+/// unions.
+function decided(p: Program, h: u64): string { return marker(combine(h, p.world), "~~") }
+
+/// The name of the world's marks unit, which defines the mark of builtin/'s signatures and the marks of what mono
+/// decides (Program.marks, derived).
+function marksUnit(p: Program): string {
+	return `bober.marks.${p.world}@${fnv(marker(p.marks[1]) + p.derived.join(""))}`
+}
+
+/// What module m's unit and its bytecode alone are made of, of bytecode bc: its header, and its Bound's src by its hash.
+function madeOf(p: Program, m: i32, bc: string): string {
+	return header(bc) + (bound.get(p.modules[m].path)?.bytes(p.modules[m].path, true) ?? "")
+}
+
+/// The version of module m's unit of bytecode bc, compiled as rest says: of its source, and the hash of what it is
+/// made of (madeOf) and rest.
+function unitVersion(p: Program, m: i32, bc: string, rest: string): string {
+	return `@${p.modules[m].source}.${fnv(madeOf(p, m, bc) + rest)}`
+}
+
+/// Of p's modules, as monomorphized, the marks of their decls, each once, which their units define, and the mark of the
+/// signatures of builtin/'s decls, whose functions emit calls unasked, which no bytecode names.
+function marksOf(p: Program): [u64[][], u64] {
+	const builtins = p.modules.map(m => builtin(m.path))
+	const defs: u64[][] = p.modules.map(_ => [] as u64[])
+	const sigs: u64[] = []
+	for (const d of 0 ... p.decls.length - 1) {
+		// Of its code too, which the unit of an instance of it names, or at -O1 the unit it is in.
+		const x = p.decls[d]
+		if (x.sig == 0) {
+			continue
+		}
+		defs[x.module].append([x.sig, x.body].filter(h => h != 0))
+		if (builtins[x.module]) {
+			sigs.push(x.sig)
+		}
+	}
+	for (const ds of defs) {
+		sort(ds) // as each program's decls are in an order of their own
+	}
+	sort(sigs)
+	return [defs.map(ds => unique(ds)), fnv(sigs.join(" "))]
+}
+
+/// Compiles the program of main into file, by default build/<name>.wasm, or .mjs if f.js, with tests
+/// build/<name>.test.wasm or .mjs, monomorphized, of builtin/'s modules those of the target (targetSource), or in the
+/// package those of lib/wasm.bobc or lib/js.bobc; returns the command that runs it.
+function toTarget(main: string, tests: bool, f: Compile,
+	file = `${dir}/${name(main)}${if (tests) ".test" else ""}${if (f.js) ".mjs" else ".wasm"}`): string[] {
+	bundleName = if (f.js) "js" else "wasm"
+	const p = lower([main], f.headers.I, [], targetSource(f.js))
+	const m = p.module(normal(main))
+	mono(p, m)
+	mkdirAll(parent(file))
+	const host = rooted(join(root, if (packaged()) "lib/host.mjs" else "builtin/wasm/host.mjs"))
+	if (f.js) {
+		js(p, m, tests, file)
+		return ["node", host, rooted(file)]
+	}
+	wasm(p, m, tests, file)
+	return ["node", "--experimental-wasm-jspi", host, rooted(file)]
+}
+
+/// The source of the module at path for WebAssembly, or JavaScript if toJs: of builtin/'s, builtin/js/'s where it has
+/// one if toJs, else builtin/wasm/'s where it has one.
+function targetSource(toJs: bool): (path: string) => string | null {
+	const dirs = if (toJs) ["builtin/js", "builtin/wasm"] else ["builtin/wasm"]
+	return (path: string) => {
+		for (const d of if (builtin(path)) dirs else []) {
+			const s = readSource(join(root, d, base(path)))
+			if (s != null) {
+				return s
+			}
+		}
+		return readSource(path)
+	}
+}
+
+/// An option given to c that its build would ignore, which is an error rather than ignored, as "-wasm ignores -O2";
+/// else null. -O1 is given where it is not its default, as CI sets it.
+export function ignored(c: Run | Test | Build): string | null {
+	const f = c.compile
+	const build = c instanceof Build
+	const ir = c instanceof Build && c.emitLLVM
+	const levels: [string, bool][] = [["-O1", f.O1 != new Compile().O1], ["-O2", f.O2]]
+	const mllvm: [string, bool] = ["-mllvm", f.mllvm.length > 0]
+	if (c instanceof Build && c.args.length == 0) {
+		return first("build of the package",
+			[["-o", c.o != ""], ["-emit-llvm", ir], ["-wasm", f.wasm], ["-js", f.js], ["-release", f.release],
+				["-baseline", f.baseline]])
+	}
+	if (f.wasm || f.js) {
+		return first(if (f.js) "-js" else "-wasm",
+			[["-wasm", f.js && f.wasm], ["-release", f.release], ["-baseline", f.baseline], ["-emit-llvm", ir],
+				...levels, mllvm])
+	}
+	const llvm = f.release || ir || !build
+	return first(if (build) "build" else "-release", if (build || f.release) levels else [])
+		?? first("-emit-llvm", [["-release", ir && f.release]])
+		?? first("a build but -release or -emit-llvm", [["-baseline", f.baseline && !f.release && !ir]])
+		?? first("a build by TPDE alone", [["-mllvm", mllvm[1] && !llvm]])
+}
+
+/// That by ignores the first of options given, else null.
+function first(by: string, options: [string, bool][]): string | null {
+	const o = options.find(o => o[1])
+	return if (o == null) null else `${by} ignores ${o![0]}`
+}
+
+/// The build command on no file: links the modules of home and below, but those of build/, hidden directories, builtin/
+/// and other packages, into the image, with their tests' network, exporting their entries; so that run and test of one
+/// there link little.
+function buildPackage(f: Compile) {
+	if (here == null) {
+		throw new CompileError("no bober.pkg here or above")
+	}
+	const mains = sources(".")
+	if (mains.length > 0) {
+		programs(mains, true, f, false)(mains[0])
+	}
+}
+
+/// The files the program of main is monomorphized with, which make it the same in each: those buildPackage links of
+/// main's package, if main is one, else main alone.
+function world(main: string): string[] {
+	const d = nearest(main)
+	if (d == null) {
+		return [main]
+	}
+	const dirs = split(rel(d, main)!, "/")
+	dirs.pop()
+	const all = if (dirs.some(unlisted)) [] else sources(d)
+	return if (all.includes(normal(main))) all else [main]
+}
+
+/// The Program of mains lowered with the files of the first's world, or of mains alone where another of those does not
+/// compile, as one being edited; of the hash of where its world is (Program.world), which the symbols of its units are
+/// named by, as a world's are of its unions: its package's home, else the first of mains, a world of its own.
+function ofWorld(mains: string[], includes: string[], partial = false): Program {
+	const w = world(mains[0])
+	try {
+		const world = fnv(if (w.length > 1) nearest(w[0])! else w[0])
+		const p = lowered(w, includes, if (partial && w.length > 1) partly(w, mains, world) else _ => null, within)
+		p.world = world
+		return p
+	} catch (e: CompileError) {
+		const p = lowered(mains, includes)
+		p.world = fnv(mains[0])
+		return p
+	}
+}
+
+/// Of world w, that of hash world, what lower lowers for mains, the rest linked as asked (Program.need): mains,
+/// builtin/'s, and those of the world's fold unit (folded) of a source other than the Lift's cache holds (Lift.heads)
+/// but the bundle's, with the fold unit's entries the Program's (Program.fold); null, all, if one of w is not of the
+/// fold unit, or one of it of another source is neither.
+function partly(w: string[], mains: string[], world: u64): (lift: Lift) => string[] | null {
+	return lift => {
+		try {
+			const fold = folded(world)
+			const ws = new HashMap[string, bool]()
+			for (const x of w) {
+				ws.set(normal(x), true)
+			}
+			if (fold == null || w.some(x => !fold![1].has(normal(x)))) {
+				return null
+			}
+			const paths = fold![1].values().map(e => e[0])
+			const fresh = paths.filter(x => !lift.heads.has(x) && !lift.bundle.has(x))
+			if (fresh.some(x => endsWith(x, ".bob") && !ws.has(x) && !builtin(x))) {
+				return null
+			}
+			lift.prog.fold = fold![1]
+			return [...mains, ...fresh.filter(x => endsWith(x, ".bob")), ...paths.filter(builtin)]
+		} catch (e: ParseError) {
+			return null
+		}
+	}
+}
+
+/// Of the Lift of part of a world (partly), whether each module lowered anew but builtin/'s has the classes (shapes)
+/// its fold unit's entry has, which mono marks: else one may newly fit an interface the code of others converts into,
+/// which mono of part of a world does not decide again (src/mono.bob's settle).
+function within(lift: Lift): bool {
+	const p = lift.prog
+	sigMarks(p)
+	const shape = shapes(p)
+	return p.modules.filter(x => x.bc == "" && x.source != 0 && !builtin(x.path)).every(x => {
+		const e = p.fold.get(x.path)
+		return e == null || unmarked(e![3]).includes(shape[p.module(x.path)])
+	})
+}
+
+/// The modules the program of p's modules mains links: mains, builtin/'s, and the deps and uses of each.
+function program(p: Program, mains: i32[]): i32[] {
+	const ms = [...mains]
+	for (const m of 0 ... p.modules.length - 1) {
+		if (builtin(p.modules[m].path) && !ms.includes(m)) {
+			ms.push(m)
+		}
+	}
+	let i = 0
+	while (i < ms.length) {
+		const m = p.modules[ms[i]]
+		i++
+		for (const d of [...m.deps, ...m.uses]) {
+			if (!ms.includes(d)) {
+				ms.push(d)
+			}
+		}
+	}
+	return ms
+}
+
+/// The .bob files of d and below that buildPackage links, by name.
+function sources(d: string): string[] {
+	const files: string[] = []
+	const es = readDir(d)
+	sortBy(es, (a, b) => a.name < b.name)
+	for (const e of es) {
+		const p = join(d, e.name)
+		if (!e.isDirectory) {
+			if (endsWith(e.name, ".bob") && !builtin(p)) {
+				files.push(p)
+			}
+		} else if (!unlisted(e.name) && !exists(join(p, "bober.pkg"))) {
+			files.push(...sources(p))
+		}
+	}
+	return files
+}
+
+/// Whether sources leaves out the directory of name: build/ and hidden ones.
+function unlisted(name: string): bool { return name == "build" || startsWith(name, ".") }
+
+/// The .bob files that check and format take of args, files and directories, a directory's its sources; of none, those
+/// where bober was started.
+function sourcesOf(args: string[]): string[] {
+	const files: string[] = []
+	for (const a of (if (args.length == 0) ["."] else args).map(given)) {
+		files.push(...if (exists(a) && stat(a).isDirectory) sources(a) else [a])
+	}
+	return files
+}
+
+/// The build command on a file: compiles the module of path alone into the object out, to inspect, monomorphized as
+/// for its unit (image), without what a whole program's emission learns (learn): by TPDE, or if release by LLVM at -O2
+/// with its bytecode as lowered (src/bc/file.bob), which has its generics, in section bober_bc; or if ir,
+/// LLVM's module of it, as LLVM gets it, unoptimized, as text.
+function inspect(path: string, out: string, f: Compile, ir: bool) {
+	const p = lowered([path], f.headers.I)
+	const m = p.module(normal(path))
+	const bc = write(p, m, compilerId())
+	mono(p, m, true, if (f.release) f.tuned.small else 0)
+	const o = { main: -1, tests: false, tune: f.tuned }
+	if (!f.release && !ir) {
+		const b = new Tpde(path)
+		emit(p, m, b, o)
+		b.emit(out, false)
+		return
+	}
+	const b = new LLVM(path, 2, !f.baseline)
+	b.data(bc, "bober_bc")
+	emit(p, m, b, o)
+	b.verify()
+	if (ir) {
+		save(out, b.text())
+	} else {
+		b.emit(out, false)
+	}
+}
+
+/// The target the unit in file was lowered for, or bober's if it is not one of this bober's, as compileUnit then says.
+function loweredFor(file: string): string {
+	try {
+		const read = readUnit(readFile(file), compilerId())
+		return if (read == null) cross else read![2]
+	} catch (e: IoError | ParseError) {
+		return cross
+	}
+}
+
+/// The object LLVM makes at -O2 of the module of unit, as writeUnit writes it, of the heuristics tuned, for the target
+/// (src/target.bob): another than the unit was lowered for only if it names no C (namesC).
+export function compileUnit(unit: string, tuned = new Tune()): string {
+	try {
+		const read = readUnit(unit, compilerId())
+		if (read == null) {
+			throw new CompileError("a unit of another bober")
+		}
+		const [p, m, lowered] = read!
+		const target = `${arch}-${os}`
+		if (lowered != target && namesC(p)) {
+			throw new CompileError(`a unit that names C compiles only for ${lowered}, which it was lowered for,`
+				+ ` not ${target}`)
+		}
+		const b = new LLVM(p.modules[m].path)
+		emit(p, m, b, { main: -1, tests: false, tune: tuned })
+		b.verify()
+		const object = b.object()
+		b.dispose()
+		return object
+	} catch (e: ParseError) {
+		throw new CompileError("a malformed unit")
+	}
+}
+
+/// Program p of mains, lowered after the CMake projects of main's package are built, but the modules linked from the
+/// bytecode build/image.so holds, of the Bound each holds if any (unit), of files hashed as build/hashes keeps them
+/// (hashing), with the build directory made; its linker kept for relink.
+function lowered(mains: string[], includes: string[], pick: (lift: Lift) => string[] | null = _ => null,
+	holds: (lift: Lift) => bool = _ => true): Program {
+	const h = nearest(mains[0])
+	if (h != null && !cmaked.includes(h)) {
+		cmake(h)
+		cmaked.push(h)
+	}
+	const image = `${dir}/image.so`
+	// Mapped of one descriptor, lest another build replace it, and read shared while lowering, lest one write it in
+	// place, which it may once this is done: what is taken of it, copied, a module's bytecode once linked (Lift.module);
+	// the mapping, by relink only while the file has the same stamp.
+	const f = if (exists(image)) open(image) else null
+	f?.lock(true, true)
+	try {
+		const kept = if (f == null) null else new Bytes(f.map())
+		const l = new Linker(machine, format, kept)
+		Bound.keep(l.sections("bober_bind"))
+		decoded = if (kept == null) null else [stamp(kept, format.headers), l, kept]
+		mkdirAll(dir)
+		return hashing(`${dir}/hashes`,
+			() => lower(mains, includes, l.sections("bober_bc"), readSource, hashed, pick, holds))
+	} finally {
+		f?.close()
+	}
+}
+
+/// The packages whose CMake projects lowered built, once in a process, as a test's builds or bober test's are many.
+let cmaked: string[] = []
+/// Where a bober not packaged keeps its run time's objects and launcher, which depend on its root only: its own build
+/// directory, for the target, which all packages' builds share.
+export let shared = join(root, "build", cross)
+
+/// Whether bober runs from its package, whose lib/ has the run time, the C of the bundle's modules and the launcher,
+/// compiled by pack.
+function packaged(): bool { return exists(join(root, "lib/std.bobc")) }
+
+/// What p links besides its modules ms, compiled where not yet: the C of these (cObjects), and the run time, with
+/// tests their network; and whether one is C++.
+function linked(p: Program, ms: i32[], tests: bool, includes: string[]): [string[], bool] {
+	const [cs, cxx] = cObjects(p, ms, includes)
+	return [[...cs, ...(if (packaged()) glob(join(root, "lib/*.[ao]")) else runtime(shared)),
+		...(if (!tests) [] else if (packaged()) glob(join(root, "lib/net/*.o")) else network(shared))], cxx]
+}
+
+/// Of build/image.so as lowered read it, the stamp, its linker and bytes; each store of it has a new random stamp, so
+/// a file of the same stamp is the one decoded, which relink then continues.
+let decoded: [u64, Linker, Bytes] | null = null
+/// The Program relink last linked, the stamp of the image it left, and the program's version: a file of that stamp
+/// holds all of it, which linking it again only pins.
+let done: [Program, u64, u64] | null = null
+/// Of the program's modules each relink linked, how many it kept the code of and how many it compiled.
+let compiles = [0, 0]
+
+/// Links p's modules, each compiled as o says, the objects and archives files, if cxx the sysroot's libc++,
+/// and the C library's libunwind and compiler builtins into build/image.so, the one image of all that is built there,
+/// which loads the C library, on macOS the system's with those and libc++ in it, and exports the entries of p's modules
+/// mains. The image is kept (src/link/link.bob), and a build links only what it does not hold: each object is named
+/// by what it is made of, `<what>@<version>`, a module by its bytecode, which has the ABIs of the modules it imports,
+/// and its Bound, `<path>^<world>^O1@`, by its bytecode as monomorphized too, what it instances its local copies, so
+/// that programs share it, -tune specs of those per module; a file, and an archive, which is linked for good, by its
+/// size and when it was written.
+/// A module is compiled by TPDE, or by LLVM as `<path>^<world>^O2@` of the same version, which any build
+/// keeps, at -O2, and with no level given where the image holds TPDE's, a build finding it unchanged: a module's unit
+/// is swapped (Linker.add), so that a swap of it sets no call of another anew, but builtin/'s, which changes only
+/// with bober, and whose calls are the hottest. A release
+/// build's is the object LLVM makes of it, `<path>^R@`, held as it is for executable, not linked, nor any file:
+/// compiled as its program whole learns (learn), on x86-64 for x86-64-v2 unless baseline, and against builtin/ as it
+/// is, its version of those too. An image that holds all and exports the entries is left as it is. Where the image
+/// cannot take the link, or an archive it holds changed, all is linked anew, fresh. The image is written in place where
+/// no other process has it, else under a name of its own, then renamed, as a running program may have the old one
+/// mapped, or another build be reading it.
+/// Of p's modules, those of the program of mains are linked (program); another is held as its bytecode alone,
+/// `<path>^bc@<version>`, that no build checks it again.
+/// Returns its path, or if pin that of a link to it of this process's, which the launcher removes, by which what the
+/// process runs loads this build's image though another build replaces it; and the version of p's program, the hash of
+/// the names of what it is linked from, TPDE's for LLVM's.
+function image(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool, o: Options, c = new Compile(),
+	fresh = false): [string, u64] {
+	const out = `${dir}/image.so`
+	// What a process gone left, a copy <out>.<pid> or a pin <out>.<pid>.<n>.run, which keeps the image from being
+	// written in place, is removed, unless another build was first; another name is of pid 0, kept.
+	for (const f of glob(`${out}.*`)) {
+		const pid = base(f).slice(base(out).length + 1, base(f).length)
+		if (kill(atoi(pid), 0) != 0) {
+			unlink(f)
+		}
+	}
+	// The image continued, which is mapped and written of one descriptor, lest another build replace it in between:
+	// in place if this build has it alone, which no run maps or is about to, by a pin, nor another build reads, but on
+	// macOS, whose kernel kills who maps a signed file changed in place; else a copy, the image shared meanwhile.
+	const old = if (fresh || !exists(out)) null else open(out, "r+")
+	try {
+		const alone = !mac && old != null && old.lock(false, false) && glob(`${out}.*.run`).length == 0
+		if (old != null && !alone) {
+			old.lock(true, true)
+		}
+		return relink(p, mains, files, cxx, pin, o, c, out, old, alone)
+	} finally {
+		old?.close()
+		reconcileLater()
+	}
+}
+
+/// The image out, which image links of old, the image continued if not null, written in place if alone.
+function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool, o: Options, c: Compile, out: string,
+	old: File | null, alone: bool): [string, u64] {
+	const lib = `${sysroot}/usr/lib`
+	const d = decoded
+	decoded = null
+	const mapped = new Bytes(if (old != null) old.map() else "")
+	let left = if (old != null) stamp(mapped, format.headers) else 0 as u64 // the stamp of the image as this leaves it
+	const tmp = `${out}.${getpid()}`
+	if (old != null && done != null && done![0] == p && done![1] == left) {
+		return [if (pin) pinned(out, tmp) else out, done![2]]
+	}
+	const unchanged = old != null && d != null && left == d[0]
+	const kept = if (unchanged) d![2] else mapped
+	const l = if (unchanged) d![1] else new Linker(machine, format, kept)
+	// The image's objects by the path they are of (home), of which evict looks for those of other worlds, once it does.
+	const held = new HashMap[string, string[]]()
+	const of = (name: string) => {
+		for (const h of if (held.size == 0) l.objects() else []) {
+			if (!held.has(home(h))) {
+				held.set(home(h), [])
+			}
+			held.get(home(h))!.push(h)
+		}
+		return held.get(home(name)) ?? []
+	}
+	const has = (name: string) => l.holds(key(name)).includes(name)
+	// Whether the image lacks the object name; the others of keys, by default another version of it, are unlinked.
+	const lacks = (name: string, keys = [key(name)]) => {
+		for (const k of keys) {
+			for (const h of l.holds(k).filter(h => h != name)) {
+				l.remove(h)
+			}
+		}
+		return !has(name)
+	}
+	// Of the other monomorphizations of the module at path than spec, the units of the oldest past -tune specs, unlinked.
+	const evict = (path: string, spec: string) => {
+		const others: string[] = []
+		for (const h of of(`${path}^`)) {
+			const at = [indexOf(h, "^", path.length + 1), indexOf(h, ":", path.length + 1)].filter(i => i > 0)
+			const other = h.slice(0, if (at.length == 0) 0 else min(at[0], at[at.length - 1]))
+			if (startsWith(h, `${path}^`) && other.length > path.length && other != spec && !others.includes(other)) {
+				others.push(other)
+			}
+		}
+		for (const i of 0 ... others.length - c.tuned.specs) {
+			lacks("", [`${others[i]}^O1`, `${others[i]}^O2`, `${others[i]}^G`])
+		}
+	}
+	const compiler = compilerId()
+	// Of each module's unit, <path>^<world>^O1@<source>.<version>, which names LLVM's of its code too,
+	// <path>^<world>^O2@...; and the unit the program is linked from.
+	const ms = program(p, mains)
+	// It is compiled as tuned; a release build's, <path>^R@..., as its program whole learns, as LLVM is
+	// told, and against builtin/ as it is: of those too.
+	const facts = if (c.release) learn(p, o, m => new LLVM(p.modules[m].path)) else new Facts()
+	const learned = encode(c.tuned)
+		+ (if (c.release) `${facts.names}${c.baseline}${c.mllvm}${ms.filter(m => builtin(p.modules[m].path)).map(m => abi(p, m))}`
+			else "")
+	const parts: string[] = []
+	const bodies = new Bodies(p)
+	const fine = c.O1 && !c.O2 && !c.release
+	// At -O1, the program's module whose glue or unit apart u is, if any.
+	const apartOf = (u: string) => {
+		const m = p.module(home(u))
+		const spec = if (m >= 0) symbolPath(p, m) else ""
+		return if (fine && ms.includes(m) && (startsWith(u, `${spec}:`) || key(u) == `${spec}^G`)) m else -1
+	}
+	// The marks of each module's decls, which its unit defines; and of the signatures of builtin/'s
+	// decls, whose functions emit calls unasked, which no bytecode names, and of what mono decides (derived), which a
+	// unit of the world's defines (marksUnit), which each program of it shares. Another, the fold unit, holds after
+	// that one each module's path, its unit's version, its facts and marks (Program.fold), and the units of modules gone
+	// are unlinked; of a world lowered in part, the others' as they were.
+	const [defs, lang] = p.marks
+	const now = p.derived
+	if (!c.release) {
+		const w = new Writer()
+		const text = (bytes: string) => {
+			w.uleb(bytes.length as u64)
+			w.raw(bytes)
+		}
+		text(marker(lang))
+		const order = p.modules.map(x => x.path)
+		order.append(p.fold.values().map(e => e[0]).filter(path => p.need != null && p.module(path) < 0))
+		sort(order)
+		for (const path of order) {
+			const m = p.module(path)
+			const e = if (m < 0 || p.modules[m].kept) p.fold.get(path)!
+				else [path, unitVersion(p, m, p.modules[m].bc, learned), writeFacts(p, m), marked(p.modules[m].marks)]
+			for (const bytes of e) {
+				text(bytes)
+			}
+		}
+		const fold = `bober.fold.${p.world}@${fnv(w.bytes)}`
+		const marks = marksUnit(p)
+		parts.append([fold, marks])
+		if (lacks(fold)) {
+			l.add(cached(new Object(fold, machine.arch), "", "", w.bytes))
+		}
+		if (lacks(marks)) {
+			const x = new Object(marks, machine.arch)
+			x.sections.push(new Section(".rodata", Const))
+			x.symbols.append([marker(lang), ...now].map(n => new Symbol(n, Weak, x.sections.length - 1)))
+			l.add(x)
+		}
+		for (const h of gone(p, l)) {
+			l.remove(h)
+		}
+	}
+	// The files linked first, as an archive the continued image did not look in has it linked anew.
+	const cxxs: string[] = if (cxx) [`${lib}/libc++.a`, `${lib}/libc++abi.a`] else []
+	const archives: string[] = []
+	for (const f of if (c.release) []
+		else [...files, ...(if (mac) [] else [...cxxs, `${lib}/libunwind.a`, `${lib}/libclang_rt.builtins.a`])]) {
+		// An object's unit, as one that stands for an archive, is named by its file's time and size.
+		const info = stat(f)
+		const name = `${f}@${info.modified}.${info.size}`
+		parts.push(name)
+		if (!endsWith(f, ".a")) {
+			if (lacks(name)) {
+				l.add(format.read(name, readFile(f)))
+			}
+			continue
+		}
+		// An object stands for the archive, whose members are linked as what they define is named.
+		if (!has(name)) {
+			if (old != null) {
+				return image(p, mains, files, cxx, pin, o, c, true) // the continued image did not look in it
+			}
+			l.add(new Object(name, machine.arch))
+		}
+		archives.push(f)
+	}
+	// Of each unit of the program by name, its module, TPDE's name of it and LLVM's and its bytecode; and those to make.
+	const units = new HashMap[string, [i32, string, string, string]]()
+	const made: string[] = []
+	for (const m of 0 ... p.modules.length - 1) {
+		const path = p.modules[m].path
+		const bc = if (p.modules[m].bc != "") p.modules[m].bc else write(p, m, compiler)
+		// Not the program's, or at -O1: what a build links it from alone, <path>^bc@<version>, rather than check it
+		// again.
+		const name = `${path}^bc@${fnv(madeOf(p, m, bc))}`
+		if ((fine || !ms.includes(m)) && lacks(name)) {
+			l.add(cached(new Object(name, machine.arch), bc, bound.get(path)?.bytes(path) ?? "", ""))
+		}
+		if (!ms.includes(m)) {
+			continue
+		}
+		// The marks of what of others it is made of and of what mono decides (Module.marks), which its unit names, keep
+		// it while they are. A release build's, which names none, is of its code as mono made it and what it
+		// names.
+		const own = if (c.release) `${signatures(p, m, bodies)[0]}` else ""
+		const version = unitVersion(p, m, bc, `${own}${learned}${facts.nounwind.get(m) ?? ""}`)
+		const spec = symbolPath(p, m)
+		const [fast, opt] = [`${spec}^O1${version}`, if (c.release) `${path}^R${version}` else `${spec}^O2${version}`]
+		if (fine) {
+			// At -O1, its glue and units apart (apart), not the others of its spec, which evicts another's if new to
+			// the image.
+			const keys = [`${spec}^G`, `${spec}^O1`, `${spec}^O2`]
+			if (keys.every(k => l.holds(k).length == 0)) {
+				evict(path, spec)
+			}
+			lacks("", keys.slice(1, 3))
+			if (p.modules[m].kept && l.holds(keys[0]).length == 0) {
+				throw new Unkept(`the image lacks ${keys[0]}`) // which only a module not kept makes
+			}
+			parts.push(name)
+			continue
+		}
+		parts.push(fast)
+		const wanted = if (c.release || c.O2 || has(opt)) opt else fast
+		// The others of either backend and the glue at -O1, which define the same symbols.
+		if (lacks(wanted, if (c.release) [`${path}^R`] else [`${spec}^O1`, `${spec}^O2`, `${spec}^G`])) {
+			if (!c.release) {
+				evict(path, spec)
+			}
+			made.push(wanted)
+		}
+		units.set(wanted, [m, fast, opt, bc])
+	}
+	// A unit held that names a mark the units unlinked defined but none of the program's does is made anew, as what of
+	// another it is made of changed, if the program's, TPDE's unless -O2, as after an edit; else unlinked. Then, with no
+	// level given, TPDE's of a command before, which this one finds unchanged, are due, for reconcile to make LLVM's of:
+	// the world's due unit, bober.due.<world>@<hash>, names them, kept while it names all.
+	if (!c.release) {
+		try {
+			const unlinked = l.defined("~") // at -O1 mostly none, and then no mark of the program's is made
+			const defined = new Set(if (unlinked.length == 0) [] else [marker(lang), ...now])
+			for (const m of if (unlinked.length == 0) [] else ms) {
+				for (const h of if (fine) [...defs[m], anchor(p, m)] else defs[m]) {
+					defined.add(marker(h))
+				}
+			}
+			for (const n of unlinked.filter(n => !defined.has(n))) {
+				for (const u of l.naming(n)) {
+					l.remove(u)
+					if (apartOf(u) >= 0 && p.modules[apartOf(u)].kept) {
+						throw new Unkept(`the image lacks ${u}`) // which only a module not kept makes
+					}
+					if (units.has(u)) {
+						const again = if (c.O2) u else units.get(u)![1]
+						units.set(again, units.get(u)!)
+						made.push(again)
+					}
+				}
+			}
+			const due = new Due()
+			due.mains = mains.map(m => p.modules[m].path)
+			due.I = c.headers.I
+			due.tune = c.tune
+			due.units = parts.filter(u => units.has(u) && !c.O1 && has(u) && !c.compiled.has(u))
+			const k = `bober.due.${p.world}`
+			const known = (d: Due) => encode([d.mains, d.I, d.tune]) == encode([due.mains, due.I, due.tune])
+				&& due.units.every(u => d.units.includes(u))
+			if (due.units.length > 0 && !noted(l, k).some(known)) {
+				const bytes = encode(due)
+				lacks(`${k}@${fnv(bytes)}`)
+				l.add(cached(new Object(`${k}@${fnv(bytes)}`, machine.arch), "", "", bytes))
+			}
+			reconciling = reconciling || due.units.length > 0
+		} catch (e: CompileError) {
+			return image(p, mains, files, cxx, pin, o, c, true) // the continued image is broken
+		}
+	}
+	const lacking = made.find(u => p.modules[units.get(u)![0]].kept)
+	if (lacking != null) {
+		throw new Unkept(`the image lacks ${lacking}`)
+	}
+	for (const m of if (fine) ms.filter(m => !p.modules[m].kept) else []) {
+		if (clear != "") {
+			stdout.write(`${clear}[${m + 1}/${p.modules.length}] compiling ${split(p.modules[m].path, ": ")[0]}`)
+		}
+		const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
+		const now = new Set()
+		for (const x of apart(p, m, o, c, defs[m], marks, bodies, u => {
+			now.add(u)
+			return lacks(u)
+		})) {
+			l.add(x)
+			c.compiled.set(x.name, true)
+		}
+		// Its units held that it has no more, as of a copy it no longer makes, unlinked.
+		for (const u of l.naming(marker(anchor(p, m))).filter(u => !now.has(u))) {
+			l.remove(u)
+		}
+	}
+	for (const u of if (fine) [] else made) {
+		const [m, _, opt, bc] = units.get(u)!
+		const b = bound.get(p.modules[m].path)?.bytes(p.modules[m].path) ?? ""
+		if (clear != "") {
+			stdout.write(`${clear}[${m + 1}/${p.modules.length}] compiling ${split(p.modules[m].path, ": ")[0]}`)
+		}
+		const marks = if (c.release) [[], []] as [string[], string[]] else unitMarks(p, m, bodies)
+		l.add(unit(p, m, u, o, bc, b, u == opt, c, facts, marks), false, !builtin(p.modules[m].path))
+		c.compiled.set(u, true)
+	}
+	// One held that names what none defines would be unlinked: the image is linked anew; at -O1 one apart of a module
+	// kept is made anew.
+	l.supply((names, gone) => {
+		const u = gone.find(u => units.has(u))
+		if (u != null) {
+			throw new CompileError(`${u} names what none defines`)
+		}
+		const v = gone.find(u => apartOf(u) >= 0 && p.modules[apartOf(u)].kept)
+		if (v != null) {
+			throw new Unkept(`the image lacks ${v}`)
+		}
+	})
+	libraries(l)
+	for (const m of if (c.release) [] else mains) {
+		l.export(entry(p, m, false))
+		l.export(entry(p, m, true))
+	}
+	const changed = l.changed()
+	let at = out // where the image is written
+	if (changed) {
+		lazy(l, archives)
+		try {
+			const w = written(l, kept, old, alone, out, tmp)
+			at = w[0]
+			left = w[1]
+		} catch (e: Stale) {
+			return image(p, mains, files, cxx, pin, o, c, true)
+		}
+	}
+	const own = if (pin) pinned(at, tmp) else out
+	if (at != out) {
+		rename(tmp, out)
+	}
+	const anew = if (fine) ms.filter(m => !p.modules[m].kept).length else made.length
+	compiles[0] += ms.length - anew
+	compiles[1] += anew
+	sortBy(parts, (a, b) => a < b) // as a set, p's modules being in the order they were lowered in, another build's other
+	done = [p, left, fnv(parts.join(" "))]
+	return [own, done![2]]
+}
+
+/// Of the image, the units due, which a build found unchanged (relink), and the program they are of.
+class Due {
+	/// Its mains, -I and -tune, which reconcile builds.
+	mains: string[] = []
+	I: string[] = []
+	tune: string[] = []
+	units: string[] = []
+}
+
+/// Whether a build left units due (relink), which reconcile is to compile; and whether a build may start it, as main
+/// lets the first one (reconcileLater), not a test's.
+let reconciling = false
+let reconciles = false
+
+/// What the world's due unit of key k, as l holds it, notes.
+function noted(l: Linker, k: string): Due[] {
+	try {
+		return l.sections("bober_fold", k).map(s => decodeJson[Due](s.copy())) // not the image's, which may be written
+	} catch (e: ParseError) {
+		return []
+	}
+}
+
+/// Starts bober reconcile, if a build left units due and may start it, once, as soon as the image is written, that it
+/// compiles them while a program run runs: detached, its output to build/reconcile.log, unless another runs, or this
+/// bober is not its executable but an image's program.
+function reconcileLater() {
+	if (!reconciling || !reconciles) {
+		return
+	}
+	reconciles = false
+	try {
+		const lock = open(`${dir}/image.reconcile`, "w")
+		const free = lock.lock(false, false)
+		lock.close()
+		if (free && compilerIdOf(process.executable()) == compilerId()) {
+			process.daemon([process.executable(), "reconcile"], `${dir}/reconcile.log`)
+		}
+	} catch (e: IoError) {} // a later build's then
+}
+
+/// Has LLVM compile the modules of the units due in the image, one at a time and at once, unless
+/// another does, under build/image.reconcile, till none is left but those found stale, or the image is of another
+/// compiler, which has replaced this. Of each program they are of, lowered and monomorphized as programs does, the
+/// modules of those not kept, each is compiled of its unit alone (compileUnit) without the image locked, then all
+/// swapped in for TPDE's at once (swap).
+export function reconcile() {
+	if (!exists(`${dir}/image.so`)) {
+		return
+	}
+	const lock = open(`${dir}/image.reconcile`, "w")
+	try {
+		if (!lock.lock(false, false)) {
+			return
+		}
+		const tried = new Set()
+		while (true) {
+			const due = dues().find(d => d.units.some(u => !tried.has(u)))
+			if (due == null) {
+				return
+			}
+			const f = new Compile()
+			f.headers.I = due!.I
+			f.tuned = optarg.decode[Tune](due!.tune.map(t => `--${t}`))
+			for (const u of due!.units) {
+				tried.add(u)
+				f.due.set(u, true)
+			}
+			const p = monomorphized(due!.mains, false, f, false)[0]
+			const o = { main: -1, tests: false, tune: f.tuned }
+			const bodies = new Bodies(p)
+			const xs: [string, Object, bool][] = []
+			for (const m of program(p, due!.mains.map(m => p.module(m)))) {
+				const [path, bc] = [p.modules[m].path, p.modules[m].bc]
+				const [spec, v] = [symbolPath(p, m), unitVersion(p, m, bc, encode(f.tuned))]
+				if (!f.due.has(`${spec}^O1${v}`)) {
+					continue
+				}
+				if (stored() != compilerId()) {
+					return
+				}
+				const made = compileUnit(writeUnit(p, m, compilerId()), f.tuned)
+				const x = unit(p, m, `${spec}^O2${v}`, o, bc, bound.get(path)?.bytes(path) ?? "", true, f, new Facts(),
+					unitMarks(p, m, bodies), made)
+				xs.push([`${spec}^O1${v}`, x, !builtin(path)])
+			}
+			if (xs.length > 0 && !swap(xs)) {
+				return
+			}
+		}
+	} finally {
+		lock.close()
+	}
+}
+
+/// Of the image, if of this compiler, what each world's due unit notes, of the units it still holds.
+function dues(): Due[] {
+	const f = open(`${dir}/image.so`)
+	try {
+		f.lock(true, true)
+		const kept = new Bytes(f.map())
+		if (storer(kept, format.headers) != compilerId()) {
+			return []
+		}
+		const l = new Linker(machine, format, kept)
+		const all: Due[] = []
+		for (const name of l.objects().filter(o => startsWith(o, "bober.due."))) {
+			for (const d of noted(l, key(name))) {
+				d.units = d.units.filter(u => l.holds(key(u)).includes(u))
+				all.push(d)
+			}
+		}
+		return all
+	} finally {
+		f.close()
+	}
+}
+
+/// The id of the compiler that stored the image last (stamped).
+function stored(): u64 {
+	const f = open(`${dir}/image.so`)
+	try {
+		return storer(new Bytes(f.map()), format.headers)
+	} finally {
+		f.close()
+	}
+}
+
+/// Swaps in the image each x, LLVM's unit made of u (reconcile), for u, as image would, if swapped one a swap of sets
+/// no fixup of other units; of those an edit replaced u of, none. If they do not link together, as one names what an
+/// edit since left undefined, each alone, dropped if it cannot. False, and nothing, if the image is of another compiler.
+function swap(xs: [string, Object, bool][]): bool {
+	try {
+		return swapAll(xs)
+	} catch (e: Stale | CompileError) {
+		return xs.length == 1 || xs.every(x => swap([x]))
+	}
+}
+
+/// What swap does of xs together: by a copy, never in place, which would tear what a build reads of the image unlocked
+/// (keep, folded), with the image locked alone, lest it replace a copy a build writes meanwhile.
+function swapAll(xs: [string, Object, bool][]): bool {
+	const out = `${dir}/image.so`
+	const old = open(out)
+	try {
+		old.lock(false, true)
+		const kept = new Bytes(old.map())
+		if (storer(kept, format.headers) != compilerId()) {
+			return false
+		}
+		const l = new Linker(machine, format, kept)
+		const held = xs.filter(x => l.holds(key(x[0])).includes(x[0]))
+		if (held.length == 0) {
+			return true
+		}
+		for (const [u, x, swapped] of held) {
+			l.remove(u)
+			l.add(x, false, swapped)
+		}
+		libraries(l)
+		lazy(l, l.objects().map(key).filter(f => endsWith(f, ".a"))) // as the image looked in
+		l.supply((names, gone) => {
+			if (gone.length > 0) {
+				throw new CompileError(`${gone[0]} names what none defines`)
+			}
+		})
+		const tmp = `${out}.${getpid()}`
+		written(l, kept, old, false, out, tmp)
+		rename(tmp, out)
+		return true
+	} finally {
+		old.close()
+	}
+}
+
+/// The marks module m's unit defines, of its decls, and names, of what of others its code is made of (unit).
+function unitMarks(p: Program, m: i32, bodies: Bodies): [string[], string[]] {
+	const [defs, lang] = p.marks
+	return [defs[m].map(h => marker(h)),
+		[...[...signatures(p, m, bodies)[1], lang].map(h => marker(h)), ...p.modules[m].marks.map(h => decided(p, h))]]
+}
+
+/// Has the image l links be loaded with each library, as the loader finds it, of the file that has its exports: on macOS
+/// a text stub of the SDK's, named by its install name; of C, C++ and what lldb needs, loaded if the image binds in it.
+function libraries(l: Linker) {
+	const dylibs = ["libSystem.B", "libc++.1", "libc++abi", "libobjc.A", "libcompression"]
+	const frameworks = ["CoreFoundation", "Foundation", "CoreServices", "Security"]
+	for (const f of if (mac) [...dylibs.map(n => `usr/lib/${n}.tbd`),
+		...frameworks.map(f => `System/Library/Frameworks/${f}.framework/${f}.tbd`)] else ["usr/lib/libc.so"]) {
+		const bytes = mapFile(`${sysroot}/${f}`)
+		const at = indexOf(bytes, "install-name:") + 13
+		const name = if (mac) replace(trim(bytes.slice(at, indexOf(bytes, "\n", at))), "'", "") else "libc.so"
+		l.library(name, format.exports(`${sysroot}/${f}`, bytes))
+	}
+}
+
+/// Has l link the members of the archives that define what it names, listed once a name is looked for in them that
+/// the image did not look for.
+function lazy(l: Linker, archives: string[]) {
+	l.lazily(() => {
+		const all: [string[], () => Object throws CompileError][] = []
+		for (const f of archives) {
+			for (const [member, b, names] of members(f, mapFile(f))) {
+				all.push([if (mac) names.map(named) else names, () => format.read(member, b)])
+			}
+		}
+		return all
+	})
+}
+
+/// The image out of what l links, kept of old's bytes kept, stored stamped: written in place if alone and l continued
+/// it, else to tmp. Returns where, and its stamp.
+function written(l: Linker, kept: Bytes, old: File | null, alone: bool, out: string, tmp: string): [string, u64] {
+	const linked = l.link()
+	stamped(linked.bytes, format.headers, compilerId())
+	format.write(linked)
+	const continued = linked.bytes == kept
+	if (linked.bytes.length >= 1 << 31) { // with what the format added after the regions
+		const msg = `${out} would be ${linked.bytes.length} bytes, 2 GiB or more`
+		if (continued) {
+			throw new Stale(msg)
+		}
+		throw new CompileError(msg)
+	}
+	const at = if (continued && alone) out else tmp
+	const f = if (at == out) old! else if (continued) old!.copy(tmp, linked.bytes.length) else open(tmp, "w")
+	store(f, linked.bytes)
+	if (f != old) {
+		f.close() // old once the pin is made, which a build sees
+	}
+	return [at, stamp(linked.bytes, format.headers)]
+}
+
+/// What of an object's name relink finds the image's objects by: the path of the module or file it is of, up to a ^, or
+/// to the @ before its version.
+function home(name: string): string {
+	const at = indexOf(name, "^")
+	return name.slice(0, if (at >= 0) at else lastIndexOf(name, "@"))
+}
+
+let pins = 0 // made by pinned
+
+/// A link to the image at, tmp.<n>.run, a run's own, which the launcher removes, each of this process its own, as runs
+/// of it may be starting at once.
+function pinned(at: string, tmp: string): string {
+	pins++
+	const own = `${tmp}.${pins}.run`
+	if (exists(own)) {
+		remove(own) // which a process of this ID left, whose launcher never ran
+	}
+	if (hardLink(at, own) != 0) {
+		throw new CompileError(`cannot link ${own}`)
+	}
+	return own
+}
+
+/// Module m of p, compiled by TPDE, or if llvm by LLVM, as o says, as the object name. Of marks, it defines those of
+/// its module's decls and names those of what of others its code is made of, so that a kept image unlinks it once one
+/// is gone. It holds bc, its bytecode as lowered, in section bober_bc, which a build links rather than checks the
+/// module of (lowered), and its Bound, if any (src/lift.bob), in bober_bind. A release build's, compiled as facts say,
+/// holds but those two and the object file LLVM made, in bober_obj, which executable links. If made is given, it is
+/// LLVM's object, made elsewhere (reconcile).
+function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: string, llvm: bool, f: Compile,
+	facts: Facts, marks: [string[], string[]], made = ""): Object {
+	const path = p.modules[m].path
+	let bytes = made
+	if (bytes == "") {
+		const b: Backend = if (llvm) new LLVM(path, 2, f.release && !f.baseline) else new Tpde(path)
+		emit(p, m, b, o, facts)
+		if (llvm) {
+			b.verify() // TPDE's object does
+		}
+		bytes = b.object()
+		b.dispose()
+	}
+	if (f.release) {
+		return cached(new Object(name, machine.arch), bc, bound, "", bytes)
+	}
+	const x = if (llvm) format.read(name, bytes) else elf.read(name, bytes)
+	for (const s of x.sections) {
+		s.group = "" // LLVM's of the personality's pointer, each object's own, as a kept image cannot move it
+	}
+	cached(x, bc, bound, "")
+	x.sections.push(new Section(".rodata", Const))
+	x.symbols.append(marks[0].map(n => new Symbol(n, Weak, x.sections.length - 1)))
+	x.symbols.append(marks[1].map(n => new Symbol(n, Global, -1)))
+	if (onUnit != null) {
+		onUnit!(x)
+	}
+	return x
+}
+
+/// Module m of p at -O1, compiled by TPDE into units apart (emitUnits), but those lacks finds held: its glue,
+/// <path>^<world>^G@<version>, which defines defs, the marks of its decls, and its anchor; and one of each function,
+/// class or the copies of a decl, <key>^O1@<version>; each of what it holds (content, glueOf), the marks it defines or
+/// names, and the mark of builtin/'s signatures, first of names, the marks of those and of what mono decides. The glue
+/// names names, each other unit the marks of what its decls are made of (reads) and the anchor, so that it goes with
+/// the glue of another level or world.
+function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: string[], bodies: Bodies,
+	lacks: (name: string) => bool): Object[] throws CompileError {
+	const b = new Tpde(p.modules[m].path)
+	const version = fnv(`${compilerId()}${encode(f.tuned)}${names[0]}`) // names[0] of builtin/'s signatures
+	const spec = symbolPath(p, m)
+	const named = new HashMap[string, [string, u64[]]]()
+	const us = emitUnits(p, m, b, o, (k, ds) => {
+		const marks = if (k == spec) defs else reads(p, m, ds, bodies)
+		let v = combine(version, content(p, m, ds, bodies))
+		for (const h of marks) {
+			v = combine(v, h)
+		}
+		named.set(k, [if (k == spec) `${k}^G@${combine(v, glueOf(p, m, names, bodies))}` else `${k}^O1@${v}`, marks])
+		return lacks(named.get(k)![0])
+	})
+	const objects = b.objects(us.length as u32)
+	b.dispose()
+	const out: Object[] = []
+	const at = marker(anchor(p, m))
+	for (const i of 0 ... us.length - 1) {
+		const [k, ds] = us[i]
+		const [name, marks] = named.get(k) ?? [`${k}^O1@${fnv(objects[i])}`, [] as u64[]]
+		if (!lacks(name)) {
+			continue
+		}
+		const x = elf.read(name, objects[i])
+		if (k == spec) {
+			x.sections.push(new Section(".rodata", Const))
+			x.symbols.append([...marks.map(h => marker(h)), at].map(n => new Symbol(n, Weak, x.sections.length - 1)))
+			x.symbols.append(names.map(n => new Symbol(n, Global, -1)))
+		} else if (named.has(k)) {
+			x.symbols.append([...marks.map(h => marker(h)), at].map(n => new Symbol(n, Global, -1)))
+		}
+		if (onUnit != null) {
+			onUnit!(x)
+		}
+		out.push(x)
+	}
+	return out
+}
+
+/// The hash of what decls ds of module m's unit are as mono made them: of each, its type, mods, code as emit reads it
+/// and what mono decides of the types it reaches (Module.decides).
+function content(p: Program, m: i32, ds: i32[], bodies: Bodies): u64 {
+	let h: u64 = 0
+	for (const d of ds) {
+		const x = p.decls[d]
+		h = combine(combine(combine(combine(h, x.hash), p.hash(x.type)), x.mods),
+			if (x.code() == null) 0 else bodies.of(d)[0])
+		for (const y of p.modules[m].decides.get(d) ?? p.modules[m].marks) {
+			h = combine(h, y)
+		}
+	}
+	return h
+}
+
+/// The hash of what module m's glue holds but its decls (content): the marks names it names, its decls' positions, as
+/// it defines those of its roots, of which its tests and main are, its inits and the modules they initialize first.
+function glueOf(p: Program, m: i32, names: string[], bodies: Bodies): u64 {
+	const x = p.modules[m]
+	let h = combine(content(p, m, x.inits, bodies), fnv(names.join(" ")))
+	for (const d of [...x.roots, ...x.decls]) {
+		h = combine(combine(h, p.decls[d].hash), p.decls[d].pos)
+	}
+	for (const d of x.deps) {
+		h = combine(h, fnv(p.modules[d].path))
+	}
+	for (const y of p.modules.filter(y => builtin(y.path))) {
+		h = combine(h, fnv(y.path))
+	}
+	return h
+}
+
+/// The marks of what decls ds of module m are made of: of each, or of its generic if an instance, its signature, and
+/// its code if of another module, as an edit of m's makes m's units anew (content); and the signatures of the decls its
+/// code names, or of their generics; of an instance, those of the decls its args name too, which lay it out; but of
+/// an interface (Program.interfaced).
+function reads(p: Program, m: i32, ds: i32[], bodies: Bodies): u64[] {
+	const out: u64[] = []
+	const args: i32[] = []
+	const signed = (d: i32) => {
+		const x = p.decls[d]
+		if (p.interfaced(d)) {
+			return
+		}
+		out.push(p.decls[if (x.generic < 0) d else x.generic].sig)
+		args.append(if (x.generic < 0) [] else p.lists[x.env])
+	}
+	for (const d of ds) {
+		signed(d)
+		const g = p.decls[if (p.decls[d].generic < 0) d else p.decls[d].generic]
+		out.push(if (g.module == m) 0 else g.body)
+		for (const y of if (p.decls[d].code() == null) [] else bodies.of(d)[1]) {
+			signed(y)
+		}
+	}
+	const seen = new HashMap[i32, bool]()
+	while (args.length > 0) {
+		const t = args.pop()
+		if (!seen.has(t)) {
+			seen.set(t, true)
+			if (p.kind(t) == kind.Named) {
+				signed(p.a(t))
+			}
+			args.append(p.parts(t))
+		}
+	}
+	sort(out)
+	return unique(out).filter(h => h != 0)
+}
+
+/// The mark of module m of p at -O1 that its glue defines and its units apart name (apart).
+function anchor(p: Program, m: i32): u64 { return fnv(`${symbolPath(p, m)}^G`) }
+
+/// x, holding a module's bytecode as lowered bc in section bober_bc, its Bound, if any, in bober_bind, the world's
+/// facts, if any, in bober_fold, and the object file made of it, if any, in bober_obj.
+function cached(x: Object, bc: string, bound: string, fold: string, made = ""): Object {
+	for (const [n, bytes] of [["bober_bc", bc], ["bober_bind", bound], ["bober_fold", fold], ["bober_obj", made]]) {
+		if (bytes != "") {
+			const s = new Section(n, Kept)
+			s.bytes = bytes
+			s.size = bytes.length as u64
+			x.sections.push(s)
+		}
+	}
+	return x
+}
+
+/// The executable of main, or of its tests, of p's program of mains, a release build's, build/<name> or
+/// build/<name>.test: linked, as ld does, of the object file that the image at, this build's own link to it, removed
+/// once read, holds of each of its modules, of files, and of a C main calling the entry.
+function executable(p: Program, mains: i32[], files: string[], at: string, main: string, tests: bool): string {
+	const exe = `${dir}/${name(main)}${if (tests) ".test" else ""}`
+	const b = new LLVM(exe)
+	const t = b.fn(b.int(32), [b.int(32), b.ptr()])
+	const f = b.function("main", t, false)
+	b.at(b.block(f))
+	b.ret(b.call(t, b.function(entry(p, p.module(normal(main)), tests), t, false),
+		[b.param(f, 0), b.param(f, 1)]))
+	const objects = [`${exe}.o`]
+	b.emit(objects[0], false)
+	const l = new Linker(machine, format, new Bytes(mapFile(at)))
+	for (const m of program(p, mains)) {
+		objects.push(`${exe}.${m}.o`)
+		save(objects[objects.length - 1], l.sections("bober_obj", `${p.modules[m].path}^R`)[0])
+	}
+	remove(at)
+	ld([...objects, ...files], exe)
+	return exe
+}
+
+/// The symbol of mark h (src/bc/file.bob's Abi.marks): ~, or ~~ of one derived, and its bytes in base64url, which unit
+/// leaves as they are.
+function marker(h: u64, of = "~"): string {
+	const w = new Writer()
+	w.fixed(h, 8)
+	return `${of}${base64.encode(w.bytes, "url", "raw")}`
+}
+
+/// If not null, given each unit unit makes but a release build's, which a test compares.
+export let onUnit: ((x: Object) => void) | null = null
+/// Of the last program monomorphized, how many modules it kept (Module.kept), which a test asks.
+export let monoKept = 0
+/// And how many modules its runs of mono read in all, lowered or linked: of a world lowered in part (Program.need),
+/// fewer than all.
+export let monoRead = 0
+
+/// The objects of the glue of p's modules ms of C headers but the bundle's, of source hash 0, compiled with includes
+/// and those of the packages of these modules, and all C libraries of each package one of whose headers it imports,
+/// which lld takes in any order, and of which it links what it uses; and whether one is CMake's, and so C++.
+function cObjects(p: Program, ms: i32[], includes: string[]): [string[], bool] {
+	const packages: [string, string[]][] = []
+	const headers: string[] = []
+	const cIncludes = includes.slice(0, includes.length)
+	const looked = new HashMap[string, bool]() // the directories nearest looked above
+	for (const m of ms.map(m => p.modules[m]).filter(m => m.source != 0)) {
+		const path = split(m.path, ": ")[0]
+		if (startsWith(path, `${sysroot}/`)) {
+			continue
+		}
+		if (path != m.path) {
+			headers.push(path)
+		}
+		if (looked.has(parent(path))) {
+			continue
+		}
+		looked.set(parent(path), true)
+		const d = nearest(path)
+		if (d != null && !packages.some(e => e[0] == d)) {
+			packages.push([d, includesOf(path, [])])
+			cIncludes.push(...packages[packages.length - 1][1])
+		}
+	}
+	const libs: string[] = []
+	let cxx = false
+	for (const m of ms) {
+		const c = if (p.modules[m].source == 0) null else glued(p, m, cIncludes)
+		if (c != null) {
+			libs.push(c)
+		}
+	}
+	for (const [d, dirs] of packages) {
+		if (!headers.some(h => dirs.some(i => startsWith(h, `${i}/`)))) {
+			continue
+		}
+		const p = load(d)
+		for (const [name, c] of p.c) {
+			if (c.cmake.version > 0) {
+				cxx = true
+				const listed = split(readFile(`${out(p.name, name)}/libs`), "\n").filter(l => l != "")
+				libs.push(...listed)
+			} else if (c.sources.length > 0) {
+				libs.push(archive(c, out(p.name, name), join(d, "bober.pkg"), dirs))
+			}
+		}
+	}
+	return [libs, cxx]
+}
+
+/// The bundle command, which dist.sh runs in the repo: writes the bundle of builtin/'s and std/'s modules, lowered
+/// from source, to lib/std.bobc (src/lift.bob), and so for WebAssembly to lib/wasm.bobc and for JavaScript to
+/// lib/js.bobc, which all must check for, with their host, lib/host.mjs; and compiles the C they link into lib: the run
+/// time's objects, the archive std.a of their glue, and their C libraries' archives.
+function pack(lib: string) {
+	const paths = [...glob("std/**/*.bob"), ...glob("builtin/*.bob")].filter(f => !endsWith(f, ".test.bob"))
+	const p = lower(paths)
+	mkdirAll(lib)
+	runtime(lib)
+	network(lib)
+	launcher(lib)
+	const cs = cObjects(p, program(p, paths.map(f => p.module(normal(f)))), [])[0]
+	run(["ar", "rcs", join(lib, "std.a"), ...cs.filter(c => endsWith(c, ".o"))])
+	for (const a of cs.filter(c => endsWith(c, ".a"))) {
+		save(join(lib, base(a)), readFile(a))
+	}
+	save(join(lib, "std.bobc"), bundle(p, compilerId()))
+	save(join(lib, "wasm.bobc"), bundle(lower(paths, [], [], targetSource(false)), compilerId()))
+	save(join(lib, "js.bobc"), bundle(lower(paths, [], [], targetSource(true)), compilerId()))
+	save(join(lib, "host.mjs"), readFile("builtin/wasm/host.mjs"))
+}
+
+/// The run time's objects, src/rt.c's, src/gc.c's, src/fiber.c's and src/io.c's of bober's root, compiled by bobcc into
+/// out where older than their source or src/rt.h.
+export function runtime(out: string): string[] {
+	const objects: string[] = []
+	for (const c of ["rt", "gc", "fiber", "io"]) {
+		const o = `${out}/${c}.c.o` // not a program's, out/<name>.o
+		const src = join(root, `src/${c}.c`)
+		if (!newer(o, [src, join(root, "src/rt.h")])) {
+			object(sysroot, src, o, [])
+		}
+		objects.push(o)
+	}
+	return objects
+}
+
+/// The network of tests, src/net.c of bober's root on vendor/lwip, compiled by bobcc into out/net where older than their
+/// source or headers of src/.
+function network(out: string): string[] {
+	const lwip = join(root, "vendor/lwip/src")
+	const headers = ["src/rt.h", "src/net.h", "src/net/lwipopts.h", "src/net/arch/cc.h"].map(h => join(root, h))
+	mkdirAll(`${out}/net`)
+	return [join(root, "src/net.c"), ...glob(`${lwip}/core/**/*.c`)].map(src => {
+		const o = `${out}/net/${base(src)}.o`
+		if (!newer(o, [src, ...headers])) {
+			object(sysroot, src, o, [join(root, "src"), join(root, "src/net"), `${lwip}/include`])
+		}
+		return o
+	})
+}
+
+/// The launcher of images, src/launch.c of bober's root, compiled by bobcc into out/launch.c.exe where older than its
+/// source.
+function launcher(out: string): string {
+	const exe = `${out}/launch.c.exe`
+	const src = join(root, "src/launch.c")
+	if (!newer(exe, [src])) {
+		const tmp = `${exe}.${getpid()}` // its own, as another bober may be at it too
+		object(sysroot, src, `${tmp}.o`, [])
+		if (link(sysroot, [`${tmp}.o`], tmp, "pie") != 0) {
+			throw new CompileError(`cannot link ${exe}`)
+		}
+		remove(`${tmp}.o`) // which a package's programs would link, as the rest of lib/
+		rename(tmp, exe)
+	}
+	return exe
+}
+
+/// The archive out.a of c's sources, each compiled into out, with c's private headers and those of includes, where
+/// older than it, or all where pkg, its bober.pkg, or a header of c's is newer than the archive, by bobcc.
+function archive(c: CLib, out: string, pkg: string, includes: string[]): string {
+	const a = `${out}.a`
+	const skip = globs(c.exclude)
+	const all = !newer(a, [pkg, ...globs([...c.include, ...c.private].map(d => `${d}/**/*.h`))])
+	const dirs = [...c.private, ...includes]
+	const objects: string[] = []
+	for (const s of globs(c.sources).filter(s => !skip.includes(s))) {
+		const o = `${out}/${rel(c.src as string, s)!}.o`
+		// newer first, that made has s though all be compiled
+		if (!newer(o, [s]) || all) {
+			mkdirAll(parent(o))
+			object(sysroot, s, o, dirs, c.defines)
+		}
+		objects.push(o)
+	}
+	if (!newer(a, objects)) {
+		if (exists(a)) {
+			remove(a)
+		}
+		run(["ar", "rcs", a, ...objects])
+	}
+	return a
+}
+
+/// Builds and installs each CMake project of the package p in h into its out in home's build/, listing the static
+/// libraries it installs in out/libs, unless its stamp is what it was last: its entry in p, its patches and toolchain
+/// files, the stamps of those of p before it and the files of its src if a directory, by their contents, not times,
+/// which a checkout or a cache resets; a file's hash taken from o/hashes where its time and size are as recorded there
+/// and older than it, as git's index. Its src, copied or fetched with its hash checked to out/src, patched, and
+/// configured afresh with its preset "bober" and toolchain file, finding those of p before it, in out/build, which is
+/// kept, as the archive fetched.
+function cmake(h: string) {
+	const [at, cwd] = [dir, fromCString(getcwd(0, 0))]
+	dir = builds // though a test builds elsewhere
+	const p = load(h)
+	const before: string[] = []
+	for (const [name, c] of p.c) {
+		if (c.cmake.version == 0) {
+			continue
+		}
+		const o = out(p.name, name)
+		const tools = toolchain(c, cwd)
+		const src = c.src
+		const files = if (src instanceof string) glob(`${src}/**/*`).filter(f => !stat(f).isDirectory) else []
+		const sides = `${o}/hashes`
+		const t = if (exists(sides)) stat(sides).modified else 0
+		const last = new HashMap[string, string]()
+		for (const l of split(if (t > 0) readFile(sides) else "", "\n")) {
+			const i = lastIndexOf(l, " ")
+			if (i >= 0) {
+				last.set(l.slice(0, i), l.slice(i + 1, l.length))
+			}
+		}
+		// Per file, its path, its time and size, and its hash.
+		const hashed = files.map(f => {
+			const s = stat(f)
+			const k = `${s.modified} ${s.size}`
+			return [f, k, (if (s.modified < t) last.get(`${f} ${k}`) else null) ?? `${fnv(mapFile(f))}`]
+		})
+		made.push(...[...files, ...c.patches, c.toolchain].filter(f => f != "").map(f => under(cwd, f)))
+		mkdirAll(o)
+		const tmp = `${sides}.${getpid()}` // its own, as another bober may be at it too
+		save(tmp, hashed.map(h => `${h[0]} ${h[1]} ${h[2]}\n`).join(""))
+		rename(tmp, sides) // whole, if at all
+		const entry = encode(src) + encode(c.cmake) + c.patches.map(x => readFile(x)).join("")
+			+ (if (c.toolchain == "") "" else readFile(c.toolchain)) + tools
+			+ before.map(b => `${b} ${fnv(readFile(`${b}/stamp`))}\n`).join("")
+			+ hashed.map(h => `${h[0]} ${h[2]}\n`).join("")
+		const prefixes = before.map(b => under(cwd, b)).join(";")
+		before.push(o)
+		if (exists(`${o}/stamp`) && readFile(`${o}/stamp`) == entry) {
+			continue
+		}
+		// Gone while it builds, so that the stamps of a build cut short tell, as CI keys its cache by them.
+		if (exists(`${o}/stamp`)) {
+			remove(`${o}/stamp`)
+		}
+		let root = `${o}/src`
+		if (exists(root)) {
+			removeAll(root)
+		}
+		if (src instanceof string) {
+			run(["cmake", "-E", "copy_directory", src, root])
+		} else {
+			// Its one directory as out/src, the same for any URL.
+			const url = split(src[0], "#")
+			save(`${o}/fetch.cmake`,
+				`file(DOWNLOAD "${url[0]}" "${o}/src.tar" EXPECTED_HASH SHA256=${src[1]})
+file(ARCHIVE_EXTRACT INPUT "${o}/src.tar" DESTINATION "${o}/fetch")`)
+			run(["cmake", "-P", `${o}/fetch.cmake`])
+			rename(glob(`${o}/fetch/*`)[0], root)
+			if (url.length > 1) {
+				root = join(root, url[1])
+			}
+		}
+		for (const x of c.patches) {
+			run(["patch", "-s", "-p1", "-d", `${o}/src`, "-i", under(cwd, x)])
+		}
+		const preset = [...c.cmake.fields.map(e => `${quoted(e[0])}:${e[1].text}`), `"name":"bober"`,
+			`"generator":"Ninja"`]
+		save(`${root}/CMakeUserPresets.json`,
+			`{"version":${c.cmake.version},"configurePresets":[{${preset.join(",")}}]}`)
+		save(`${o}/toolchain.cmake`, tools)
+		run(["cmake", "-S", root, "-B", `${o}/build`, "--fresh", "--preset", "bober", "--toolchain",
+			under(cwd, `${o}/toolchain.cmake`), `-DCMAKE_PREFIX_PATH=${prefixes}`])
+		run(["cmake", "--build", `${o}/build`])
+		run(["cmake", "--install", `${o}/build`, "--prefix", o])
+		save(`${o}/libs`, installed(o).join("\n"))
+		save(`${o}/stamp`, entry)
+	}
+	dir = at
+}
+
+/// The static libraries the CMake project built in o/build installed into o, as its install manifest lists them.
+function installed(o: string): string[] {
+	const at = rooted(o)
+	return split(readFile(`${o}/build/install_manifest.txt`), "\n").filter(l => endsWith(l, ".a"))
+		.map(l => o + l.slice(at.length, l.length))
+}
+
+/// The paths that match any of patterns.
+function globs(patterns: string[]): string[] {
+	const out: string[] = []
+	for (const p of patterns) {
+		out.push(...glob(p))
+	}
+	return out
+}
+
+/// Whether the file at path exists and is newer than each of sources and, unless launched as an image, whose executable
+/// is the launcher, the compiler, which may make it otherwise, so that it need not be made again.
+function newer(path: string, sources: string[]): bool {
+	made.push(...sources.filter(s => !startsWith(s, `${dir}/`))) // not what builds made
+	if (!exists(path)) {
+		return false
+	}
+	const t = stat(path).modified
+	for (const s of [...(if (launched()) [] else [process.executable()]), ...sources]) {
+		if (stat(s).modified >= t) {
+			return false
+		}
+	}
+	return true
+}
+
+/// The object of the C that defines the static functions of module m of p, if a C header's module, whose path is the header's and
+/// the names imported (src/check.bob, Modules.header), or null. Its files are named by the header's name and a hash of the
+/// module's path, as the names would make too long a file name, and a hash of its C, which names the compiler and the
+/// headers as bound, that it is compiled again only once that changed.
+function glued(p: Program, m: i32, includes: string[]): string | null {
+	const path = p.modules[m].path
+	const at = indexOf(path, ": ")
+	if (at < 0) {
+		return null
+	}
+	const header = path.slice(0, at)
+	const c = glue(header, p.modules[m].decls.map(d => p.strings[p.decls[d].name]))
+	if (c == "") {
+		return null
+	}
+	const f = `${dir}/${base(header)}.${fnv(path)}`
+	const text = `// ${compilerId()} ${fnv(bound.get(path)?.bytes(path) ?? "")} ${includes.join(" ")}\n${c}`
+	const o = `${f}.${fnv(text)}.o`
+	if (!exists(o)) {
+		const tmp = `${o}.${getpid()}` // its own, as another bober may be at it too
+		const source = `${f}.${fnv(c)}.c` // by its text, as it names the object's FILE symbol
+		save(tmp, c)
+		rename(tmp, source)
+		object(sysroot, source, o, [".", ...includes])
+	}
+	return o
+}
+
+/// The executable's name for main: its file's, without .bob or .test.bob.
+function name(main: string): string {
+	let n = main
+	for (const suffix of [".bob", ".test"]) {
+		if (endsWith(n, suffix)) {
+			n = n.slice(0, n.length - suffix.length)
+		}
+	}
+	let i = n.length
+	while (i > 0 && n[i - 1] != 0x2f) {
+		i--
+	}
+	return n.slice(i, n.length)
+}
+
+function save(path: string, s: string) {
+	if (!writeFile(path, s)) {
+		throw new CompileError(`cannot write ${path}`)
+	}
+}
+
+/// Runs argv in place of this process, so that it has bober's pid, and so the signals sent to it and its parent's wait;
+/// throws if it cannot.
+function exec(argv: string[]): never {
+	execvp(argv[0], argv)
+	throw new CompileError(`cannot run ${argv[0]}`)
+}
+
+/// Runs argv; throws if it fails.
+function run(argv: string[]) {
+	if (process.run(argv) != 0) {
+		throw new CompileError(`failed: ${argv.join(" ")}`)
+	}
+}

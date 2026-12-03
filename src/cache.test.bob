@@ -1,0 +1,99 @@
+import { fetched, treeHash } from "./cache"
+import { CompileError } from "./error"
+import * as fs from "../std/fs"
+import { join } from "../std/fs/path"
+import * as process from "../std/process"
+import { replace } from "../std/string"
+import { chmod, mkfifo } from "sys/stat.h"
+import { symlink } from "unistd.h"
+
+/// A new directory holding files [path, mode, content] as treeHash lists them, a link's content its target.
+function tree(files: [string, string, string][]): string {
+	const d = fs.makeTempDir("bober-cache-")
+	for (const [p, mode, content] of files) {
+		const f = join(d, p)
+		fs.mkdirAll(join(f, ".."))
+		if (mode == "l") {
+			symlink(content, f)
+		} else {
+			fs.writeFile(f, content)
+			chmod(f, if (mode == "x") 0o755 else 0o644)
+		}
+	}
+	return d
+}
+
+const files: [string, string, string][] = [["a", "-", "hi\n"], ["b/c", "x", ""], ["b/l", "l", "../a"], ["b.c", "-", ""]]
+const zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+const want = "05506abcfc210358c2ba2131930e2d69863eb81468d6dc60d3f104c3a3c94a38"
+
+test "tree hash" {
+	assert treeHash(tree(files)) == want
+	const t = tree([files[3], files[2], files[1], files[0]])
+	fs.mkdirAll(`${t}/empty/dir`)
+	assert treeHash(t) == want
+	assert treeHash(tree([files[0], ["b/c", "-", ""], files[2], files[3]])) != want
+}
+
+test "tree hash errors" {
+	const fails = (files: [string, string, string][], what: string) => {
+		const t = tree(files)
+		assert treeHash(t) throws new CompileError(`${t}/${what}`)
+	}
+	fails([["a\nb", "-", ""]], "a\nb: a path with a newline")
+	fails([["l", "l", "/etc/passwd"]], "l: a symbolic link out of the tree")
+	fails([["a/l", "l", "../../x"]], "a/l: a symbolic link out of the tree")
+	fails([["a/up", "l", ".."], ["l", "l", "a/up/.."]], "l: a symbolic link out of the tree") // .. of the root
+	fails([["x", "l", "y"], ["y", "l", "x"]], "x: a symbolic link through more than 40 links")
+	const t = tree([])
+	mkfifo(`${t}/f`, 0o644)
+	assert treeHash(t) throws new CompileError(`${t}/f: not a regular file, a directory or a symbolic link`)
+}
+
+test "fetched" {
+	const cache = fs.makeTempDir("bober-cache-")
+	const t = tree(files.map(f => [`pkg/${f[0]}`, f[1], f[2]]))
+	assert process.run(["tar", "-czf", `${t}/a.tar.gz`, "-C", t, "pkg"]) == 0
+	const url = `file://${replace(t, "%", "%25")}/a.tar.gz` // as TMPDIR may hold a %
+	assert fetched([url, want], cache) == `${cache}/p/${want}`
+	assert treeHash(`${cache}/p/${want}`) == want
+	assert fs.stat(`${cache}/p/${want}/b/c`).mode & 0o777 == 0o555
+		&& fs.stat(`${cache}/p/${want}/a`).mode & 0o777 == 0o444
+	fs.remove(`${t}/a.tar.gz`)
+	assert fetched([`${url}#b`, want], cache) == `${cache}/p/${want}/b` // cached
+	assert fetched([url, zeros], cache) throws new CompileError(`cannot fetch ${url}`)
+	assert process.run(["tar", "-czf", `${t}/a.tar.gz`, "-C", `${t}/pkg`, "."]) == 0
+	assert fetched([url, zeros], cache) throws new CompileError(`${url} has hash ${want}, not ${zeros}`)
+	assert fs.readDir(cache).length == 1 && fs.readDir(`${cache}/p`).length == 1
+	assert fetched([`${url}#..`, want],
+		cache) throws new CompileError(`${url}#..: .. after # is not a directory in the tree`)
+	assert fetched([url, "ABC"], cache) throws new CompileError(`${url}: ABC is not a hash of 64 lowercase hex digits`)
+	assert fetched(["-o/x", want], cache) throws new CompileError("-o/x: not an https:// or file:// url")
+}
+
+test "tree hash through links and closed directories" {
+	const t = tree([
+		["README", "-", ""],
+		["a", "l", "b"],
+		["b/x", "-", ""],
+		["docs/r", "l", "../README"],
+		["l", "l", "a/.."],
+		["m", "l", "a/x"],
+		["n", "l", "README/x"]
+	])
+	const h = treeHash(t)
+	assert h.length == 64
+	chmod(`${t}/b`, 0o555)
+	const same = treeHash(t) == h && fs.stat(`${t}/b`).mode & 0o777 == 0o555 // a tree not ours to open
+	chmod(`${t}/b`, 0o755)
+	assert same
+	const u = tree(files.map(f => [`pkg/${f[0]}`, f[1], f[2]]))
+	chmod(`${u}/pkg/b`, 0o555)
+	const packed = process.run(["tar", "-czf", `${u}/a.tar.gz`, "-C", u, "pkg"]) == 0
+	chmod(`${u}/pkg/b`, 0o755)
+	assert packed
+	const cache = fs.makeTempDir("bober-cache-")
+	const url = `file://${replace(u, "%", "%25")}/a.tar.gz`
+	assert fetched([url, zeros], cache) throws new CompileError(`${url} has hash ${want}, not ${zeros}`)
+	assert fs.readDir(cache).length == 1
+}
