@@ -1,0 +1,247 @@
+import * as log from "./log"
+import { atLeast, Field, Filter, Json, Logger, parseLevel, Record, Text } from "./log"
+import { decode, Raw, Rest, Unknown } from "./encoding/json"
+import { Date, DateTime, fixed } from "./time"
+import { inf, nan } from "./math"
+import { ParseError } from "./types"
+
+/// A Writer to a string.
+class Buf {
+	s = ""
+
+	write(s: string) throws IoError { this.s += s }
+}
+
+/// A Writer that always fails.
+class Broken {
+	write(s: string) throws IoError { throw new IoError("BrokenPipe", "write", "pipe") }
+}
+
+/// A Handler that keeps the records.
+class Keep {
+	rs: Record[] = []
+
+	handle(r: Record) { this.rs.push(r) }
+}
+
+/// The fields one call with fields logs.
+function fields[T](fields: T): Field[] {
+	const k = new Keep()
+	new Logger(k, "debug").info("m", fields)
+	return k.rs[0].fields
+}
+
+/// The line a Text without time writes of a call.
+function line[T](level: log.Level, msg: string, fields: T, scope = "", color: bool | null = false): string {
+	const b = new Buf()
+	const t = new Text(b, color)
+	t.zone = null
+	new Logger(t, "debug", scope).log(level, msg, fields)
+	return b.s
+}
+
+let toStrings = 0
+
+class Point {
+	x = 1
+	y = 2
+}
+
+class Named {
+	toString(): string {
+		toStrings++
+		return "named"
+	}
+}
+
+class Node {
+	next: Node | null = null
+}
+
+class Line {
+	rest: Unknown[] @Rest = []
+}
+
+const httpLog = log.scoped("http")
+const appLog = log.with({ service: "api" })
+
+test "levels parse in any case and order by severity" {
+	assert parseLevel("debug") == "debug" && parseLevel("INFO") == "info"
+	assert parseLevel("Warning") == "warn" && parseLevel("warn") == "warn"
+	assert parseLevel("err") == "error" && parseLevel("ERROR") == "error"
+	let caught = false
+	try {
+		parseLevel("trace")
+	} catch (e: ParseError) {
+		caught = true
+	}
+	assert caught
+	assert atLeast("error", "warn") && atLeast("info", "info") && !atLeast("debug", "info")
+}
+
+test "a filter takes the level of the longest scope a scope is in" {
+	const h2Log = httpLog.scoped("h2")
+	const f = new Filter("warn", [[httpLog, "debug"], [h2Log, "error"]])
+	assert f.enabled("debug", "http") && f.enabled("debug", "http.h1") && f.enabled("debug", "http.h1.conn")
+	assert !f.enabled("warn", "http.h2") && f.enabled("error", "http.h2.stream")
+	assert !f.enabled("info", "db") && f.enabled("warn", "db") && !f.enabled("info", "httpd")
+	assert !f.enabled("info") && f.enabled("warn")
+	const g = new Filter("warn").set(httpLog, "debug").set("http", "error")
+	assert !g.enabled("warn", "http") && g.enabled("error", "http")
+	const h = f.set("db", "debug")
+	assert h.enabled("debug", "db.pool") && !f.enabled("debug", "db.pool")
+}
+
+test "the fields of an object, nested ones' under dotted keys" {
+	assert fields(null).length == 0
+	assert fields({ host: "127.0.0.1", port: 8080 as u16 }) == [["host", "127.0.0.1"], ["port", 8080]]
+	assert fields({ req: { method: "GET", url: { path: "/" } }, ok: true })
+		== [["req.method", "GET"], ["req.url.path", "/"], ["ok", true]]
+	assert fields(42) == [["value", 42]]
+}
+
+test "integers are i64s, past its range u64s, and floats f64s" {
+	const fs = fields({ a: -3 as i8, b: 7 as u32, c: 0xffff_ffff_ffff_ffff as u64, d: 1.5 as f32, e: nan })
+	assert fs[0][1] instanceof i64 && fs[1][1] instanceof i64 && fs[2][1] instanceof u64 && fs[3][1] instanceof f64
+	assert fs.slice(0, 4) == [["a", -3], ["b", 7], ["c", 0xffff_ffff_ffff_ffff as u64], ["d", 1.5]]
+	assert `${fs[4][1]}` == "NaN"
+	const n: string | null = null
+	const u: i32 | string = 5
+	assert fields({ n: n, u: u, lit: "x" as ("x" | "y") }) == [["n", null], ["u", 5], ["lit", "x"]]
+}
+
+test "classes are strings by their toString, arrays and tuples JSON, a Raw itself" {
+	const node = new Node()
+	node.next = node
+	const fs = fields({ date: new Date(2024, 2, 29), at: new DateTime(new Date(2024, 1, 2), 3, 4, 5), p: new Point(),
+		cycle: node, err: new IoError("NotFound", "open", "/x") })
+	assert fs
+		== [["date", "2024-02-29"], ["at", "2024-01-02T03:04:05"], ["p", `{"x": 1, "y": 2}`],
+		["cycle", `{"next": [Circular]}`], ["err", "open /x: NotFound"]]
+	const js = fields({ tags: ["a", "b"], pair: [1, "x"] as [i32, string], nested: [{ a: [inf] }],
+		dates: [new Date(2024, 1, 2)], raw: new Raw(`{"k":1}`) })
+	const texts = js.map(f => (f[1] as Raw).text)
+	assert texts == [`["a","b"]`, `[1,"x"]`, `[{"a":["Infinity"]}]`, `["2024-01-02"]`, `{"k":1}`]
+}
+
+test "Text writes time, level, scope, message and fields on a line" {
+	const b = new Buf()
+	new Logger(new Text(b, false), "debug", "http").warn("slow", { ms: 12 })
+	new Logger(new Text(b, false), "debug").error("")
+	const t = new Text(b, false)
+	t.zone = fixed(3600)
+	new Logger(t, "debug").debug("x")
+	assert b.s
+		== "2015-06-26T14:00:00.000000001Z WARN  [http] slow ms=12\n2015-06-26T14:00:00.000000001Z ERROR\n"
+		+ "2015-06-26T15:00:00.000000001+01:00 DEBUG x\n"
+	assert line("info", "", null) == "INFO\n"
+	assert line("info", "ready", null, "db") == "INFO  [db] ready\n"
+	assert line("info", "", { k: 1 }) == "INFO  k=1\n"
+}
+
+test "Text quotes strings that need it and escapes control characters" {
+	assert line("info", "m", { a: "bare", b: "", c: "two words", d: "k=v", e: `say "hi"`, f: "a\\b", g: "x\ny" })
+		== `INFO  m a=bare b="" c="two words" d="k=v" e="say \\"hi\\"" f="a\\\\b" g="x\\ny"` + "\n"
+	assert line("info", "forged\nINFO  admin=true\r\x1b[31m", null, "a\tb")
+		== "INFO  [a\\tb] forged\\nINFO  admin=true\\r\\x1b[31m\n"
+	assert line("info", "m", { n: null, t: true, f: -1.5, nan: nan, tags: ["a b"], raw: new Raw("[1,\n2]") })
+		== `INFO  m n=null t=true f=-1.5 nan=NaN tags=["a b"] raw=[1,\\n2]` + "\n"
+}
+
+test "Text colours where asked, not where auto finds no terminal" {
+	assert line("info", "m", { k: 1 }, "s", true) == "\x1b[32mINFO\x1b[0m  \x1b[2m[s]\x1b[0m m \x1b[2mk=\x1b[0m1\n"
+	assert line("error", "", null, "", true) == "\x1b[1;31mERROR\x1b[0m\n"
+	assert line("info", "m", { k: 1 }, "s", null) == line("info", "m", { k: 1 }, "s", false)
+	const b = new Buf()
+	new Logger(new Text(b, true), "info").info("x")
+	assert b.s == "\x1b[2m2015-06-26T14:00:00.000000001Z\x1b[0m \x1b[32mINFO\x1b[0m  x\n"
+}
+
+test "Json writes a line of JSON that decodes back" {
+	const b = new Buf()
+	const j = new Json(b)
+	new Logger(j, "debug", "http").info("hi \"you\"\n",
+		{ port: 8080, tags: ["a", "b"], nan: nan, inf: -inf, big: 0xffff_ffff_ffff_ffff as u64, n: null, msg: "mine",
+		time: 1 })
+	assert b.s
+		== `{"time":"2015-06-26T14:00:00.000000001Z","level":"info","scope":"http","msg":"hi \\"you\\"\\n",`
+		+ `"port":8080,"tags":["a","b"],"nan":"NaN","inf":"-Infinity","big":18446744073709551615,"n":null,`
+		+ `"fields.msg":"mine","fields.time":1}` + "\n"
+	const keys = decode[Line](b.s.slice(0, b.s.length - 1)).rest.map(u => u[0])
+	assert keys
+		== ["time", "level", "scope", "msg", "port", "tags", "nan", "inf", "big", "n", "fields.msg", "fields.time"]
+	const c = new Buf()
+	const k = new Json(c)
+	k.zone = null
+	new Logger(k, "debug").warn("")
+	assert c.s == `{"level":"warn","msg":""}` + "\n"
+}
+
+test "a failed write goes to onError, never out of the call" {
+	const t = new Text(new Broken())
+	const j = new Json(new Broken())
+	new Logger(t, "info").info("lost")
+	new Logger(j, "info").info("lost")
+	const errs: string[] = []
+	t.onError = e => errs.push(`${e}`)
+	j.onError = e => errs.push(e.kind)
+	new Logger(t, "info").info("lost")
+	new Logger(j, "info").info("lost")
+	assert errs == ["write pipe: BrokenPipe", "BrokenPipe"]
+}
+
+test "a record below the level costs no handler call, time or field" {
+	const k = new Keep()
+	const l = new Logger(k, "warn")
+	toStrings = 0
+	l.info("x", { n: new Named() })
+	l.debug("x", { n: new Named() })
+	assert k.rs.length == 0 && toStrings == 0 && !l.enabled("info") && l.enabled("error")
+	l.error("x", { n: new Named() })
+	assert k.rs.length == 1 && toStrings == 1 && k.rs[0].fields == [["n", "named"]]
+}
+
+test "scoped and with make new loggers, leaving the old as they were" {
+	const k = new Keep()
+	const root = new Logger(k, new Filter("info", [["db", "debug"]]))
+	const db = root.scoped("db")
+	const pool = db.scoped("pool").with({ size: 4 })
+	const tx = pool.with({ tx: 9 })
+	assert root.scoped("") == root && db.scope == "db" && pool.scope == "db.pool" && root.fields.length == 0
+	assert db.fields.length == 0 && pool.fields.length == 1
+	tx.debug("begin", { sql: "BEGIN" })
+	pool.debug("idle")
+	root.debug("hidden")
+	assert k.rs.map(r => `${r.scope} ${r.msg} ${r.fields}`)
+		== [`db.pool begin [["size", 4], ["tx", 9], ["sql", "BEGIN"]]`, `db.pool idle [["size", 4]]`]
+}
+
+test "a top-level logger follows the isolate's default handler and level" {
+	const k = new Keep()
+	log.setHandler(k)
+	log.setLevel("info")
+	httpLog.debug("hidden")
+	log.setLevel(new Filter("warn", [["http", "debug"]]))
+	httpLog.debug("shown")
+	log.info("hidden too")
+	appLog.warn("up", { port: 1 })
+	log.error("kept")
+	assert log.enabled("warn") && !log.enabled("info")
+	assert k.rs.map(r => `${r.scope} ${r.msg} ${r.fields}`)
+		== [`http shown []`, ` up [["service", "api"], ["port", 1]]`, ` kept []`]
+}
+
+function inWorker(): string {
+	const b = new Buf()
+	const t = new Text(b, false)
+	t.zone = null
+	log.setHandler(t)
+	log.setLevel("debug")
+	httpLog.debug("from a worker")
+	appLog.info("too")
+	return b.s
+}
+
+test "a top-level logger logs in a spawned isolate by its default handler and level" {
+	assert await spawn inWorker() == "DEBUG [http] from a worker\nINFO  too service=api\n"
+}

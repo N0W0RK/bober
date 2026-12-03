@@ -1,0 +1,47 @@
+import * as c from "./c"
+import { atoi, div, div_t, free, labs, ldiv, strtod } from "stdlib.h" @Deterministic
+import { ldexpf, M_PI } from "math.h" @Deterministic
+import { memcpy, memset, strdup, strlen } from "string.h" @Deterministic
+import { in_addr, inet_ntoa, INADDR_LOOPBACK } from "arpa/inet.h" @Deterministic
+
+test "strings go to C and back" {
+	const p = strdup("héllo")
+	assert strlen(p) == 6
+	assert c.fromCString(p) == "héllo"
+	assert String.fromBytes(p, 3) == "h\xc3\xa9" && String.fromBytes(p, 7) == "héllo\0" && String.fromBytes(0, 0) == ""
+	free(p)
+}
+
+test "a pointer param takes a string, its NULs too, or an array, of strings too" {
+	assert strlen("héllo") == 6 && strlen("a\0b") == 1
+	const end = new u64[](1)
+	assert strtod("2.5x", end) == 2.5 && end[0] != 0
+	assert strtod("2.5x", ["C changes"]) == 2.5
+	const xs = new u8[](4)
+	memset(xs, 7, 3)
+	assert String.fromBytes(xs) == "\x07\x07\x07\0"
+	memcpy(xs, "a\0b", 4)
+	assert String.fromBytes(xs) == "a\0b\0"
+}
+
+test "numbers cross at their C widths" {
+	assert strtod("-2.5e3", 0) == -2500.0
+	assert atoi("-2.5e3") == -2
+	assert labs(-5_000_000_000) == 5_000_000_000
+	assert ldexpf(1.5, 4) == 24.0
+}
+
+test "structs cross as classes by value" {
+	const d: div_t = div(17, 5)
+	assert d.quot == 3 && d.rem == 2
+	const l = ldiv(-17_000_000_000, 5)
+	assert l.quot == -3_400_000_000 && l.rem == 0
+	const a = new in_addr()
+	a.s_addr = 0x0100007f
+	assert c.fromCString(inet_ntoa(a)) == "127.0.0.1"
+}
+
+test "macros and enums are constants" {
+	assert INADDR_LOOPBACK == 0x7f000001
+	assert M_PI == 3.14159265358979323846
+}

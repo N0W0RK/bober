@@ -1,0 +1,371 @@
+//! Structured logging, after Go's log/slog: a Logger sends Records to a Handler (Text or Json), one line each, with
+//! dotted scopes and typed Filter rules. Object fields flatten under dotted keys, classes use toString, and arrays or
+//! tuples become JSON. Each isolate defaults to Text on stderr (or Json for LOG_FORMAT=json) at LOG_LEVEL (else info);
+//! a logger with null handler or level delegates to that default, so top-level consts follow setHandler and setLevel.
+//! Logging never throws.
+
+import { startsWith } from "./algo"
+import { backslash, dot, equal, isControl, quote, space } from "./ascii"
+import { env } from "../builtin/io"
+import * as json from "./encoding/json"
+import { File, stderr, Writer } from "./io"
+import { isFinite } from "./math"
+import { escape, lower, quoted } from "./string"
+import { rfc3339, utc, Zone } from "./time"
+import { ParseError } from "./types"
+
+export type Level = "debug" | "info" | "warn" | "error"
+export type Value = null | bool | i64 | u64 | f64 | string | json.Raw
+export type Field = [string, Value]
+export type Record = { time: i64, level: Level, scope: string, msg: string, fields: Field[] }
+
+export interface Handler {
+	handle(r: Record)
+}
+
+/// Parses a level name, case-insensitively: debug, info, warn/warning, error/err.
+export function parseLevel(s: string): Level throws ParseError {
+	switch (lower(s)) {
+		case "debug": return "debug"
+		case "info": return "info"
+		case "warn", "warning": return "warn"
+		case "error", "err": return "error"
+	}
+	throw new ParseError("syntax", 0)
+}
+
+/// Whether level is at least min.
+export function atLeast(level: Level, min: Level): bool { return rank(level) >= rank(min) }
+
+function rank(l: Level): i32 {
+	return switch (l) {
+		case "debug": 0
+		case "info": 1
+		case "warn": 2
+		case "error": 3
+	}
+}
+
+/// Per-scope levels: longest dot-prefix rule wins, else fallback.
+export class Filter {
+	readonly fallback: Level
+	readonly rules: [string, Level][]
+
+	constructor(fallback: Level = "info", rules: [string | Logger, Level][] = []) {
+		this.fallback = fallback
+		this.rules = rules.map(r => [scopeOf(r[0]), r[1]])
+	}
+
+	/// Copy with target's scope set to level; later rules for a scope win.
+	set(target: string | Logger, level: Level): Filter {
+		const next: [string | Logger, Level][] = this.rules.map(r => [r[0], r[1]])
+		next.push([target, level])
+		return new Filter(this.fallback, next)
+	}
+
+	enabled(level: Level, scope: string = ""): bool {
+		let min = this.fallback
+		let best = -1
+		for (const [s, l] of this.rules) {
+			if (s.length >= best && startsWith(scope, s) && (scope.length == s.length || scope[s.length] == dot)) {
+				min = l
+				best = s.length
+			}
+		}
+		return atLeast(level, min)
+	}
+}
+
+function scopeOf(target: string | Logger): string { return if (target instanceof Logger) target.scope else target }
+
+/// Immutable logger; null handler or level delegates to the isolate's default at each call.
+export class Logger {
+	readonly handler: Handler | null
+	readonly level: Level | Filter | null
+	readonly scope: string
+	readonly fields: Field[]
+
+	constructor(handler: Handler | null = null, level: Level | Filter | null = null, scope = "", fields: Field[] = []) {
+		this.handler = handler
+		this.level = level
+		this.scope = scope
+		this.fields = fields
+	}
+
+	enabled(level: Level): bool {
+		const min = this.level ?? defaultLevel
+		return if (min instanceof Filter) min.enabled(level, this.scope) else atLeast(level, min)
+	}
+
+	/// Child logger with name appended to scope after a dot.
+	scoped(name: string): Logger {
+		if (name == "") {
+			return this
+		}
+		const scope = if (this.scope == "") name else `${this.scope}.${name}`
+		return new Logger(this.handler, this.level, scope, this.fields)
+	}
+
+	/// Child logger with fields prepended to every record.
+	with[T](fields: T): Logger {
+		return new Logger(this.handler, this.level, this.scope, joined(this.fields, fieldsOf(fields)))
+	}
+
+	log[T = null](level: Level, msg: string, fields: T | null = null) {
+		if (this.enabled(level)) {
+			this.emit(level, msg, fieldsOf(fields))
+		}
+	}
+
+	debug[T = null](msg: string, fields: T | null = null) { this.log("debug", msg, fields) }
+	info[T = null](msg: string, fields: T | null = null) { this.log("info", msg, fields) }
+	warn[T = null](msg: string, fields: T | null = null) { this.log("warn", msg, fields) }
+	error[T = null](msg: string, fields: T | null = null) { this.log("error", msg, fields) }
+
+	private emit(level: Level, msg: string, fields: Field[]) {
+		const r = { time: now(), level: level, scope: this.scope, msg: msg, fields: joined(this.fields, fields) }
+		(this.handler ?? defaultHandler).handle(r)
+	}
+}
+
+function joined(a: Field[], b: Field[]): Field[] {
+	if (a.length == 0) {
+		return b
+	}
+	const fs = a.slice(0, a.length)
+	fs.append(b)
+	return fs
+}
+
+let defaultHandler: Handler = if (env("LOG_FORMAT") == "json") new Json() else new Text()
+let defaultLevel: Level | Filter = initialLevel()
+
+const root = new Logger()
+
+function initialLevel(): Level | Filter {
+	const s = env("LOG_LEVEL")
+	if (s == null) {
+		return "info"
+	}
+	try {
+		return parseLevel(s)
+	} catch (e: ParseError) {
+		return "info"
+	}
+}
+
+/// Sets this isolate's default handler.
+export function setHandler(h: Handler) { defaultHandler = h }
+/// Sets this isolate's default level or filter.
+export function setLevel(level: Level | Filter) { defaultLevel = level }
+export function scoped(name: string): Logger { return root.scoped(name) }
+export function with[T](fields: T): Logger { return root.with(fields) }
+export function enabled(level: Level): bool { return root.enabled(level) }
+export function log[T = null](level: Level, msg: string, fields: T | null = null) { root.log(level, msg, fields) }
+export function debug[T = null](msg: string, fields: T | null = null) { root.log("debug", msg, fields) }
+export function info[T = null](msg: string, fields: T | null = null) { root.log("info", msg, fields) }
+export function warn[T = null](msg: string, fields: T | null = null) { root.log("warn", msg, fields) }
+export function error[T = null](msg: string, fields: T | null = null) { root.log("error", msg, fields) }
+
+function fieldsOf[T](v: T): Field[] {
+	const out: Field[] = []
+	flatten(out, "", v)
+	return out
+}
+
+function flatten[T](out: Field[], key: string, v: T): void {
+	switch (T.kind) {
+		case "object": for (const f of T.fields) {
+			flatten(out, if (key == "") f.name else `${key}.${f.name}`, v[f.name])
+		}
+		case "union": for (const M of T.members) {
+			if (v instanceof M) {
+				flatten(out, key, v)
+			}
+		}
+		case "null": if (key != "") {
+			out.push([key, null])
+		}
+		default: out.push([if (key == "") "value" else key, valueOf(v)])
+	}
+}
+
+function valueOf[T](v: T): Value {
+	if (T == json.Raw) {
+		return v
+	}
+	switch (T.kind) {
+		case "null", "bool", "string": return v
+		case "int": return if (v >= 0 && (v as u64) > 0x7fff_ffff_ffff_ffff) v as u64 else v as i64
+		case "float": return v as f64
+		case "literal": return valueOf[string | bool | i64 | null](T.value)
+		case "union": for (const M of T.members) {
+			if (v instanceof M) {
+				return valueOf(v)
+			}
+		}
+		case "array", "fixed", "tuple", "object": return new json.Raw(jsonOf(v))
+	}
+	return `${v}`
+}
+
+/// Non-throwing JSON: non-finite floats and classes become strings.
+function jsonOf[T](v: T): string {
+	if (T == json.Raw) {
+		return v.text
+	}
+	switch (T.kind) {
+		case "null", "bool", "int": return `${v}`
+		case "float": return if (isFinite(v)) `${v}` else json.quoted(`${v}`)
+		case "literal": return jsonOf[string | bool | i64 | null](T.value)
+		case "union": for (const M of T.members) {
+			if (v instanceof M) {
+				return jsonOf(v)
+			}
+		}
+		case "array", "fixed":
+			const es: string[] = []
+			for (const x of v) {
+				es.push(jsonOf(x))
+			}
+			return `[${es.join(",")}]`
+		case "tuple":
+			const es: string[] = []
+			for (const f of T.fields) {
+				es.push(jsonOf(v[f.name]))
+			}
+			return `[${es.join(",")}]`
+		case "object":
+			const es: string[] = []
+			for (const f of T.fields) {
+				es.push(`"${f.name}":${jsonOf(v[f.name])}`)
+			}
+			return `{${es.join(",")}}`
+	}
+	return json.quoted(`${v}`)
+}
+
+/// Single-line text handler: `2006-01-02T15:04:05Z WARN  [http] slow ms=12`. Escapes ASCII control characters.
+export class Text implements Handler {
+	/// Target writer; null for this isolate's stderr.
+	out: Writer | null
+	/// ANSI colour; null in constructor detects from NO_COLOR, TERM, FORCE_COLOR and isTerminal.
+	color: bool
+	/// Time zone; null omits timestamps.
+	zone: Zone | null = utc
+	/// Called on write failure; ignored if null.
+	onError: ((e: IoError) => void) | null = null
+
+	constructor(out: Writer | null = null, color: bool | null = null) {
+		this.out = out
+		this.color = color ?? autoColor(out)
+	}
+
+	handle(r: Record) {
+		const c = this.color
+		const parts: string[] = []
+		if (r.scope != "") {
+			parts.push(paint(c, "2", `[${clean(r.scope)}]`))
+		}
+		if (r.msg != "") {
+			parts.push(clean(r.msg))
+		}
+		for (const [k, v] of r.fields) {
+			parts.push(paint(c, "2", `${token(k)}=`) + text(v))
+		}
+		const [name, code] = label(r.level)
+		let line = if (this.zone == null) "" else paint(c, "2", rfc3339(r.time, this.zone)) + " "
+		line += paint(c, code, name)
+		if (parts.length > 0) {
+			line += (if (name.length == 4) "  " else " ") + parts.join(" ")
+		}
+		write(this.out, line + "\n", this.onError)
+	}
+}
+
+function autoColor(out: Writer | null): bool {
+	if ((env("NO_COLOR") ?? "") != "" || env("TERM") == "dumb") {
+		return false
+	}
+	const force = env("FORCE_COLOR") ?? ""
+	if (force != "" && force != "0") {
+		return true
+	}
+	const w = out ?? stderr
+	return w instanceof File && w.isTerminal()
+}
+
+function label(l: Level): [string, string] {
+	return switch (l) {
+		case "debug": ["DEBUG", "36"]
+		case "info": ["INFO", "32"]
+		case "warn": ["WARN", "33"]
+		case "error": ["ERROR", "1;31"]
+	}
+}
+
+function paint(on: bool, code: string, s: string): string { return if (on) `\x1b[${code}m${s}\x1b[0m` else s }
+
+function clean(s: string): string {
+	if (!s.some(isControl)) {
+		return s
+	}
+	let out = ""
+	for (const ch of s) {
+		out += if (isControl(ch)) escape(ch) else chr(ch)
+	}
+	return out
+}
+
+function token(s: string): string {
+	return if (s != ""
+		&& !s.some(ch => ch <= space || ch == equal || ch == quote || ch == backslash || isControl(ch))) s
+		else quoted(s)
+}
+
+function text(v: Value): string {
+	if (v instanceof string) {
+		return token(v)
+	}
+	if (v instanceof json.Raw) {
+		return clean(v.text)
+	}
+	return `${v}`
+}
+
+/// NDJSON handler; fields colliding with time/level/scope/msg are prefixed with "fields.".
+export class Json implements Handler {
+	/// Target writer; null for this isolate's stderr.
+	out: Writer | null
+	/// Time zone; null omits "time".
+	zone: Zone | null = utc
+	/// Called on write failure; ignored if null.
+	onError: ((e: IoError) => void) | null = null
+
+	constructor(out: Writer | null = null) { this.out = out }
+
+	handle(r: Record) {
+		let line = "{"
+		if (this.zone != null) {
+			line += `"time":${json.quoted(rfc3339(r.time, this.zone))},`
+		}
+		line += `"level":"${r.level}"`
+		if (r.scope != "") {
+			line += `,"scope":${json.quoted(r.scope)}`
+		}
+		line += `,"msg":${json.quoted(r.msg)}`
+		for (const [k, v] of r.fields) {
+			const reserved = k == "time" || k == "level" || k == "scope" || k == "msg"
+			line += `,${json.quoted(if (reserved) `fields.${k}` else k)}:${jsonOf(v)}`
+		}
+		write(this.out, line + "}\n", this.onError)
+	}
+}
+
+function write(out: Writer | null, line: string, onError: ((e: IoError) => void) | null) {
+	try {
+		(out ?? stderr).write(line)
+	} catch (e: IoError) {
+		onError?.(e)
+	}
+}

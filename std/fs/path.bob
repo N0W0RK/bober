@@ -1,6 +1,5 @@
-//! Slash-separated paths, after Go's path/filepath and Zig's std.fs.path.
-//! Everything is lexical: nothing reads the file system or the working directory,
-//! so ".." drops the name before it even when that name is a symlink.
+//! Slash-separated paths, after Go's path/filepath and Zig's std.fs.path. Purely lexical: ".." drops the name before it
+//! even when that name is a symlink.
 
 import { startsWith } from "../algo"
 import { backslash, caret, dot, exclamation, lbracket, minus, question, rbracket, slash, star } from "../ascii"
