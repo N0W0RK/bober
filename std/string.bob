@@ -1,11 +1,10 @@
-//! Helpers on strings, and integers parsed from them strictly: ASCII digits only, an optional `-`, no whitespace,
-//! prefixes or `_`.
+//! Helpers on strings, and integers parsed from them strictly: ASCII digits and an optional `-` only.
 
-import { backslash, cr, digit, isControl, isSpace, lf, minus, n, quote, r, rbrace, t, tab, toLower, u, x,
+import { backslash, cr, digit, isControl, isSpace, isUpper, lf, minus, n, quote, r, rbrace, t, tab, toLower, u, x,
 	zero } from "./ascii"
 
 import { endsWith, indexOf, startsWith } from "./algo"
-import { Integral } from "./types"
+import { Integral, ParseError } from "./types"
 
 /// The pieces of s between each sep, which must not be empty; [""] for an empty s.
 export function split(s: string, sep: string): string[] {
@@ -27,6 +26,9 @@ export function replace(s: string, from: string, to: string): string { return sp
 
 /// s with ASCII's letters in lower case.
 export function lower(s: string): string {
+	if (!s.some(isUpper)) {
+		return s
+	}
 	let out = ""
 	for (const ch of s) {
 		out += chr(toLower(ch))
@@ -172,18 +174,6 @@ export function escape(ch: u8): string {
 		case cr: "\\r"
 		case tab: "\\t"
 		default: if (isControl(ch)) `\\x${chr(digits[ch >> 4])}${chr(digits[ch & 15])}` else chr(ch)
-	}
-}
-
-/// Why a parse failed.
-export class ParseError {
-	kind: "syntax" | "range"
-	/// The offending character; for "range", the start of what is out of range.
-	at: i32
-
-	constructor(kind: "syntax" | "range", at: i32) {
-		this.kind = kind
-		this.at = at
 	}
 }
 

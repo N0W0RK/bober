@@ -1,0 +1,295 @@
+import { sort } from "../algo"
+import { Once } from "../compress/deflate"
+import { Gunzipper, gzip } from "../compress/gzip"
+import { decode } from "../encoding/base64"
+import * as fs from "../fs"
+import { Reader, readAll } from "../io"
+import { formatInt } from "../string"
+import { ParseError } from "../types"
+import { Header, Kind, Tar, Untar, extract, pack } from "./tar"
+
+class Sink {
+	s = ""
+
+	write(s: string) throws IoError { this.s += s }
+}
+
+/// A Reader of s a few bytes at a time.
+class Drip implements Reader {
+	private s: string
+	private at = 0
+
+	constructor(s: string) { this.s = s }
+
+	read(n: i32): string | null throws IoError {
+		if (this.at == this.s.length) {
+			return null
+		}
+		const k = if (this.s.length - this.at < 7) this.s.length - this.at else 7
+		this.at += k
+		return this.s.slice(this.at - k, this.at)
+	}
+}
+
+function entry(name: string, kind: Kind, content: string): Header {
+	const h = new Header()
+	h.name = name
+	h.kind = kind
+	if (kind == "file") {
+		h.size = content.length
+	} else {
+		h.linkName = content
+	}
+	return h
+}
+
+/// An archive of [name, kind, content or link] entries.
+function archive(entries: [string, Kind, string][]): string throws IoError {
+	const out = new Sink()
+	const t = new Tar(out)
+	for (const [name, kind, content] of entries) {
+		t.writeHeader(entry(name, kind, content))
+		if (kind == "file") {
+			t.write(content)
+		}
+	}
+	t.close()
+	return out.s
+}
+
+/// The entries of an archive as "name kind size link: content".
+function list(r: Reader): string[] throws IoError | ParseError {
+	const u = new Untar(r)
+	const out: string[] = []
+	while (true) {
+		const h = u.next()
+		if (h == null) {
+			return out
+		}
+		out.push(`${h.name} ${h.kind} ${h.size} ${h.linkName}: ${readAll(u)}`)
+	}
+}
+
+function repeat(s: string, n: i32): string {
+	let out = ""
+	for (const i of 1 ... n) {
+		out += s
+	}
+	return out
+}
+
+const long = repeat("d", 60) + "/" + repeat("f", 60)
+
+test "entries round trip, a long name split or in a PAX record" {
+	const a = archive([
+		["a/", "dir", ""],
+		["a/f", "file", "hello"],
+		["a/l", "symlink", "f"],
+		["a/h", "link", "a/f"],
+		["e", "file", ""],
+		[long, "file", "x"],
+		[repeat("p", 120) + "/x", "file", "y"],
+		["x/" + repeat("p", 120), "file", "z"],
+		["s", "symlink", repeat("t", 120)]
+	])
+	assert a.length % 512 == 0
+	assert list(new Drip(a))
+		== ["a/ dir 0 : ", "a/f file 5 : hello", "a/l symlink 0 f: ", "a/h link 0 a/f: ", "e file 0 : ",
+			`${long} file 1 : x`, `${repeat("p", 120)}/x file 1 : y`, `x/${repeat("p", 120)} file 1 : z`,
+			`s symlink 0 ${repeat("t", 120)}: `]
+}
+
+test "numbers ustar cannot hold are in PAX records" {
+	const h = entry("big", "file", "")
+	h.uid = 1 << 40
+	h.modified = -5000000000
+	h.uname = repeat("u", 40)
+	h.mode = 0o4755
+	const out = new Sink()
+	const t = new Tar(out)
+	t.writeHeader(h)
+	t.close()
+	const r = new Untar(new Once(out.s))
+	const g = r.next()!
+	assert g.uid == 1 << 40 && g.modified == -5000000000 && g.uname == repeat("u", 40) && g.mode == 0o4755
+	assert r.next() == null && r.next() == null
+}
+
+test "a writer holds an entry to its size" {
+	const t = new Tar(new Sink())
+	t.writeHeader(entry("f", "file", "abc"))
+	assert t.write("abcd") throws new IoError("InvalidInput", "tar", "f")
+	t.write("ab")
+	assert t.close() throws new IoError("InvalidInput", "tar", "f")
+	const out = new Sink()
+	const u = new Tar(out)
+	u.close()
+	u.close()
+	assert out.s.length == 1024
+}
+
+test "reads GNU tar's long names and base-256 numbers, and PAX records after a global header" {
+	// GNU tar 1.35 --format=gnu -V vol --group=3000000 --mtime=@1 -b1, gzipped: a volume header, skipped, a file of the
+	// 121-byte path long and a symlink to 110 bytes.
+	const gnu = "H4sIAAAAAAACA+2XvwrCMBCHb/Yp8gK2l3/N6m5md0EsorSgrbOP5uRzea1gpYJLSSzkPggJWQK5fPcj1/oEc0BajQYVDQmISksN"
+		+ "YgNMaLI8y1e+rkp/qI6BzkCiMKafifGM0qn3+rXvnKP6+xgX0F6a7VmIVOu/m0C+nwCrl0z9e/+Lwf9bd/DycR+UNx/+U//X1BEQ"
+		+ "BLL/wSmrdsEWcP7/Nf+t+85/C2LN/geniQr7Njdi/P46qcnoH/mPo/y30hQgVIwnmbj/DMOkyxPYWFGBABQAAA=="
+	const r = new Untar(new Gunzipper(new Once(decode(gnu))))
+	const f = r.next()!
+	assert f.name == long && f.kind == "file" && f.gid == 3000000 && f.modified == 1000000000 && f.mode == 0o664
+	assert readAll(r) == "gnu\n"
+	const l = r.next()!
+	assert l.name == "l" && l.kind == "symlink" && l.linkName == repeat("t", 110) && r.next() == null
+	// Python's tarfile, PAX_FORMAT with a global comment, gzipped: a file of a 122-byte path, its mtime 1700000000.5.
+	const pax = "H4sIAAAAAAACA+3VMQ7CIBiGYeaeghO0QItMTRwdvQLWRh3QRjHh+LYxxsSkY6ux77NAvoXh54O8yIv11qdN6/ftVUxCPY2tSmn3"
+		+ "3g+57hMj5EHM4H6L/tofL5ZJW9lcQmjPsfa7JhNYlvwH+m9K89l/o/v+J/o/ff9LIzsfj3X3JUXKjJEhnkJba/e6A7nlKZrFHCMe"
+		+ "BuqsHf//VSV0ZU3lnKqGvCydWgmp6P/08/eJpgEAAAAAAAAAAADAH3gAYnSm2wAoAAA="
+	const p = new Untar(new Gunzipper(new Once(decode(pax))))
+	const x = p.next()!
+	assert x.name == repeat("p", 120) + "/x" && x.modified == 1700000000500000000 && x.mode == 0o755
+	assert readAll(p) == "pax\n" && p.next() == null
+}
+
+test "gzip goes around it" {
+	const a = archive([["f", "file", "zipped"]])
+	assert list(new Gunzipper(new Once(gzip(a)))) == ["f file 6 : zipped"]
+}
+
+test "a bad header or a cut archive is a ParseError" {
+	const a = archive([["f", "file", "hello"], ["g", "file", "x"]])
+	assert list(new Once(a.slice(0, 100) + "x" + a.slice(101, a.length))) throws new ParseError("syntax", 0)
+	assert list(new Once(a.slice(0, 1024 + 300))) throws new ParseError("syntax", 1024)
+	assert list(new Once(a.slice(0, 1024 + 512 + 1))) throws new ParseError("syntax", 1024 + 512 + 1)
+	assert list(new Once(a.slice(0, 1024) + repeat("x", 512))) throws new ParseError("syntax", 1024)
+	const r = new Untar(new Once(a.slice(0, 514)))
+	r.next()
+	assert r.read(100) == "he"
+	assert r.read(100) throws new IoError("Protocol", "untar", "byte 514")
+	// Ends without zero blocks, or after one.
+	assert list(new Once(a.slice(0, 2048))).length == 2 && list(new Once(a.slice(0, 2560))).length == 2
+	assert list(new Once(a.slice(0, 2560) + a.slice(0, 512))) throws new ParseError("syntax", 2048)
+}
+
+test "bytes changed at random are read or a ParseError" {
+	const a = archive([
+		["a/", "dir", ""],
+		["a/f", "file", "hello"],
+		[long, "file", "x"],
+		["s", "symlink", repeat("t", 120)]
+	])
+	let seed: u32 = 1
+	for (const i of 1 ... 2000) {
+		let s = a
+		for (const k of 1 ... 3) {
+			seed = seed * 1664525 + 1013904223
+			const at = ((seed >> 8) % (a.length as u32)) as i32
+			s = s.slice(0, at) + chr((seed >> 24) as u8) + s.slice(at + 1, s.length)
+		}
+		try {
+			list(new Once(s))
+		} catch (e: ParseError | IoError) {
+			assert e instanceof ParseError || e.kind == "Protocol"
+		}
+	}
+}
+
+/// The tree under root, as pack orders it: "path dir", "path -> link" or "path executable content".
+function tree(root: string, rel = "", out: string[] = []): string[] throws IoError {
+	const names = fs.readDir(`${root}/${rel}`).map(e => e.name)
+	sort(names)
+	for (const name of names) {
+		const p = if (rel == "") name else `${rel}/${name}`
+		const i = fs.lstat(`${root}/${p}`)
+		if (i.isDirectory) {
+			out.push(`${p} dir`)
+			tree(root, p, out)
+		} else if (i.isSymlink) {
+			out.push(`${p} -> ${fs.readLink(`${root}/${p}`)}`)
+		} else {
+			out.push(`${p} ${(i.mode & 0o111) != 0} ${fs.readFile(`${root}/${p}`)}`)
+		}
+	}
+	return out
+}
+
+test "pack and extract round trip, deterministically" {
+	const root = fs.makeTempDir("bober-tar-")
+	fs.mkdirAll(`${root}/src/a/b`)
+	fs.mkdir(`${root}/src/empty`)
+	fs.writeFile(`${root}/src/a/f`, "hello")
+	fs.writeFile(`${root}/src/a/b/run`, "#!/bin/sh\n")
+	fs.chmod(`${root}/src/a/b/run`, 0o700)
+	fs.writeFile(`${root}/src/a.txt`, "")
+	fs.symlink("a/f", `${root}/src/l`)
+	const out = new Sink()
+	pack(`${root}/src`, out)
+	const again = new Sink()
+	pack(`${root}/src`, again)
+	assert out.s == again.s
+	assert list(new Once(out.s))
+		== ["a/ dir 0 : ", "a/b/ dir 0 : ", "a/b/run file 10 : #!/bin/sh\n", "a/f file 5 : hello", "a.txt file 0 : ",
+			"empty/ dir 0 : ", "l symlink 0 a/f: "]
+	const u = new Untar(new Once(out.s))
+	u.next()
+	u.next()
+	const run = u.next()!
+	assert run.mode == 0o755 && run.modified == 0 && run.uid == 0 && run.uname == ""
+	extract(new Once(out.s), `${root}/dst`)
+	assert tree(`${root}/dst`) == tree(`${root}/src`)
+	fs.removeAll(root)
+}
+
+test "extract writes nothing outside its directory" {
+	const root = fs.makeTempDir("bober-tar-")
+	const fails = (entries: [string, Kind, string][], e: IoError) => {
+		const dir = `${root}/d`
+		assert extract(new Once(archive(entries)), dir) throws e
+		fs.removeAll(dir)
+	}
+	fails([["../x", "file", "no"]], new IoError("InvalidInput", "extract", "../x"))
+	fails([["a/../../x", "file", "no"]], new IoError("InvalidInput", "extract", "a/../../x"))
+	fails([["/x", "file", "no"]], new IoError("InvalidInput", "extract", "/x"))
+	fails([["a", "symlink", "b"], ["a/x", "file", "no"]], new IoError("AlreadyExists", "mkdir", `${root}/d/a`))
+	fails([["a", "symlink", "b"], ["a", "file", "no"]], new IoError("AlreadyExists", "open", `${root}/d/a`))
+	fails([["f", "file", "x"], ["f", "file", "y"]], new IoError("AlreadyExists", "open", `${root}/d/f`))
+	fails([["h", "link", "../x"]], new IoError("InvalidInput", "extract", "h"))
+	fails([["a", "symlink", root]], new IoError("InvalidInput", "extract", "a"))
+	fails([["a/l", "symlink", "../../x"]], new IoError("InvalidInput", "extract", "a/l"))
+	fails([["r/x", "symlink", ".."], ["r/s", "symlink", "x/../.."]], new IoError("InvalidInput", "extract", "r/s"))
+	assert tree(root) == []
+	// A hard link copies a file written before.
+	extract(new Once(archive([["f", "file", "x"], ["h", "link", "f"], ["l", "symlink", "./f"]])), `${root}/d`)
+	assert tree(`${root}/d`) == ["f false x", "h false x", "l -> ./f"]
+	fs.removeAll(`${root}/d`)
+	// Its link's .. goes by name, not through a symlink: h is f, not o/f.
+	extract(new Once(archive([
+		["f", "file", "x"],
+		["o/s/", "dir", ""],
+		["o/f", "file", "secret"],
+		["s", "symlink", "o/s"],
+		["h", "link", "s/../f"]
+	])), `${root}/d`)
+	assert fs.readFile(`${root}/d/h`) == "x"
+	fs.removeAll(`${root}/d`)
+	// GNU tar's ./ names.
+	extract(new Once(archive([["./", "dir", ""], ["./a/", "dir", ""], ["./a/f", "file", "x"]])), `${root}/d`)
+	assert tree(`${root}/d`) == ["a dir", "a/f false x"]
+	fs.removeAll(root)
+}
+
+/// a with the header block at at of type flag flag, its checksum made anew.
+function retyped(a: string, at: i32, flag: string): string {
+	const b = a.slice(at, at + 148) + "        " + flag + a.slice(at + 157, at + 512)
+	let sum = 0
+	for (const c of b) {
+		sum += c
+	}
+	const check = formatInt(sum, 8)
+	return a.slice(0, at + 148) + "000000".slice(0, 6 - check.length) + check + "\0 " + b.slice(156, 512)
+		+ a.slice(at + 512, a.length)
+}
+
+test "an entry of an unknown type flag is skipped, with the PAX records and long names before it" {
+	const a = archive([[repeat("p", 120), "fifo", ""], ["f", "file", "x"]])
+	assert list(new Once(retyped(a, 1024, "D"))) == ["f file 1 : x"]
+}

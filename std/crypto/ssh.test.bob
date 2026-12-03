@@ -1,0 +1,130 @@
+import { ed25519Sign } from "./curve25519"
+import { CryptoError } from "./error"
+import { agentKeys, formatPublicKey, parsePrivateKey, parsePublicKey, verify } from "./ssh"
+import { decode } from "../encoding/base64"
+import { makeTempDir, remove } from "../fs"
+import { Conn, listen, Listener } from "../net"
+import { replace } from "../string"
+
+// Throwaway keys made for these tests by ssh-keygen -t ed25519 (OpenSSH 10.2), with -N hunter2 for the locked one, and
+// -t rsa -b 1024; the signatures by ssh-keygen -Y sign -n file, of message.
+const key = `-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACByl73TDomlpHrfV8zSSUeJQPREjbuZ8o5EmJCsAMLmOwAAAIhFd/5GRXf+
+RgAAAAtzc2gtZWQyNTUxOQAAACByl73TDomlpHrfV8zSSUeJQPREjbuZ8o5EmJCsAMLmOw
+AAAECLNoCqw3mKFQkkAOlAQ7smMKQDkKOYxRwaOZX1/q313XKXvdMOiaWket9XzNJJR4lA
+9ESNu5nyjkSYkKwAwuY7AAAABHRlc3QB
+-----END OPENSSH PRIVATE KEY-----
+`
+
+const pubLine = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHKXvdMOiaWket9XzNJJR4lA9ESNu5nyjkSYkKwAwuY7 test"
+
+const locked = `-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBu0ZV6mb
+yRWZXdAApsQkQ2AAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIFBKG2nC/gBFu00p
+zMB2xxKcg9o8u8fNmUZdSkV2Mme9AAAAkN3p2zyR+K6IyEckpRmM72xToo9ntVfU+Z1/Vs
+AY8716ZhLbTnlqZhlVdy+LgUyCZsbpVkeunTM2DO82s1PDE4Pa7g1ndu7X9WZur4T5tGLP
+pr+mNPU5VcGjHd8vL4KO2M6LKvwFpfr9ZN8uQa7xD0VAwGM4LvT8kfrl7fCfCVRH/4VSgi
+p1oVjvtd18649obQ==
+-----END OPENSSH PRIVATE KEY-----
+`
+
+const lockedPubLine = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFBKG2nC/gBFu00pzMB2xxKcg9o8u8fNmUZdSkV2Mme9 locked"
+
+const rsaPubLine = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQCpnXMX3CrtaOwmTrSyyG+9wdIG/vWAd1tXYkPMUw+I5nvplq34qRQYGO2hzG+Z1"
+	+ "FpnJOxvefTpwNZi+tDlFFMaPtXllCdiVLlQhQtW5mr+rehMwHAjHCMSFAXH2ykIkS0XSjMsWRre0tjqmAu2kSzpslXJw+AbhCk4CnrQLyLctw== rsa"
+
+const message = "hello bober"
+
+const signature = `-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgcpe90w6JpaR631fM0klHiUD0RI
+27mfKORJiQrADC5jsAAAAEZmlsZQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUx
+OQAAAEAqmZcthFyYUZyOW+zWpSNBddEQHmgFHTRzcJ7lX5JNV+g5bF5s/rU5/YCpaq6+x4
+qJBi8nBDTxhqZ10753bsAL
+-----END SSH SIGNATURE-----
+`
+
+// By -O hashalg=sha256.
+const sha256Signature = `-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgcpe90w6JpaR631fM0klHiUD0RI
+27mfKORJiQrADC5jsAAAAEZmlsZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gtZWQyNTUx
+OQAAAECIEaLLOnuxggUgwwweWZbBX+tA/o4G3R7iT5qj7pPvlftH1Al8qNryXLQIyGNtCi
+TEWSDJyhf/JWAdYmGuDTMG
+-----END SSH SIGNATURE-----
+`
+
+const seed = decode("izaAqsN5ihUJJADpQEO7JjCkA5CjmMUcGjmV9f6t9d0=")
+const unsupported = new CryptoError("a key of type ssh-rsa: only ssh-ed25519 is supported")
+
+test "public key lines" {
+	const pub = parsePublicKey(pubLine)
+	assert formatPublicKey(pub, "test") == pubLine && parsePublicKey(formatPublicKey(pub)) == pub
+	assert parsePublicKey(rsaPubLine) throws unsupported
+	assert parsePublicKey("ssh-ed25519 AAAA") throws new CryptoError("public key is cut short")
+}
+
+test "sign as ssh-keygen does, and verify" {
+	const signer = parsePrivateKey(key)
+	assert signer.pub == parsePublicKey(pubLine) && signer.sign("file", message) == signature
+	assert verify(signature, "file", message) == signer.pub && verify(sha256Signature, "file", message) == signer.pub
+	assert verify(signature, "git", message) throws new CryptoError("signed for namespace file, not git")
+	const mismatch = new CryptoError("the signature does not match the message")
+	assert verify(signature, "file", "hello bobeR") throws mismatch
+	assert verify(replace(signature, "qJBi8", "qJBi9"), "file", message) throws mismatch
+	assert verify(replace(signature, "bsAL", ""), "file", message) throws new CryptoError("signature is cut short")
+	assert verify(replace(signature, "bsAL", "bsALAAAA"), "file",
+		message) throws new CryptoError("signature has bytes past its end")
+	assert verify(replace(signature, "BEGIN", "START"), "file", message) throws new CryptoError("not between -----BEGIN SSH SIGNATURE----- and -----END SSH SIGNATURE----- lines")
+	assert signer.sign("", message) throws new CryptoError("an empty namespace")
+}
+
+test "a passphrase-protected key signs only by an agent" {
+	assert parsePrivateKey(locked) throws new CryptoError("the key is passphrase-protected, which bober does not decrypt: ssh-add it to an ssh-agent")
+}
+
+/// n as a big-endian uint32.
+function be(n: i32): string { return chr((n >> 24) as u8) + chr((n >> 16) as u8) + chr((n >> 8) as u8) + chr(n as u8) }
+
+/// One length-prefixed message of c.
+function request(c: Conn): string throws IoError {
+	let r = ""
+	while (r.length < 4 || r.length < 4 + ((r[2] as i32) << 8 | (r[3] as i32))) {
+		r += c.read(1024) ?? ""
+	}
+	return r
+}
+
+/// A fake ssh-agent on l for n connections, holding an RSA key and the key of seed, whose blob is the 51 bytes after a
+/// sign request's type and length.
+function agent(l: Listener, n: i32) throws IoError | CryptoError {
+	const rsa = decode(rsaPubLine.slice(8, rsaPubLine.length - 4))
+	const ed = decode(pubLine.slice(12, pubLine.length - 5))
+	for (const _ of 1 ... n) {
+		const c = l.accept()
+		const r = request(c)
+		let reply = chr(5)
+		if (r[4] == 11) {
+			reply = chr(12) + be(2) + be(rsa.length) + rsa + be(3) + "rsa" + be(ed.length) + ed + be(4) + "test"
+		} else if (r.slice(9, 60) == ed) {
+			const sig = "\0\0\0\x0bssh-ed25519\0\0\0\x40" + ed25519Sign(seed, r.slice(64, r.length - 4))
+			reply = chr(14) + be(sig.length) + sig
+		}
+		c.write(be(reply.length) + reply)
+		c.close()
+	}
+}
+
+test "sign by an ssh-agent" {
+	const dir = makeTempDir("bober-ssh-")
+	const sock = `${dir}/agent`
+	const l = listen(`unix:${sock}`)
+	const served = async agent(l, 3)
+	const keys = agentKeys(sock)
+	assert keys.length == 1 && keys[0].pub == parsePublicKey(pubLine) && keys[0].sign("file", message) == signature
+	const other = parsePrivateKey(locked, sock)
+	assert other.pub == parsePublicKey(lockedPubLine)
+	assert other.sign("file", message) throws new CryptoError("the ssh-agent does not hold the key: ssh-add it")
+	await served
+	l.close()
+	remove(dir)
+}

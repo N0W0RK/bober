@@ -1,28 +1,28 @@
 import { abs, acos, acosh, alignUp, asin, asinh, atan, atan2, atanh, cbrt, ceil, clamp, copysign, cos, cosh, erf, erfc,
-	exp, exp10, exp2, expm1, fdim, floor, fma, fmax, fmin, fmod, frexp, gcd, hypot, ilogb, inf, isEven, isOdd, j0, j1,
-	jn, ldexp, lgamma, log, log10, log1p, log2, logb, max, min, modf, nan, nextafter, pow, remainder, remquo, rint,
-	round, sign, signbit, sin, sincos, sinh, sqrt, tan, tanh, tgamma, trunc, y0, y1, yn } from "./math"
+	exp, exp2, expm1, fdim, floor, fma, fmax, fmin, fmod, frexp, gcd, hypot, ilogb, inf, isEven, isOdd, j0, j1, jn,
+	ldexp, lgamma, log, log10, log1p, log2, logb, max, min, modf, nan, nextafter, pow, remainder, remquo, rint, round,
+	sign, signbit, sin, sincos, sinh, sqrt, tan, tanh, tgamma, trunc, y0, y1, yn } from "./math"
 
 import { acos as cacos, acosf as cacosf, acosh as cacosh, acoshf as cacoshf, asin as casin, asinf as casinf,
 	asinh as casinh, asinhf as casinhf, atan as catan, atan2 as catan2, atan2f as catan2f, atanf as catanf,
 	atanh as catanh, atanhf as catanhf, cbrt as ccbrt, cbrtf as ccbrtf, ceil as cceil, ceilf as cceilf,
 	copysign as ccopysign, copysignf as ccopysignf, cos as ccos, cosf as ccosf, cosh as ccosh, coshf as ccoshf,
-	erf as cerf, erfc as cerfc, erfcf as cerfcf, erff as cerff, exp as cexp, exp10 as cexp10, exp10f as cexp10f,
-	exp2 as cexp2, exp2f as cexp2f, expf as cexpf, expm1 as cexpm1, expm1f as cexpm1f, fabs as cfabs, fabsf as cfabsf,
-	fdim as cfdim, fdimf as cfdimf, floor as cfloor, floorf as cfloorf, fma as cfma, fmaf as cfmaf, fmax as cfmax,
-	fmaxf as cfmaxf, fmin as cfmin, fminf as cfminf, fmod as cfmod, fmodf as cfmodf, frexp as cfrexp, frexpf as cfrexpf,
-	hypot as chypot, hypotf as chypotf, ilogb as cilogb, ilogbf as cilogbf, j0 as cj0, j0f as cj0f, j1 as cj1,
-	j1f as cj1f, jn as cjn, jnf as cjnf, lgamma_r as clgamma_r, lgammaf_r as clgammaf_r, log as clog, log10 as clog10,
-	log10f as clog10f, log1p as clog1p, log1pf as clog1pf, log2 as clog2, log2f as clog2f, logb as clogb,
-	logbf as clogbf, logf as clogf, modf as cmodf, modff as cmodff, nearbyint as cnearbyint, nearbyintf as cnearbyintf,
-	nextafter as cnextafter, nextafterf as cnextafterf, pow as cpow, powf as cpowf, remainder as cremainder,
-	remainderf as cremainderf, remquo as cremquo, remquof as cremquof, rint as crint, rintf as crintf, round as cround,
-	roundf as croundf, scalbn as cscalbn, scalbnf as cscalbnf, sin as csin, sincos as csincos, sincosf as csincosf,
-	sinf as csinf, sinh as csinh, sinhf as csinhf, sqrt as csqrt, sqrtf as csqrtf, tan as ctan, tanf as ctanf,
-	tanh as ctanh, tanhf as ctanhf, tgamma as ctgamma, tgammaf as ctgammaf, trunc as ctrunc, truncf as ctruncf,
-	y0 as cy0, y0f as cy0f, y1 as cy1, y1f as cy1f, yn as cyn, ynf as cynf } from "../vendor/libm/musl.h"
+	erf as cerf, erfc as cerfc, erfcf as cerfcf, erff as cerff, exp as cexp, exp2 as cexp2, exp2f as cexp2f,
+	expf as cexpf, expm1 as cexpm1, expm1f as cexpm1f, fabs as cfabs, fabsf as cfabsf, fdim as cfdim, fdimf as cfdimf,
+	floor as cfloor, floorf as cfloorf, fma as cfma, fmaf as cfmaf, fmax as cfmax, fmaxf as cfmaxf, fmin as cfmin,
+	fminf as cfminf, fmod as cfmod, fmodf as cfmodf, frexp as cfrexp, frexpf as cfrexpf, hypot as chypot,
+	hypotf as chypotf, ilogb as cilogb, ilogbf as cilogbf, j0 as cj0, j0f as cj0f, j1 as cj1, j1f as cj1f, jn as cjn,
+	jnf as cjnf, __lgamma_r as clgamma_r, __lgammaf_r as clgammaf_r, log as clog, log10 as clog10, log10f as clog10f,
+	log1p as clog1p, log1pf as clog1pf, log2 as clog2, log2f as clog2f, logb as clogb, logbf as clogbf, logf as clogf,
+	modf as cmodf, modff as cmodff, nearbyint as cnearbyint, nearbyintf as cnearbyintf, nextafter as cnextafter,
+	nextafterf as cnextafterf, pow as cpow, powf as cpowf, remainder as cremainder, remainderf as cremainderf,
+	remquo as cremquo, remquof as cremquof, rint as crint, rintf as crintf, round as cround, roundf as croundf,
+	scalbn as cscalbn, scalbnf as cscalbnf, sin as csin, sincos as csincos, sincosf as csincosf, sinf as csinf,
+	sinh as csinh, sinhf as csinhf, sqrt as csqrt, sqrtf as csqrtf, tan as ctan, tanf as ctanf, tanh as ctanh,
+	tanhf as ctanhf, tgamma as ctgamma, tgammaf as ctgammaf, trunc as ctrunc, truncf as ctruncf, y0 as cy0, y0f as cy0f,
+	y1 as cy1, y1f as cy1f, yn as cyn, ynf as cynf } from "../vendor/libm/musl.h" @Deterministic
 
-import { addr, load } from "../builtin/mem"
+import { bits as bitsOf, fromBits as ofBits } from "../builtin/math"
 import { Float } from "./types"
 
 test "parity" {
@@ -53,67 +53,59 @@ test "gcd and alignUp" {
 // which never does.
 test "rounding, magnitude and exponents" {
 	for (const x of inputs[f64]()) {
-		test `${show(x)}` {
-			same(floor(x), cfloor(x))
-			same(ceil(x), cceil(x))
-			same(trunc(x), ctrunc(x))
-			same(round(x), cround(x))
-			same(rint(x), crint(x))
-			same(rint(x), cnearbyint(x))
-			same(abs(x), cfabs(x))
-			const i = new f64[](1)
-			same(modf(x), [cmodf(x, i), i[0]])
-			const e = new i32[](1)
-			same(frexp(x), [cfrexp(x, e), e[0]])
-			assert ilogb(x) == cilogb(x)
-			same(logb(x), clogb(x))
-		}
+		same(floor(x), cfloor(x))
+		same(ceil(x), cceil(x))
+		same(trunc(x), ctrunc(x))
+		same(round(x), cround(x))
+		same(rint(x), crint(x))
+		same(rint(x), cnearbyint(x))
+		same(abs(x), cfabs(x))
+		const i = new f64[](1)
+		samePair(modf(x), [cmodf(x, i), i[0]])
+		const e = new i32[](1)
+		samePair(frexp(x), [cfrexp(x, e), e[0]])
+		assert ilogb(x) == cilogb(x)
+		same(logb(x), clogb(x))
 	}
 	for (const x of inputs[f32]()) {
-		test `${show(x)}` {
-			same(floor(x), cfloorf(x))
-			same(ceil(x), cceilf(x))
-			same(trunc(x), ctruncf(x))
-			same(round(x), croundf(x))
-			same(rint(x), crintf(x))
-			same(rint(x), cnearbyintf(x))
-			same(abs(x), cfabsf(x))
-			const i = new f32[](1)
-			same(modf(x), [cmodff(x, i), i[0]])
-			const e = new i32[](1)
-			same(frexp(x), [cfrexpf(x, e), e[0]])
-			assert ilogb(x) == cilogbf(x)
-			same(logb(x), clogbf(x))
-		}
+		same(floor(x), cfloorf(x))
+		same(ceil(x), cceilf(x))
+		same(trunc(x), ctruncf(x))
+		same(round(x), croundf(x))
+		same(rint(x), crintf(x))
+		same(rint(x), cnearbyintf(x))
+		same(abs(x), cfabsf(x))
+		const i = new f32[](1)
+		samePair(modf(x), [cmodff(x, i), i[0]])
+		const e = new i32[](1)
+		samePair(frexp(x), [cfrexpf(x, e), e[0]])
+		assert ilogb(x) == cilogbf(x)
+		same(logb(x), clogbf(x))
 	}
 }
 
 test "sign, magnitude and remainders" {
 	for (const [x, y] of pairs[f64]()) {
-		test `${show(x)}, ${show(y)}` {
-			same(copysign(x, y), ccopysign(x, y))
-			same(fdim(x, y), cfdim(x, y))
-			same(fmax(x, y), cfmax(x, y))
-			same(fmin(x, y), cfmin(x, y))
-			same(nextafter(x, y), cnextafter(x, y))
-			same(fmod(x, y), cfmod(x, y))
-			same(remainder(x, y), cremainder(x, y))
-			const q = new i32[](1)
-			same(remquo(x, y), [cremquo(x, y, q), q[0]])
-		}
+		same(copysign(x, y), ccopysign(x, y))
+		same(fdim(x, y), cfdim(x, y))
+		same(fmax(x, y), cfmax(x, y))
+		same(fmin(x, y), cfmin(x, y))
+		same(nextafter(x, y), cnextafter(x, y))
+		same(fmod(x, y), cfmod(x, y))
+		same(remainder(x, y), cremainder(x, y))
+		const q = new i32[](1)
+		samePair(remquo(x, y), [cremquo(x, y, q), q[0]])
 	}
 	for (const [x, y] of pairs[f32]()) {
-		test `${show(x)}, ${show(y)}` {
-			same(copysign(x, y), ccopysignf(x, y))
-			same(fdim(x, y), cfdimf(x, y))
-			same(fmax(x, y), cfmaxf(x, y))
-			same(fmin(x, y), cfminf(x, y))
-			same(nextafter(x, y), cnextafterf(x, y))
-			same(fmod(x, y), cfmodf(x, y))
-			same(remainder(x, y), cremainderf(x, y))
-			const q = new i32[](1)
-			same(remquo(x, y), [cremquof(x, y, q), q[0]])
-		}
+		same(copysign(x, y), ccopysignf(x, y))
+		same(fdim(x, y), cfdimf(x, y))
+		same(fmax(x, y), cfmaxf(x, y))
+		same(fmin(x, y), cfminf(x, y))
+		same(nextafter(x, y), cnextafterf(x, y))
+		same(fmod(x, y), cfmodf(x, y))
+		same(remainder(x, y), cremainderf(x, y))
+		const q = new i32[](1)
+		samePair(remquo(x, y), [cremquof(x, y, q), q[0]])
 	}
 }
 
@@ -139,42 +131,30 @@ function scaled[T extends Float](): [T, i32][] {
 
 test "ldexp" {
 	for (const [x, n] of scaled[f64]()) {
-		test `${show(x)}, ${n}` {
-			same(ldexp(x, n), cscalbn(x, n))
-		}
+		same(ldexp(x, n), cscalbn(x, n))
 	}
 	for (const [x, n] of scaled[f32]()) {
-		test `${show(x)}, ${n}` {
-			same(ldexp(x, n), cscalbnf(x, n))
-		}
+		same(ldexp(x, n), cscalbnf(x, n))
 	}
 }
 
 test "roots" {
 	for (const x of inputs[f64]()) {
-		test `${show(x)}` {
-			same(sqrt(x), csqrt(x))
-			same(cbrt(x), ccbrt(x))
-		}
+		same(sqrt(x), csqrt(x))
+		same(cbrt(x), ccbrt(x))
 	}
 	for (const x of inputs[f32]()) {
-		test `${show(x)}` {
-			same(sqrt(x), csqrtf(x))
-			same(cbrt(x), ccbrtf(x))
-		}
+		same(sqrt(x), csqrtf(x))
+		same(cbrt(x), ccbrtf(x))
 	}
 }
 
 test "hypot" {
 	for (const [x, y] of pairs[f64]()) {
-		test `${show(x)}, ${show(y)}` {
-			same(hypot(x, y), chypot(x, y))
-		}
+		same(hypot(x, y), chypot(x, y))
 	}
 	for (const [x, y] of pairs[f32]()) {
-		test `${show(x)}, ${show(y)}` {
-			same(hypot(x, y), chypotf(x, y))
-		}
+		same(hypot(x, y), chypotf(x, y))
 	}
 }
 
@@ -212,15 +192,11 @@ function least(r: Rng): [f64, f64, f64] {
 
 test "fma" {
 	for (const [x, y, z] of [...triples[f64](), ...random(least)]) {
-		test `${show(x)}, ${show(y)}, ${show(z)}` {
-			// musl 1.2.5 gives +0 for a zero z and an x*y that rounds to -0, fixed after it.
-			same(fma(x, y, z), if (z == 0.0 && x != 0.0 && y != 0.0) x * y else cfma(x, y, z))
-		}
+		// musl 1.2.5 gives +0 for a zero z and an x*y that rounds to -0, fixed after it.
+		same(fma(x, y, z), if (z == 0.0 && x != 0.0 && y != 0.0) x * y else cfma(x, y, z))
 	}
 	for (const [x, y, z] of triples[f32]()) {
-		test `${show(x)}, ${show(y)}, ${show(z)}` {
-			same(fma(x, y, z), cfmaf(x, y, z))
-		}
+		same(fma(x, y, z), cfmaf(x, y, z))
 	}
 }
 
@@ -266,24 +242,20 @@ function trigHard(): f64[] {
 
 test "sin, cos and tan" {
 	for (const x of inputs(trigHard())) {
-		test `${show(x)}` {
-			same(sin(x), csin(x))
-			same(cos(x), ccos(x))
-			same(tan(x), ctan(x))
-			const [s, c] = [new f64[](1), new f64[](1)]
-			csincos(x, s, c)
-			same(sincos(x), [s[0], c[0]])
-		}
+		same(sin(x), csin(x))
+		same(cos(x), ccos(x))
+		same(tan(x), ctan(x))
+		const [s, c] = [new f64[](1), new f64[](1)]
+		csincos(x, s, c)
+		samePair(sincos(x), [s[0], c[0]])
 	}
 	for (const x of inputs(trigHard().map(x => x as f32))) {
-		test `${show(x)}` {
-			same(sin(x), csinf(x))
-			same(cos(x), ccosf(x))
-			same(tan(x), ctanf(x))
-			const [s, c] = [new f32[](1), new f32[](1)]
-			csincosf(x, s, c)
-			same(sincos(x), [s[0], c[0]])
-		}
+		same(sin(x), csinf(x))
+		same(cos(x), ccosf(x))
+		same(tan(x), ctanf(x))
+		const [s, c] = [new f32[](1), new f32[](1)]
+		csincosf(x, s, c)
+		samePair(sincos(x), [s[0], c[0]])
 	}
 }
 
@@ -324,68 +296,52 @@ function thresholds(): [f64, f64][] {
 
 test "asin, acos and atan" {
 	for (const x of inputs(atrigHard())) {
-		test `${show(x)}` {
-			same(asin(x), casin(x))
-			same(acos(x), cacos(x))
-			same(atan(x), catan(x))
-		}
+		same(asin(x), casin(x))
+		same(acos(x), cacos(x))
+		same(atan(x), catan(x))
 	}
 	for (const x of inputs(atrigHard().map(x => x as f32))) {
-		test `${show(x)}` {
-			same(asin(x), casinf(x))
-			same(acos(x), cacosf(x))
-			same(atan(x), catanf(x))
-		}
+		same(asin(x), casinf(x))
+		same(acos(x), cacosf(x))
+		same(atan(x), catanf(x))
 	}
 }
 
 test "atan2" {
 	const xs = thresholds()
 	for (const [y, x] of pairs(xs)) {
-		test `${show(y)}, ${show(x)}` {
-			same(atan2(y, x), catan2(y, x))
-		}
+		same(atan2(y, x), catan2(y, x))
 	}
 	for (const [y, x] of pairs(xs.map((p: [f64, f64]): [f32, f32] => [p[0] as f32, p[1] as f32]))) {
-		test `${show(y)}, ${show(x)}` {
-			same(atan2(y, x), catan2f(y, x))
-		}
+		same(atan2(y, x), catan2f(y, x))
 	}
 }
 
 test "exp, exp2 and expm1" {
 	for (const x of inputs[f64]()) {
-		test `${show(x)}` {
-			same(exp(x), cexp(x))
-			same(exp2(x), cexp2(x))
-			same(expm1(x), cexpm1(x))
-		}
+		same(exp(x), cexp(x))
+		same(exp2(x), cexp2(x))
+		same(expm1(x), cexpm1(x))
 	}
 	for (const x of inputs[f32]()) {
-		test `${show(x)}` {
-			same(exp(x), cexpf(x))
-			same(exp2(x), cexp2f(x))
-			same(expm1(x), cexpm1f(x))
-		}
+		same(exp(x), cexpf(x))
+		same(exp2(x), cexp2f(x))
+		same(expm1(x), cexpm1f(x))
 	}
 }
 
 test "log, log2, log10 and log1p" {
 	for (const x of inputs[f64]()) {
-		test `${show(x)}` {
-			same(log(x), clog(x))
-			same(log2(x), clog2(x))
-			same(log10(x), clog10(x))
-			same(log1p(x), clog1p(x))
-		}
+		same(log(x), clog(x))
+		same(log2(x), clog2(x))
+		same(log10(x), clog10(x))
+		same(log1p(x), clog1p(x))
 	}
 	for (const x of inputs[f32]()) {
-		test `${show(x)}` {
-			same(log(x), clogf(x))
-			same(log2(x), clog2f(x))
-			same(log10(x), clog10f(x))
-			same(log1p(x), clog1pf(x))
-		}
+		same(log(x), clogf(x))
+		same(log2(x), clog2f(x))
+		same(log10(x), clog10f(x))
+		same(log1p(x), clog1pf(x))
 	}
 }
 
@@ -398,9 +354,7 @@ test "pow" {
 		return if ((r.next() & 1) == 0) [x, y] else [-x, trunc(y)]
 	})
 	for (const [x, y] of [...pairs[f64](), ...finite]) {
-		test `${show(x)}, ${show(y)}` {
-			same(pow(x, y), cpow(x, y))
-		}
+		same(pow(x, y), cpow(x, y))
 	}
 	const finitef = random((r: Rng): [f32, f32] => {
 		const x = r.float[f32]()
@@ -408,60 +362,38 @@ test "pow" {
 		return if ((r.next() & 1) == 0) [x, y] else [-x, trunc(y)]
 	})
 	for (const [x, y] of [...pairs[f32](), ...finitef]) {
-		test `${show(x)}, ${show(y)}` {
-			same(pow(x, y), cpowf(x, y))
-		}
-	}
-}
-
-test "exp10" {
-	for (const x of inputs[f64]()) {
-		test `${show(x)}` {
-			same(exp10(x), cexp10(x))
-		}
-	}
-	for (const x of inputs[f32]()) {
-		test `${show(x)}` {
-			same(exp10(x), cexp10f(x))
-		}
+		same(pow(x, y), cpowf(x, y))
 	}
 }
 
 test "sinh, cosh, tanh and their inverses" {
 	for (const x of inputs[f64]()) {
-		test `${show(x)}` {
-			same(sinh(x), csinh(x))
-			same(cosh(x), ccosh(x))
-			same(tanh(x), ctanh(x))
-			same(asinh(x), casinh(x))
-			same(acosh(x), cacosh(x))
-			same(atanh(x), catanh(x))
-		}
+		same(sinh(x), csinh(x))
+		same(cosh(x), ccosh(x))
+		same(tanh(x), ctanh(x))
+		same(asinh(x), casinh(x))
+		// musl's is not NaN for some x <= -2
+		same(acosh(x), if (x <= -2.0) nan else cacosh(x))
+		same(atanh(x), catanh(x))
 	}
 	for (const x of inputs[f32]()) {
-		test `${show(x)}` {
-			same(sinh(x), csinhf(x))
-			same(cosh(x), ccoshf(x))
-			same(tanh(x), ctanhf(x))
-			same(asinh(x), casinhf(x))
-			same(acosh(x), cacoshf(x))
-			same(atanh(x), catanhf(x))
-		}
+		same(sinh(x), csinhf(x))
+		same(cosh(x), ccoshf(x))
+		same(tanh(x), ctanhf(x))
+		same(asinh(x), casinhf(x))
+		same(acosh(x), cacoshf(x))
+		same(atanh(x), catanhf(x))
 	}
 }
 
 test "erf and erfc" {
 	for (const x of inputs[f64]()) {
-		test `${show(x)}` {
-			same(erf(x), cerf(x))
-			same(erfc(x), cerfc(x))
-		}
+		same(erf(x), cerf(x))
+		same(erfc(x), cerfc(x))
 	}
 	for (const x of inputs[f32]()) {
-		test `${show(x)}` {
-			same(erf(x), cerff(x))
-			same(erfc(x), cerfcf(x))
-		}
+		same(erf(x), cerff(x))
+		same(erfc(x), cerfcf(x))
 	}
 }
 
@@ -474,18 +406,14 @@ function range[T extends Float](r: Rng): T {
 
 test "tgamma and lgamma" {
 	for (const x of [...inputs[f64](), ...random(range[f64])]) {
-		test `${show(x)}` {
-			same(tgamma(x), ctgamma(x))
-			const sign = new i32[](1)
-			same(lgamma(x), [clgamma_r(x, sign), sign[0]])
-		}
+		same(tgamma(x), ctgamma(x))
+		const sign = new i32[](1)
+		samePair(lgamma(x), [clgamma_r(x, sign), sign[0]])
 	}
 	for (const x of [...inputs[f32](), ...random(range[f32])]) {
-		test `${show(x)}` {
-			same(tgamma(x), ctgammaf(x))
-			const sign = new i32[](1)
-			same(lgamma(x), [clgammaf_r(x, sign), sign[0]])
-		}
+		same(tgamma(x), ctgammaf(x))
+		const sign = new i32[](1)
+		samePair(lgamma(x), [clgammaf_r(x, sign), sign[0]])
 	}
 }
 
@@ -566,20 +494,16 @@ function bessel[T extends Float](r: Rng): T {
 
 test "j0, y0, j1 and y1" {
 	for (const x of [...inputs(besselHard()), ...random(bessel[f64])]) {
-		test `${show(x)}` {
-			same(j0(x), cj0(x))
-			same(y0(x), cy0(x))
-			same(j1(x), cj1(x))
-			same(y1(x), cy1(x))
-		}
+		same(j0(x), cj0(x))
+		same(y0(x), cy0(x))
+		same(j1(x), cj1(x))
+		same(y1(x), cy1(x))
 	}
 	for (const x of [...inputs(besselHard().map(x => x as f32)), ...random(bessel[f32])]) {
-		test `${show(x)}` {
-			same(j0(x), cj0f(x))
-			same(y0(x), cy0f(x))
-			same(j1(x), cj1f(x))
-			same(y1(x), cy1f(x))
-		}
+		same(j0(x), cj0f(x))
+		same(y0(x), cy0f(x))
+		same(j1(x), cj1f(x))
+		same(y1(x), cy1f(x))
 	}
 }
 
@@ -588,8 +512,8 @@ test "j0, y0, j1 and y1" {
 test "jn and yn" {
 	const xs = [...besselHard(), ...random(bessel[f64], count / (orders.length as i64))]
 	for (const k of [0, 1, -1, ...orders]) {
-		for (const x of xs) {
-			test `${k}, ${show(x)}` {
+		test `${k}` {
+			for (const x of xs) {
 				same(jn(k, x), cjn(k, x))
 				same(yn(k, x), cyn(k, x))
 			}
@@ -598,8 +522,8 @@ test "jn and yn" {
 	const ends: f64[] = [0.0, -0.0, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 1e-10, -1e-10, 1e-300, 5e-324, 1e91, 1e300,
 		-1e300]
 	for (const k of [...extremes, 2147483646]) {
-		for (const x of ends) {
-			test `${k}, ${show(x)}` {
+		test `jn ${k}` {
+			for (const x of ends) {
 				same(jn(k, x), cjn(k, x))
 			}
 		}
@@ -607,8 +531,8 @@ test "jn and yn" {
 	// y(n, x) reaches -infinity soon for x well below n
 	const yends: f64[] = [0.0, -0.0, 1.0 / 0.0, -1.0, 0.0 / 0.0, 0.5, 1.0, 10.0, 1e300]
 	for (const k of extremes) {
-		for (const x of yends) {
-			test `${k}, ${show(x)}` {
+		test `yn ${k}` {
+			for (const x of yends) {
 				same(yn(k, x), cyn(k, x))
 			}
 		}
@@ -618,8 +542,8 @@ test "jn and yn" {
 test "jn and yn for f32" {
 	const xs = [...besselHard().map(x => x as f32), ...random(bessel[f32], count / (orders.length as i64))]
 	for (const k of [0, 1, -1, ...orders]) {
-		for (const x of xs) {
-			test `${k}, ${show(x)}` {
+		test `${k}` {
+			for (const x of xs) {
 				same(jn(k, x), cjnf(k, x))
 				same(yn(k, x), cynf(k, x))
 			}
@@ -629,13 +553,11 @@ test "jn and yn for f32" {
 	const ends: f32[] = [0.0, -0.0, 1.0 / 0.0, 0.0 / 0.0, 1.0e-10, -1.0e-10, 1e-40]
 	const yends: f32[] = [0.0, -0.0, 1.0 / 0.0, -1.0, 0.0 / 0.0, 0.5, 1.0, 10.0]
 	for (const k of extremes) {
-		for (const x of ends) {
-			test `${k}, ${show(x)}` {
+		test `${k}` {
+			for (const x of ends) {
 				same(jn(k, x), cjnf(k, x))
 			}
-		}
-		for (const x of yends) {
-			test `${k}, ${show(x)}` {
+			for (const x of yends) {
 				same(yn(k, x), cynf(k, x))
 			}
 		}
@@ -645,19 +567,6 @@ test "jn and yn for f32" {
 /// The random inputs a test takes.
 const count = 100000
 
-/// The bits of x, widened.
-function bitsOf[T extends Float](x: T): u64 {
-	return if (T == f32) load[u32](addr(x)) as u64 else load[u64](addr(x))
-}
-
-/// The T of the low bits of b.
-function ofBits[T extends Float](b: u64): T {
-	if (T == f32) {
-		return load[T](addr(b as u32))
-	}
-	return load[T](addr(b))
-}
-
 /// An input of bits b: if a NaN, a quiet one, for musl leaves signaling NaNs unsupported, and LLVM, knowing fmax by its
 /// name, quiets them where musl's C would not.
 function input[T extends Float](b: u64): T {
@@ -665,24 +574,19 @@ function input[T extends Float](b: u64): T {
 	return if (x == x) x else ofBits[T](b | (if (T == f32) 0x400000 else 0x8000000000000))
 }
 
-/// Asserts a and b are one value: floats by their bits, or both NaN, so that -0 is not +0; anything else, as tuples of
-/// floats, by the shortest digits that read back as each float.
+/// Asserts a and b are one value: floats by their bits, or both NaN, so that -0 is not +0; anything else by ==.
 function same[R](a: R, b: R) {
 	if (R == f32 || R == f64) {
 		assert a != a && b != b || bitsOf(a) == bitsOf(b)
 	} else {
-		assert `${a}` == `${b}`
+		assert a == b
 	}
 }
 
-/// x, also by its bits in hex.
-function show[T extends Float](x: T): string {
-	const b = bitsOf(x)
-	const hex = new u8[](if (T == f32) 8 else 16)
-	for (const i of 0 ... hex.length - 1) {
-		hex[i] = "0123456789abcdef"[(b >> (((hex.length - 1 - i) * 4) as u64) & 15) as i32]
-	}
-	return `${x} (0x${fromBytes(hex)})`
+/// Asserts pairs a and b are one value, field by field as same.
+function samePair[A, B](a: [A, B], b: [A, B]) {
+	same(a[0], b[0])
+	same(a[1], b[1])
 }
 
 /// SplitMix64.

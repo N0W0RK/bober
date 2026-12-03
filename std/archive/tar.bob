@@ -1,0 +1,509 @@
+//! tar archives, after Go's archive/tar: Untar reads ustar, PAX and GNU entries from any Reader, Tar writes them as
+//! ustar to any Writer, with a PAX record for what ustar cannot hold. Compression goes around them, as
+//! new Untar(new Gunzipper(f)). extract and pack go between an archive and a directory, safely and deterministically.
+
+import { indexOf, lastIndexOf, sort, startsWith } from "../algo"
+import { lf, minus, nul, slash, space } from "../ascii"
+import { Set } from "../collections/set"
+import * as fs from "../fs"
+import { clean, isAbs, isLocal, join } from "../fs/path"
+import { Reader, Writer, copy } from "../io"
+import { min } from "../math"
+import { formatInt, parseInt, split } from "../string"
+import { ParseError } from "../types"
+
+/// What an entry is; char, block and fifo entries are written without device numbers.
+export type Kind = "file" | "link" | "symlink" | "char" | "block" | "dir" | "fifo"
+
+/// The kinds by their type flags.
+const kinds: Kind[] = ["file", "link", "symlink", "char", "block", "dir", "fifo"]
+const flags = "0123456"
+const zero = String.fromBytes(new u8[](512))
+/// The most a PAX record or GNU long name may take.
+const maxMeta: i64 = 1 << 20
+
+export class Header {
+	/// Its path, names joined by /; a directory's ends in one.
+	name = ""
+	kind: Kind = "file"
+	/// What a link or symlink points to.
+	linkName = ""
+	/// Of a file's content; other kinds have none.
+	size: i64 = 0
+	/// The permission bits.
+	mode: u32 = 0o644
+	/// In ns since the epoch, as fs.FileInfo's; written in whole seconds.
+	modified: i64 = 0
+	uid: i64 = 0
+	gid: i64 = 0
+	uname = ""
+	gname = ""
+}
+
+/// How many zeros pad n bytes to a block.
+function pad(n: i64): i32 { return ((512 - n % 512) % 512) as i32 }
+
+/// Reads an archive: next gives each entry's header, read its content. It ends at two zero blocks or at the end of the
+/// source. A global PAX header, and an entry of a type flag it does not know, are skipped; a sparse file is a
+/// ParseError.
+export class Untar implements Reader {
+	private src: Reader
+	private buf = ""
+	private at = 0
+	/// Bytes of the source before buf.
+	private base: i64 = 0
+	/// Of the current entry's content, the bytes not read and the padding after them.
+	private left: i64 = 0
+	private padding: i64 = 0
+	private done = false
+
+	constructor(src: Reader) { this.src = src }
+
+	/// The next entry's header, past what is left of the current one's content, or null at the end. A bad or cut
+	/// header is a ParseError at the start of the entry's headers, a cut content one where it is cut.
+	next(): Header | null throws IoError | ParseError {
+		this.skip(this.left + this.padding)
+		this.left = 0
+		this.padding = 0
+		const start = this.base + this.at
+		try {
+			return this.entry()
+		} catch (e: ParseError) {
+			throw new ParseError(e.kind, start as i32)
+		}
+	}
+
+	/// Up to n bytes of the current entry's content, or null at its end; a source that ends first is a Protocol error.
+	read(n: i32): string | null throws IoError {
+		if (this.left == 0) {
+			return null
+		}
+		if (this.ended()) {
+			throw new IoError("Protocol", "untar", `byte ${this.base + this.at}`)
+		}
+		const k = min(min(n, this.buf.length - this.at) as i64, this.left) as i32
+		this.at += k
+		this.left -= k
+		return this.buf.slice(this.at - k, this.at)
+	}
+
+	private entry(): Header | null throws IoError | ParseError {
+		let records: [string, string][] = []
+		let longName: string | null = null
+		let longLink: string | null = null
+		while (!this.done && !this.ended()) {
+			const b = this.take(512)
+			if (b == zero) {
+				if (!this.ended() && this.take(512) != zero) {
+					throw new ParseError("syntax", 0)
+				}
+				break
+			}
+			const h = header(b)
+			const flag = chr(b[156])
+			const kind = if (flag == "\0" || flag == "7") 0 else indexOf(flags, flag)
+			if (flag == "S") {
+				throw new ParseError("syntax", 0)
+			} else if (kind < 0 && indexOf("xLK", flag) < 0) {
+				this.skip(h.size + pad(h.size))
+				records = []
+				longName = null
+				longLink = null
+				continue
+			} else if (kind < 0) {
+				if (h.size > maxMeta) {
+					throw new ParseError("range", 0)
+				}
+				const s = this.take(h.size as i32)
+				this.take(pad(h.size))
+				if (flag == "x") {
+					records = pax(s)
+				} else if (flag == "L") {
+					longName = text(s, 0, s.length)
+				} else {
+					longLink = text(s, 0, s.length)
+				}
+				continue
+			}
+			h.kind = kinds[kind]
+			h.name = longName ?? h.name
+			h.linkName = longLink ?? h.linkName
+			for (const [k, v] of records) {
+				switch (k) {
+					case "path": h.name = v
+					case "linkpath": h.linkName = v
+					case "size": h.size = parseInt[i64](v)
+					case "mtime": h.modified = nanos(v)
+					case "uid": h.uid = parseInt[i64](v)
+					case "gid": h.gid = parseInt[i64](v)
+					case "uname": h.uname = v
+					case "gname": h.gname = v
+					default: if (startsWith(k, "GNU.sparse.")) {
+						throw new ParseError("syntax", 0)
+					}
+				}
+			}
+			if (h.kind == "file" && h.name.length > 0 && h.name[h.name.length - 1] == slash) {
+				h.kind = "dir" // as old archives mark directories
+			}
+			if (h.kind != "file") {
+				h.size = 0
+			}
+			if (h.size < 0) {
+				throw new ParseError("range", 0)
+			}
+			this.left = h.size
+			this.padding = pad(h.size)
+			return h
+		}
+		this.done = true
+		return null
+	}
+
+	/// Whether all of the source is read.
+	private ended(): bool throws IoError { return this.at == this.buf.length && !this.more() }
+
+	/// Whether it read more of the source into buf.
+	private more(): bool throws IoError {
+		const s = this.src.read(1 << 16)
+		if (s == null) {
+			return false
+		}
+		this.base += this.at
+		this.buf = this.buf.slice(this.at, this.buf.length) + s
+		this.at = 0
+		return true
+	}
+
+	/// The next n bytes; the end of the source before them is a ParseError.
+	private take(n: i32): string throws IoError | ParseError {
+		while (this.buf.length - this.at < n) {
+			if (!this.more()) {
+				throw new ParseError("syntax", 0)
+			}
+		}
+		this.at += n
+		return this.buf.slice(this.at - n, this.at)
+	}
+
+	private skip(n: i64) throws IoError | ParseError {
+		while (n > 0) {
+			if (this.ended()) {
+				throw new ParseError("syntax", (this.base + this.at) as i32)
+			}
+			const k = min((this.buf.length - this.at) as i64, n) as i32
+			this.at += k
+			n -= k
+		}
+	}
+}
+
+/// The fields of a header block, which its checksum must match, all but its kind.
+function header(b: string): Header throws ParseError {
+	let sum: i64 = 0
+	let signed: i64 = 0 // as some old tars sum
+	for (const i of 0 ... 511) {
+		const c = if (i >= 148 && i < 156) space else b[i]
+		sum += c
+		signed += c as i8
+	}
+	const check = number(b, 148, 8)
+	if (check != sum && check != signed) {
+		throw new ParseError("syntax", 0)
+	}
+	const h = new Header()
+	h.name = text(b, 0, 100)
+	if (b.slice(257, 263) == "ustar\0" && b[345] != 0) {
+		h.name = text(b, 345, 155) + "/" + h.name
+	}
+	h.mode = number(b, 100, 8) as u32
+	h.uid = number(b, 108, 8)
+	h.gid = number(b, 116, 8)
+	h.size = number(b, 124, 12)
+	h.modified = number(b, 136, 12) * 1000000000
+	h.linkName = text(b, 157, 100)
+	h.uname = text(b, 265, 32)
+	h.gname = text(b, 297, 32)
+	return h
+}
+
+/// The field's bytes up to a NUL.
+function text(b: string, at: i32, n: i32): string { return split(b.slice(at, at + n), "\0")[0] }
+
+/// The field's number: octal between spaces and NULs, or base-256 after a set top bit, negative after 0xff.
+function number(b: string, at: i32, n: i32): i64 throws ParseError {
+	let v: i64 = 0
+	if ((b[at] & 0x80) != 0) {
+		v = if (b[at] == 0xff) -1 else (b[at] & 0x7f) as i64
+		for (const i of at + 1 ... at + n - 1) {
+			if (v >> 55 != v >> 63) {
+				throw new ParseError("range", 0)
+			}
+			v = v << 8 | b[i]
+		}
+		return v
+	}
+	const end = at + n
+	let i = at
+	while (i < end && (b[i] == space || b[i] == nul)) {
+		i++
+	}
+	while (i < end && b[i] >= ("0" as u8) && b[i] <= ("7" as u8)) {
+		v = v * 8 + (b[i] - ("0" as u8))
+		i++
+	}
+	while (i < end && (b[i] == space || b[i] == nul)) {
+		i++
+	}
+	if (i < end) {
+		throw new ParseError("syntax", 0)
+	}
+	return v
+}
+
+/// The records of a PAX header, each "<length> <key>=<value>\n".
+function pax(s: string): [string, string][] throws ParseError {
+	const out: [string, string][] = []
+	let i = 0
+	while (i < s.length) {
+		const sp = indexOf(s, " ", i)
+		if (sp < 0) {
+			throw new ParseError("syntax", 0)
+		}
+		const end = i + parseInt(s.slice(i, sp))
+		const eq = indexOf(s, "=", sp)
+		if (end <= sp || end > s.length || s[end - 1] != lf || eq < 0 || eq >= end) {
+			throw new ParseError("syntax", 0)
+		}
+		out.push([s.slice(sp + 1, eq), s.slice(eq + 1, end - 1)])
+		i = end
+	}
+	return out
+}
+
+/// The ns of a PAX time, seconds and maybe a fraction.
+function nanos(s: string): i64 throws ParseError {
+	const dot = indexOf(s, ".")
+	if (dot < 0) {
+		return parseInt[i64](s) * 1000000000
+	}
+	const frac = parseInt[i64]((s.slice(dot + 1, s.length) + "000000000").slice(0, 9))
+	return parseInt[i64](s.slice(0, dot)) * 1000000000 + (if (s[0] == minus) -frac else frac)
+}
+
+/// Writes an archive: each entry's header, then its content; close ends it.
+export class Tar implements Writer {
+	private dst: Writer
+	private name = ""
+	private left: i64 = 0
+	private padding = 0
+	private closed = false
+
+	constructor(dst: Writer) { this.dst = dst }
+
+	/// Starts an entry, once the one before is written whole: in ustar, after a PAX header with what ustar cannot
+	/// hold.
+	writeHeader(h: Header) throws IoError {
+		this.finish()
+		const size = if (h.kind == "file") h.size else 0
+		const [b, records] = ustar(h, flags[kinds.indexOf(h.kind)], size)
+		if (records != "") {
+			const p = new Header()
+			p.name = "././@PaxHeader"
+			this.dst.write(ustar(p, "x" as u8, records.length)[0] + records + zero.slice(0, pad(records.length)))
+		}
+		this.dst.write(b)
+		this.name = h.name
+		this.left = size
+		this.padding = pad(size)
+	}
+
+	/// Writes the current entry's content; past its size, an InvalidInput error.
+	write(s: string) throws IoError {
+		if (s.length > this.left) {
+			throw new IoError("InvalidInput", "tar", this.name)
+		}
+		this.dst.write(s)
+		this.left -= s.length
+	}
+
+	/// Ends the archive, writing two zero blocks, once; it does not close the writer.
+	close() throws IoError {
+		if (!this.closed) {
+			this.finish()
+			this.dst.write(zero + zero)
+			this.closed = true
+		}
+	}
+
+	/// Pads the current entry; one short of its size is an InvalidInput error.
+	private finish() throws IoError {
+		if (this.left != 0) {
+			throw new IoError("InvalidInput", "tar", this.name)
+		}
+		this.dst.write(zero.slice(0, this.padding))
+		this.padding = 0
+	}
+}
+
+/// h's ustar header block, of type flag flag and size size, and PAX records of what it cannot hold.
+function ustar(h: Header, flag: u8, size: i64): [string, string] {
+	const b = new u8[](512)
+	let records = ""
+	const put = (at: i32, n: i32, s: string, key: string) => {
+		if (s.length > n) {
+			records += record(key, s)
+		}
+		for (const i of 0 ... min(n, s.length) - 1) {
+			b[at + i] = s[i]
+		}
+	}
+	const num = (at: i32, n: i32, v: i64, key: string) => {
+		const s = formatInt(v, 8)
+		if (v < 0 || s.length >= n) {
+			records += record(key, formatInt(v))
+		} else {
+			put(at, n, "00000000000".slice(0, n - 1 - s.length) + s, key)
+		}
+	}
+	// A long name split at a / into a prefix and a name, if they fit, else whole in a record.
+	let name = h.name
+	const i = lastIndexOf(name.slice(0, min(name.length - 1, 156)), "/")
+	if (name.length > 100 && i > 0 && name.length - i - 1 <= 100) {
+		put(345, 155, name.slice(0, i), "")
+		name = name.slice(i + 1, name.length)
+	}
+	put(0, 100, name, "path")
+	num(100, 8, (h.mode & 0o7777) as i64, "")
+	num(108, 8, h.uid, "uid")
+	num(116, 8, h.gid, "gid")
+	num(124, 12, size, "size")
+	num(136, 12, h.modified / 1000000000, "mtime")
+	b[156] = flag
+	put(157, 100, h.linkName, "linkpath")
+	put(257, 8, "ustar\0" + "00", "")
+	put(265, 32, h.uname, "uname")
+	put(297, 32, h.gname, "gname")
+	let sum: i64 = 8 * 32 // the checksum's own bytes as spaces
+	for (const c of b) {
+		sum += c
+	}
+	num(148, 7, sum, "")
+	b[155] = space
+	return [String.fromBytes(b), records]
+}
+
+/// A PAX record of key and value: its length counts its own digits.
+function record(key: string, value: string): string {
+	const rest = ` ${key}=${value}\n`
+	const n = rest.length + formatInt(rest.length + formatInt(rest.length).length).length
+	return formatInt(n) + rest
+}
+
+/// Writes the archive's entries under dir, made if missing: directories, files with the archive's mode as the umask
+/// leaves it, and symlinks; a hard link is a copy of a file it wrote before; other kinds are skipped. Safely: a name
+/// that is absolute or climbs out of dir, a hard link to a file it did not write, or a symlink whose target is absolute,
+/// climbs out of dir by name or has a .. after another name, is an InvalidInput error; a symlink on the way to an entry,
+/// or a file where one goes, an AlreadyExists error: it never writes through a symlink, nor over a file.
+export function extract(src: Reader, dir: string) throws IoError | ParseError {
+	fs.mkdirAll(dir)
+	const r = new Untar(src)
+	const files = new Set()
+	while (true) {
+		const h = r.next()
+		if (h == null) {
+			return
+		}
+		const name = clean(h.name)
+		if (!isLocal(h.name)
+			|| h.kind == "link" && !files.has(clean(h.linkName))
+			|| h.kind == "symlink" && !inside(name, h.linkName)) {
+			throw new IoError("InvalidInput", "extract", h.name)
+		}
+		const names = split(name, "/")
+		for (const i of 1 ... names.length - 1) {
+			mkdirIn(join(dir, ...names.slice(0, i)))
+		}
+		const p = join(dir, name)
+		switch (h.kind) {
+			case "dir": mkdirIn(p)
+			case "symlink": fs.symlink(h.linkName, p)
+			case "file", "link":
+				const f = fs.open(p, "x")
+				try {
+					if (h.kind == "file") {
+						copy(r, f)
+					} else {
+						f.write(fs.readFile(join(dir, h.linkName)))
+					}
+				} finally {
+					f.close()
+				}
+				const m = fs.stat(p).mode // as the umask made it; m >> 2 allows execute where read is
+				fs.chmod(p, h.mode & 0o777 & (m | m >> 2))
+				files.add(name)
+		}
+	}
+}
+
+/// Whether a symlink at name to target stays in the directory: relative, its ..s first, then by name inside it.
+function inside(name: string, target: string): bool {
+	const names = split(target, "/")
+	let i = 0
+	while (i < names.length && names[i] == "..") {
+		i++
+	}
+	return !isAbs(target) && isLocal(join(name, "..", target)) && !names.slice(i, names.length).includes("..")
+}
+
+/// Makes the directory at p unless there is one, not a symlink to one.
+function mkdirIn(p: string) throws IoError {
+	try {
+		fs.mkdir(p)
+	} catch (e: IoError) {
+		if (e.kind != "AlreadyExists" || !fs.lstat(p).isDirectory) {
+			throw e
+		}
+	}
+}
+
+/// Writes the tree under dir to w as an archive, ended, deterministically: depth first, each directory's entries
+/// sorted by name, paths relative to dir, no times or owners, modes 0755 for directories and
+/// executables and 0644 for the rest; symlinks as symlinks, other kinds skipped. It does not close w.
+export function pack(dir: string, w: Writer) throws IoError {
+	const t = new Tar(w)
+	packDir(t, dir, "")
+	t.close()
+}
+
+function packDir(t: Tar, root: string, rel: string): void throws IoError {
+	const names = fs.readDir(join(root, rel)).map(e => e.name)
+	sort(names)
+	for (const name of names) {
+		const p = join(rel, name)
+		const full = join(root, p)
+		const info = fs.lstat(full)
+		const h = new Header()
+		h.name = p
+		h.mode = if (info.isDirectory || (info.mode & 0o111) != 0) 0o755 else 0o644
+		if (info.isDirectory) {
+			h.kind = "dir"
+			h.name += "/"
+			t.writeHeader(h)
+			packDir(t, root, p)
+		} else if (info.isSymlink) {
+			h.kind = "symlink"
+			h.linkName = fs.readLink(full)
+			t.writeHeader(h)
+		} else if (info.isFile) {
+			h.size = info.size
+			t.writeHeader(h)
+			const f = fs.open(full)
+			try {
+				copy(f, t)
+			} finally {
+				f.close()
+			}
+		}
+	}
+}

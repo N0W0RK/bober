@@ -1,0 +1,44 @@
+import { makeTempDir } from "./fs"
+import { SqliteError, Value, open } from "./sqlite"
+
+test "values round-trip" {
+	const db = open(":memory:")
+	db.exec("create table t (v)")
+	const values: Value[] = ["text", "a\x00b\xff\xfe", "", 9007199254740993, -1, 2.5, null]
+	for (const v of values) {
+		assert db.exec("insert into t values (?)", [v]) == 1
+	}
+	const rows = db.query("select v from t")
+	assert rows.length == values.length
+	for (const i of 0 ... values.length - 1) {
+		assert rows[i].length == 1 && rows[i][0] == values[i]
+	}
+	assert db.query("select x'00ff', typeof(?), ? + 1", ["a", 9007199254740993])
+		== [["\x00\xff", "text", 9007199254740994]]
+	db.close()
+}
+
+test "errors throw SQLite's message and leave the handle usable" {
+	const db = open(":memory:")
+	assert db.exec("selec 1") throws new SqliteError("near \"selec\": syntax error")
+	db.exec("create table t (name text unique)")
+	db.exec("insert into t values ('a')")
+	assert db.exec("insert into t values (?)", ["a"]) throws new SqliteError("UNIQUE constraint failed: t.name")
+	assert db.exec("select 1; select 2") throws new SqliteError("more than one statement")
+	assert db.query("select name from t") == [["a"]]
+	db.close()
+	assert db.query("select 1") throws new SqliteError("closed")
+}
+
+test "a file persists across close and open" {
+	const dir = makeTempDir("sqlite-")
+	assert open(`${dir}/none/a.db`) throws new SqliteError("unable to open database file")
+	const f = `${dir}/a.db`
+	const a = open(f)
+	a.exec("create table t (n integer)")
+	a.exec("insert into t values (?), (?)", [1, 2])
+	a.close()
+	const b = open(f)
+	assert b.query("select n from t order by n") == [[1], [2]]
+	b.close()
+}

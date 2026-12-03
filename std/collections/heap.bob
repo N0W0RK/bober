@@ -1,0 +1,115 @@
+//! Binary heaps: the Heap class, and the operations it is made of on an array of one's own.
+
+import { Sortable } from "../types"
+
+/// Orders T for a heap: a type with two statics, which nothing instantiates.
+export interface Order[T] {
+	/// Whether a comes out of the heap before b.
+	static before(a: T, b: T): bool
+	/// x now sits at i in the heap, or at -1 once it has left it; an intrusive heap keeps i in x for fix and remove.
+	static moved(x: T, i: i32)
+}
+
+/// The Order smallest first: by <, or by compare.
+export class Min[T extends Sortable[T]] {
+	static before(a: T, b: T): bool {
+		switch (T.kind) {
+			case "class": return a.compare(b) < 0
+			case "int", "float", "string": return a < b
+			default: throw `${T.name} has no order` // as Sortable lets none through
+		}
+	}
+
+	static moved(x: T, i: i32) {}
+}
+
+/// The Order largest first, as Min orders.
+export class Max[T extends Sortable[T]] {
+	static before(a: T, b: T): bool { return Min[T].before(b, a) }
+	static moved(x: T, i: i32) {}
+}
+
+/// Adds x to the heap xs.
+export function push[T, O extends Order[T] = Min[T]](xs: T[], x: T) {
+	xs.push(x)
+	sift[T, O](xs, x, xs.length - 1)
+}
+
+/// Takes the first item from the heap xs, null if it is empty.
+export function pop[T, O extends Order[T] = Min[T]](xs: T[]): T | null {
+	return if (xs.length == 0) null else remove[T, O](xs, 0)
+}
+
+/// Takes the item at i from the heap xs.
+export function remove[T, O extends Order[T] = Min[T]](xs: T[], i: i32): T {
+	const x = xs[i]
+	const last = xs.pop()
+	if (i < xs.length) {
+		sift[T, O](xs, last, i)
+	}
+	O.moved(x, -1)
+	return x
+}
+
+/// Moves the item at i of the heap xs to where it belongs, once its order changed.
+export function fix[T, O extends Order[T] = Min[T]](xs: T[], i: i32) { sift[T, O](xs, xs[i], i) }
+
+/// Makes xs a heap, in O(n).
+export function heapify[T, O extends Order[T] = Min[T]](xs: T[]) {
+	let i = xs.length
+	while (i > 0) {
+		i--
+		down[T, O](xs, xs[i], i)
+	}
+}
+
+/// Puts x at i in xs and moves it up or down to where it belongs, telling O of each item moved.
+function sift[T, O extends Order[T]](xs: T[], x: T, at: i32) {
+	let i = at
+	while (i > 0 && O.before(x, xs[(i - 1) / 2])) {
+		put[T, O](xs, xs[(i - 1) / 2], i)
+		i = (i - 1) / 2
+	}
+	down[T, O](xs, x, i)
+}
+
+/// Puts x at i in xs and moves it down to where it belongs, as sift does.
+function down[T, O extends Order[T]](xs: T[], x: T, at: i32) {
+	let i = at
+	while (2 * i + 1 < xs.length) {
+		let c = 2 * i + 1
+		if (c + 1 < xs.length && O.before(xs[c + 1], xs[c])) {
+			c++
+		}
+		if (!O.before(xs[c], x)) {
+			break
+		}
+		put[T, O](xs, xs[c], i)
+		i = c
+	}
+	put[T, O](xs, x, i)
+}
+
+function put[T, O extends Order[T]](xs: T[], x: T, i: i32) {
+	xs[i] = x
+	O.moved(x, i)
+}
+
+/// A heap of T, which O orders, by default smallest first.
+export class Heap[T, O extends Order[T] = Min[T]] {
+	/// In heap order, the first the one pop takes; read-only.
+	readonly items: T[]
+
+	/// A heap of items, which it takes as its own.
+	constructor(items: T[] = []) {
+		this.items = items
+		heapify[T, O](items)
+	}
+
+	/// The first item, null if it is empty.
+	peek(): T | null { return if (this.items.length == 0) null else this.items[0] }
+	push(x: T) { push[T, O](this.items, x) }
+	pop(): T | null { return pop[T, O](this.items) }
+	remove(i: i32): T { return remove[T, O](this.items, i) }
+	fix(i: i32) { fix[T, O](this.items, i) }
+}

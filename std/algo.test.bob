@@ -1,5 +1,6 @@
 import { endsWith, indexOf, lastIndexOf, lowerBound, merge, occurs, partitionPoint, sort, sortBy, stableSort,
 	startsWith, unique, upperBound } from "./algo"
+
 import { greater } from "./functional"
 
 test "bounds of a present run" {
@@ -83,6 +84,22 @@ test "sort long, shuffled, sorted, reversed and equal runs" {
 	}
 }
 
+test "sort runs that rise from the same start, as a linker's rebases, in n log n" {
+	const xs: i32[] = []
+	for (const i of 0 ... 39999) {
+		xs.push(i % 20000 * 2 + i / 20000)
+	}
+	let n = 0
+	sortBy(xs, (a, b) => {
+		n++
+		return a < b
+	})
+	assert n < 16 * xs.length
+	for (const i of 0 ... 39999) {
+		assert xs[i] == i
+	}
+}
+
 test "stableSort keeps equal elements in order" {
 	for (const n of [0, 1, 19, 20, 21, 1000]) {
 		const xs = pairs(n, 10)
@@ -117,7 +134,7 @@ test "prefixes and suffixes" {
 test "indexOf" {
 	assert indexOf("X=1=2", "=") == 1 && indexOf("ab", "b") == 1 && indexOf("X", "=") == -1 && indexOf("", "=") == -1
 	assert lastIndexOf("X=1=2", "=") == 3 && lastIndexOf("ab", "ab") == 0 && lastIndexOf("X", "=") == -1
-		&& lastIndexOf("", "") == 0
+		&& lastIndexOf("", "") == 0 && lastIndexOf("a", "abc") == -1
 	assert indexOf("a=b=c", "=", 2) == 3 && indexOf("a=b", "=", 2) == -1
 }
 

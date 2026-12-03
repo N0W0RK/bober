@@ -1,0 +1,254 @@
+//! OpenSSH's Ed25519 keys and signatures, without OpenSSH: public key lines, SSHSIG signatures (PROTOCOL.sshsig),
+//! private key files (PROTOCOL.key) and the ssh-agent (draft-miller-ssh-agent). A key is as ./curve25519 has it, a
+//! 32-byte public key and a 32-byte seed; other key types throw.
+
+import { ParseError } from "../types"
+import { ed25519PublicKey, ed25519Sign, ed25519Verify } from "./curve25519"
+import { CryptoError, sized } from "./error"
+import { sha256, sha512 } from "./hash"
+import { decode, encode } from "../encoding/base64"
+import { min } from "../math"
+import { dial } from "../net"
+import { split, trim } from "../string"
+
+const ed25519 = "ssh-ed25519"
+const magic = "SSHSIG"
+
+/// A key to sign with: its seed, or the ssh-agent's that holds it.
+export class Signer {
+	/// The 32-byte public key.
+	readonly pub: string
+	private seed: string
+	private agent: string
+
+	/// Of the 32-byte seed of pub, or, seed being "", of pub held by the ssh-agent at the socket path agent.
+	constructor(pub: string, seed: string, agent: string) {
+		this.pub = pub
+		this.seed = seed
+		this.agent = agent
+	}
+
+	/// message's signature, armored, for namespace, as `ssh-keygen -Y sign -n namespace` makes it.
+	sign(namespace: string, message: string): string throws CryptoError | IoError | ParseError {
+		const data = signed(namespace, "sha512", message)
+		const sig = if (this.seed != "") ed25519Sign(this.seed, data)
+			else unwrap(ask(this.agent, chr(13) + str(wrap(this.pub)) + str(data) + be32(0), 14,
+				"the ssh-agent does not hold the key: ssh-add it").str(), 64, "the ssh-agent's signature")
+		const b = encode(magic + be32(1) + str(wrap(this.pub)) + str(namespace) + str("") + str("sha512")
+			+ str(wrap(sig)))
+		let out = "-----BEGIN SSH SIGNATURE-----\n"
+		for (const i of 0 ... (b.length - 1) / 70) {
+			out += b.slice(70 * i, min(70 * i + 70, b.length)) + "\n"
+		}
+		return out + "-----END SSH SIGNATURE-----\n"
+	}
+}
+
+/// The key of a public key line, "ssh-ed25519 base64 comment", as id_ed25519.pub has it.
+export function parsePublicKey(line: string): string throws CryptoError {
+	const f = split(trim(line), " ")
+	supported(f[0])
+	return unwrap(unbase64(f.at(1) ?? "", "public key"), 32, "public key")
+}
+
+/// pub's public key line.
+export function formatPublicKey(pub: string, comment = ""): string throws CryptoError {
+	sized(pub, 32, "public key")
+	return `${ed25519} ${encode(wrap(pub))}` + (if (comment == "") "" else ` ${comment}`)
+}
+
+/// The key of an OpenSSH private key file; a passphrase-protected file's, which bober does not decrypt, is signed with
+/// by the ssh-agent at the socket path agent, and throws with "" for none.
+export function parsePrivateKey(text: string, agent = ""): Signer throws CryptoError {
+	const w = new Wire(dearmor(text, "OPENSSH PRIVATE KEY"), "private key")
+	if (w.raw(15) != "openssh-key-v1\0") {
+		throw new CryptoError("not an openssh-key-v1 private key")
+	}
+	const cipher = w.str()
+	w.str() // KDF name
+	w.str() // KDF options
+	if (w.u32() != 1) {
+		throw new CryptoError("a private key file holds not one key")
+	}
+	const pub = unwrap(w.str(), 32, "public key")
+	const p = new Wire(w.str(), "private key")
+	w.done()
+	if (cipher != "none" && agent == "") {
+		throw new CryptoError("the key is passphrase-protected, which bober does not decrypt: ssh-add it to an ssh-agent")
+	} else if (cipher != "none") {
+		return new Signer(pub, "", agent)
+	}
+	if (p.u32() != p.u32()) {
+		throw new CryptoError("private key's check numbers differ")
+	}
+	supported(p.str())
+	p.str() // public key
+	const both = p.str()
+	if (both.length != 64 || ed25519PublicKey(both.slice(0, 32)) != pub) {
+		throw new CryptoError("private key does not match its public key")
+	}
+	return new Signer(pub, both.slice(0, 32), "")
+}
+
+/// The Ed25519 keys the ssh-agent at the socket path agent holds.
+export function agentKeys(agent: string): Signer[] throws CryptoError | IoError | ParseError {
+	const w = ask(agent, chr(11), 12, "the ssh-agent did not list its keys")
+	const keys: Signer[] = []
+	for (const _ of 1 ... w.u32()) {
+		const blob = w.str()
+		w.str() // comment
+		if (new Wire(blob, "public key").str() == ed25519) {
+			keys.push(new Signer(unwrap(blob, 32, "public key"), "", agent))
+		}
+	}
+	return keys
+}
+
+/// The public key that made signature, armored, of message for namespace, as `ssh-keygen -Y check-novalidate` checks
+/// it; whether that key may sign is the caller's to decide.
+export function verify(signature: string, namespace: string, message: string): string throws CryptoError {
+	const w = new Wire(dearmor(signature, "SSH SIGNATURE"), "signature")
+	if (w.raw(6) != magic || w.u32() != 1) {
+		throw new CryptoError("not an SSHSIG signature of version 1")
+	}
+	const pub = unwrap(w.str(), 32, "public key")
+	const ns = w.str()
+	w.str() // reserved
+	const hash = w.str()
+	const sig = unwrap(w.str(), 64, "signature")
+	w.done()
+	if (ns != namespace) {
+		throw new CryptoError(`signed for namespace ${ns}, not ${namespace}`)
+	}
+	if (hash != "sha512" && hash != "sha256") {
+		throw new CryptoError(`signed with hash ${hash}: only sha512 and sha256 are supported`)
+	}
+	if (!ed25519Verify(pub, signed(ns, hash, message), sig)) {
+		throw new CryptoError("the signature does not match the message")
+	}
+	return pub
+}
+
+/// What an SSHSIG signature signs.
+function signed(namespace: string, hash: string, message: string): string throws CryptoError {
+	if (namespace == "") {
+		throw new CryptoError("an empty namespace")
+	}
+	return magic + str(namespace) + str("") + str(hash)
+		+ str(if (hash == "sha512") sha512(message) else sha256(message))
+}
+
+/// The reply, after its type want, of the ssh-agent at agent to the message req; failed is thrown if it fails.
+function ask(agent: string, req: string, want: u8, failed: string): Wire throws CryptoError | IoError | ParseError {
+	const c = dial(`unix:${agent}`)
+	try {
+		c.write(str(req))
+		let r = ""
+		let n: i64 = 4
+		while (r.length < n) {
+			const got = c.read((n - r.length) as i32)
+			if (got == null) {
+				throw new CryptoError("the ssh-agent hung up")
+			}
+			r += got
+			if (r.length == 4) {
+				const size = new Wire(r, "the ssh-agent's reply").u32()
+				if (size > 256 * 1024) {
+					throw new CryptoError("the ssh-agent's reply is over 256 KiB")
+				}
+				n = 4 + size
+			}
+		}
+		const w = new Wire(r.slice(4, r.length), "the ssh-agent's reply")
+		const kind = w.raw(1)[0]
+		if (kind != want) {
+			throw new CryptoError(if (kind == 5) failed else `the ssh-agent replied with message type ${kind}`)
+		}
+		return w
+	} finally {
+		c.close()
+	}
+}
+
+/// The bytes between text's -----BEGIN label----- and -----END label----- lines, in base64.
+function dearmor(text: string, label: string): string throws CryptoError {
+	const lines = split(trim(text), "\n").map(trim)
+	if (lines.length < 2
+		|| lines[0] != `-----BEGIN ${label}-----`
+		|| lines[lines.length - 1] != `-----END ${label}-----`) {
+		throw new CryptoError(`not between -----BEGIN ${label}----- and -----END ${label}----- lines`)
+	}
+	return unbase64(lines.slice(1, lines.length - 1).join(""), label)
+}
+
+function unbase64(s: string, what: string): string throws CryptoError {
+	try {
+		return decode(s)
+	} catch (e: ParseError) {
+		throw new CryptoError(`${what} is not base64`)
+	}
+}
+
+/// Throws unless kind, a key's type, is Ed25519.
+function supported(kind: string) throws CryptoError {
+	if (kind != ed25519) {
+		throw new CryptoError(`a key of type ${kind}: only ssh-ed25519 is supported`)
+	}
+}
+
+/// b, an Ed25519 key or signature, as the SSH wire format has it.
+function wrap(b: string): string { return str(ed25519) + str(b) }
+
+/// The n bytes of what, an Ed25519 key or signature in the SSH wire format.
+function unwrap(blob: string, n: i32, what: string): string throws CryptoError {
+	const w = new Wire(blob, what)
+	supported(w.str())
+	const b = w.str()
+	w.done()
+	sized(b, n, what)
+	return b
+}
+
+/// n as RFC 4251's uint32, big-endian.
+function be32(n: u32): string {
+	return chr((n >> 24) as u8) + chr((n >> 16) as u8) + chr((n >> 8) as u8) + chr(n as u8)
+}
+
+/// s as RFC 4251's string, its length first.
+function str(s: string): string { return be32(s.length as u32) + s }
+
+/// Reads RFC 4251's uint32 and string, throwing for reads past the end.
+class Wire {
+	private s: string
+	private pos = 0
+	/// What s is, for errors.
+	private what: string
+
+	constructor(s: string, what: string) {
+		this.s = s
+		this.what = what
+	}
+
+	raw(n: i64): string throws CryptoError {
+		if (n > this.s.length - this.pos) {
+			throw new CryptoError(`${this.what} is cut short`)
+		}
+		const at = this.pos
+		this.pos += n as i32
+		return this.s.slice(at, this.pos)
+	}
+
+	u32(): u32 throws CryptoError {
+		const b = this.raw(4)
+		return (b[0] as u32) << 24 | (b[1] as u32) << 16 | (b[2] as u32) << 8 | (b[3] as u32)
+	}
+
+	str(): string throws CryptoError { return this.raw(this.u32()) }
+
+	/// Throws unless all of s is read.
+	done() throws CryptoError {
+		if (this.pos != this.s.length) {
+			throw new CryptoError(`${this.what} has bytes past its end`)
+		}
+	}
+}
