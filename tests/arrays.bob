@@ -1,0 +1,386 @@
+test "element assignment" {
+	const xs = [1, 2, 3]
+	xs[0] = 9
+	xs[1] += 5
+	xs[2]++
+	assert xs[0] == 9 && xs[1] == 7 && xs[2] == 4
+}
+
+test "arrays are shared references" {
+	const xs = [1, 2, 3]
+	const ws = xs
+	ws[0] = 9
+	assert xs[0] == 9
+	const same = ws == xs && [1] != [1] // by identity, as outside an assert
+	assert same
+}
+
+test "spread copies" {
+	const xs = [1, 2]
+	const ys = [0, ...xs, 3]
+	assert ys.length == 4 && ys[1] == 1 && ys[3] == 3
+	ys[1] = 5
+	assert xs[0] == 1
+	const K: u8 = 1
+	const zs = [...[1, 2], K]
+	const ws: u8[] = [...[1, 2], 3]
+	assert typeof zs == typeof ws && zs[2] == 1 && ws[2] == 3
+}
+
+test "a T[n] copies deeply, as its T[n]s are values too" {
+	const a: i32[2][2] = [[1, 2], [3, 4]]
+	let b = a
+	b[1][0] = 5
+	assert a[1][0] == 3 && b[1][0] == 5
+}
+
+test "a T[n] in an object's field takes a write through it" {
+	const a: i32[2][2] = [[1, 2], [3, 4]]
+	const b = { m: a }
+	b.m[1][0] = 5
+	assert a[1][0] == 3 && b.m[1][0] == 5
+}
+
+test "new fills with zero values" {
+	const ns = new i32[](3)
+	assert ns.length == 3 && ns[2] == 0
+	assert new string[](2)[1] == ""
+	assert !new bool[](1)[0]
+	assert new (i32 | null)[](2)[0] == null
+}
+
+test "elements take the declared kind" {
+	const ys: u8[] = [255, 1]
+	assert ys[0] + ys[1] == 0
+	const N = 2
+	const zs: u8[N] = [255, 1]
+	assert zs[0] + zs[1] == 0
+	const buf = new u8[](1)
+	buf[0] = 255
+	buf[0] += 1
+	assert buf[0] == 0
+}
+
+test "nested arrays and slices" {
+	const m = [[1, 2], [3, 4]]
+	m[0][1] = 7
+	assert m[0][1] == 7 && m[1][0] == 3
+	const ys = m[1].slice(1, 2)
+	assert ys.length == 1 && ys[0] == 4
+	assert m.slice(0, 0).length == 0
+}
+
+test "at" {
+	const xs = [1, 2]
+	assert xs.at(1) == 2 && xs.at(2) == null && xs.at(-1) == null
+	assert (xs.at(5) ?? 7) == 7
+}
+
+test "push and pop" {
+	const xs: u8[] = []
+	for (const i of 0 ... 19) {
+		xs.push(i as u8)
+	}
+	const ys = xs
+	ys.push(200)
+	assert xs.length == 21 && xs[19] == 19 && xs.pop() == 200
+	assert xs.pop() == 19 && ys.length == 19
+	const zs: i64[] = [1, 2]
+	const ws = zs.slice(0, 1)
+	ws.push(5_000_000_000)
+	assert ws[1] == 5_000_000_000
+	ws.push(...zs)
+	ws.push(...ws)
+	assert ws.length == 8 && ws[2] == 1 && ws[3] == 2 && ws[7] == 2
+}
+
+test "insert, remove, reverse and indexOf" {
+	const xs = [1, 3]
+	xs.insert(1, 2)
+	xs.insert(3, 4)
+	xs.insert(0, 0)
+	assert xs == [0, 1, 2, 3, 4] && xs.remove(0) == 0 && xs.remove(3) == 4 && xs.remove(1) == 2 && xs == [1, 3]
+	const ys = xs
+	assert xs.reverse() == [3, 1] && ys == [3, 1] && ([] as i32[]).reverse() == []
+	const zs = [1, 2, 2]
+	assert zs.indexOf(2) == 1 && zs.indexOf(3) == -1 && ([] as i32[]).indexOf(1) == -1
+	assert ["a", "b"].includes("b") && !["a"].includes("c")
+}
+
+test "map" {
+	const xs = [1, 2, 3]
+	const ys = xs.map(x => `${x * 2}`)
+	assert ys.length == 3 && ys[0] == "2" && ys[2] == "6"
+	const big: i64[] = xs.map(x => (x as i64) * 5_000_000_000)
+	assert big[1] == 10_000_000_000
+	assert ys.map(s => s.length).length == 3
+	const ns: (i32 | null)[] = xs.map(x => x) // U from what the result is wanted as
+	ns.push(null)
+	assert ns.length == 4
+	const os: i32[] | null = xs
+	const zs = os?.map(x => x + 1)
+	assert zs != null && zs[2] == 4
+}
+
+test "tuples are arrays" {
+	const t: [i32, string] = [1, "a"]
+	const I = 1
+	assert t[0] == 1 && t[I] == "a" && t.length == 2
+}
+
+test "patterns" {
+	const [a, b] = [1, 2]
+	assert a == 1 && b == 2
+	const [f, ...rest] = [5, 6, 7]
+	assert f == 5 && rest.length == 2 && rest[1] == 7
+	const [o, ...others] = [1, "a", true] as [i32, string, bool]
+	const [s, ok] = others
+	assert o == 1 && s == "a" && ok
+	const fixed: i32[3] = [1, 2, 3]
+	const [x, ...ys] = fixed
+	assert x == 1 && ys == [2, 3]
+	const { c, d: e } = { c: 3, d: 4 }
+	assert c == 3 && e == 4
+	const { g: [h, i] } = { g: [8, 9] }
+	assert h == 8 && i == 9
+}
+
+test "pattern defaults replace null" {
+	const [p = 5, q = 6] = [null, 1]
+	assert p == 5 && q == 1
+	const obj: { s: i32 | null, k: i32, m: i32 } = { s: null, k: 2, m: 3 }
+	const { s: t = 1, ...u } = obj
+	assert t == 1 && u.k == 2 && u.m == 3
+	const { k = 9 } = obj
+	assert k == 2
+}
+
+test "array types of object, tuple and function types" {
+	const objs: { a: i32 }[] = [{ a: 1 }]
+	const pairs: [i32, string][] = [[1, "a"]]
+	const fs = new ((() => i32) | null)[](2)
+	assert objs[0].a == 1 && pairs[0][1] == "a" && fs.length == 2 && fs[0] == null
+}
+
+function count[T](xs: T[readonly], x: T): i32 {
+	let n = 0
+	for (const y of xs) {
+		if (y == x) {
+			n++
+		}
+	}
+	return n
+}
+
+function last(s: u8[readonly]): u8 { return s[s.length - 1] }
+
+test "a T[readonly] param takes a T[], a T[n] or, as u8s, a string" {
+	const fixed: i32[3] = [1, 2, 1]
+	assert count([1, 2, 1], 1) == 2 && count(fixed, 1) == 2 && count(["a", "b"], "b") == 1
+	assert count("banana", 97) == 3 && last("ab") == 98 && last([1, 2] as u8[]) == 2
+}
+
+interface Small extends i8 | i64 {}
+
+class Hist[T extends Small] {
+	counts: T[3]
+	after = 7
+
+	set(i: i32, d: T) { this.counts[i] = d }
+
+	copy(): T[3] {
+		const c = this.counts
+		return c
+	}
+
+	put(c: T[3]) { this.counts = c }
+
+	sum(): i64 {
+		let s: i64 = 0
+		for (const c of this.counts) {
+			s += c
+		}
+		return s
+	}
+}
+
+test "a generic class's T[n] has elements of its type arg's size" {
+	const h = new Hist[i8]()
+	h.set(1, 5)
+	h.set(2, 6)
+	assert h.counts[1] == 5 && h.counts[2] == 6 && h.sum() == 11 && h.after == 7
+	const c = h.copy()
+	h.put([1, 2, 3])
+	assert c[1] == 5 && h.sum() == 6 && h.after == 7
+}
+
+class Cell {
+	v: i32
+
+	constructor(v: i32) { this.v = v }
+}
+
+function pair[T](a: T, b: T): T[2] {
+	const p: T[2] = [a, b]
+	const q = p
+	for (const i of 0 ... 299999) {
+		const junk = new Cell(i) // until a collection moves what q holds
+	}
+	return q
+}
+
+function grid[T](a: T, b: T): T[2][2] { return [[a, b], [b, a]] }
+
+test "a T[n] of a type param is made, copied and returned at its type arg's size" {
+	const p = pair(new Cell(1), new Cell(2))
+	const s = pair("a string longer than fifteen bytes", "b")
+	assert p[0].v + p[1].v == 3 && s[0] == "a string longer than fifteen bytes" && s[1] == "b"
+	const g = grid(1 as i32, 2)
+	assert g[1][0] == 2 && g[1][1] == 1 && g[0][1] == 2
+}
+
+const roU64: u64[_] = [0xfa8fd5a0081c0288, 0x1732c869cd60e453, 42]
+const roI32: i32[_] = [-100, 0, 100]
+const roF32: f32[_] = [-1.5, 0.0, 2.25]
+const roMat: f64[_][_] = [[1.5, -2.5, 3.0], [-4.5, 5.25, 0.0]]
+const roStrs: string[_] = ["short", "a string longer than fifteen bytes", ""]
+
+const roPairs: [string, string][] = [
+	["k0", "v0"],
+	["k1", "v1"],
+	["k2", "v2"],
+	["k3", "v3"],
+	["long key over fifteen", "long value over fifteen"]
+]
+
+let roMut: i32[] = [10, 20, 30]
+
+const roCube: f64[_][_][_] = [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]
+const roRows: u64[2][] = [[1, 2], [3, 4]]
+const roPadded: [u8, u64[2]] = [7, [0x1122334455667788, 0x99aabbccddeeff00]]
+const roEmptyNested: i32[][] = [[]]
+const roBigF64: f64[_] = [1e20, -2.5]
+
+class SideBox { x: "one" = "one" }
+
+function bumpFirst(a: i32[3]): i32 {
+	a[0] = 99
+	return a[0] + a[1] + a[2]
+}
+
+test "T[_] and constant-pooled arrays, matrices, strings and tuples" {
+	assert roU64.length == 3 && roU64[0] == 0xfa8fd5a0081c0288 && roU64[2] == 42
+	assert roI32.length == 3 && roI32[0] == -100 && roI32[2] == 100
+	assert roF32.length == 3 && roF32[0] == -1.5 && roF32[2] == 2.25
+	assert roMat.length == 2 && roMat[0].length == 3 && roMat[0][1] == -2.5 && roMat[1][0] == -4.5
+	assert roStrs.length == 3
+		&& roStrs[0] == "short"
+		&& roStrs[1] == "a string longer than fifteen bytes"
+		&& roStrs[2] == ""
+	assert roPairs.length == 5 && roPairs[4][0] == "long key over fifteen" && roPairs[4][1] == "long value over fifteen"
+	assert roCube[1][0][1] == 6.0 && roRows[1][0] == 3
+	assert roPadded[0] == 7 && roPadded[1][0] == 0x1122334455667788 && roPadded[1][1] == 0x99aabbccddeeff00
+	assert roEmptyNested.length == 1 && roEmptyNested[0].length == 0
+	assert roBigF64[0] > 9e18
+	// Side effects in member receivers with literal field types are not elided.
+	let calls = 0
+	const make = (): SideBox => {
+		calls++
+		return new SideBox()
+	}
+	const side: string[] = [make().x]
+	assert calls == 1 && side[0] == "one"
+	// Mutable slice initialized from constant pool can still be modified independently.
+	roMut[1] = 99
+	roMut.push(40)
+	assert roMut == [10, 99, 30, 40]
+	// Local T[_] and fresh mutable arrays from constant pool.
+	const loc: i32[_] = [7, 8, 9]
+	let mloc: i32[_] = [1, 2]
+	mloc = [3, 4]
+	const a: i32[] = [1, 2]
+	const b: i32[] = [1, 2]
+	a[0] = 5
+	assert loc.length == 3 && loc[2] == 9 && mloc[0] == 3 && b[0] == 1
+	// Mutating a local let T[_] across loop iterations does not corrupt .rodata.
+	let sum = 0
+	for (const i of 0 ... 2) {
+		let m: i32[_] = [1, 2]
+		sum += m[0]
+		m[0] = 50 + i
+		assert m[0] == 50 + i && m[1] == 2
+	}
+	assert sum == 3
+	// Passing a pooled T[n] literal or const to a function that mutates its param copies it safely.
+	assert bumpFirst([1, 2, 3]) == 104 && bumpFirst([1, 2, 3]) == 104 && bumpFirst(roI32) == 199 && roI32[0] == -100
+	// Union member selection matches normal cast semantics.
+	const us: (i64 | i32)[] = [1, 2 as i64]
+	assert us[0] instanceof i32 && us[1] instanceof i64
+}
+
+class Tally { n = 1 }
+
+type Made = [string, Tally, u8[], [i32, Tally], Tally | null]
+
+function made[T extends Made](): T { return new T() }
+
+test "new of a tuple makes each element at its zero value, else new" {
+	for (const t of [new Made(), made[Made]()]) {
+		assert t[0] == "" && t[1].n == 1 && t[2].length == 0 && t[3][0] == 0 && t[3][1].n == 1 && t[4] == null
+	}
+}
+
+function doubled[T](xs: T[]): T[] {
+	xs.push(...xs)
+	return xs
+}
+
+test "push of a spread appends the elements at the call, at once where they hold no refs, else converted one by one" {
+	const xs = [1, 2, 3]
+	xs.push(...xs)
+	xs.push(...[])
+	assert xs == [1, 2, 3, 1, 2, 3]
+	const ys: i64[] = [7, 8]
+	for (const i of 1 ... 10) {
+		ys.push(...ys)
+	}
+	assert ys.length == 2048 && ys[0] == 7 && ys[1] == 8 && ys[2046] == 7 && ys[2047] == 8
+	const wide: i64[] = [0]
+	wide.push(...xs)
+	assert wide == [0, 1, 2, 3, 1, 2, 3]
+	const ts = [new Tally(), new Tally()]
+	ts.push(...ts)
+	ts[0].n = 5
+	assert ts.length == 4 && ts[2].n == 5 && ts[3].n == 1
+	assert doubled(["a", "b"]) == ["a", "b", "a", "b"] && doubled([0.5]) == [0.5, 0.5]
+}
+
+let flags: bool[]
+
+class Flags[T] {
+	static all: string[]
+	on: T[]
+	n = this.on.length
+}
+
+function flagged(): bool[] {
+	let xs: bool[]
+	xs.push(true)
+	return xs
+}
+
+test "an array without an initializer is a new empty one" {
+	const f = new Flags[bool]()
+	f.on.push(true)
+	assert f.n == 0 && f.on == [true] && new Flags[bool]().on.length == 0
+	assert flagged() == [true] && flagged() == [true]
+	flags.push(false)
+	Flags[bool].all.push("a")
+	assert flags == [false] && Flags[bool].all == ["a"]
+}
+
+test "new T[]() is an empty array of any T" {
+	const ps = new [i32, string][]()
+	ps.push([1, "a"])
+	assert ps.length == 1 && ps[0][1] == "a" && new Tally[]().length == 0
+}
