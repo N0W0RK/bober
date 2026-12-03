@@ -1,5 +1,5 @@
 {
-	"name": "@bober/musl-libm",
+	"name": "@bober-lang/musl-libm",
 	"c": {
 		"header": { "src": ".", "include": ["."] },
 		"libm": {
