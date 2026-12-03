@@ -1,0 +1,4498 @@
+//! bober emit: a module of a Program (src/bc/program.bob), as mono leaves it, each generic's instance on its own, into a
+//! Backend (src/backend/backend.bob).
+//! A union value is { i64 tag, i64 bits, ref }, unless thin(): a ref member is in ref, so a word is a ref by its type
+//! alone.
+//! A thrown value is held as the union without members.
+
+import { fromBits } from "../builtin/math"
+import { endsWith, sort, sortBy, startsWith } from "../std/algo"
+import { HashMap } from "../std/collections/hashmap"
+import { encode as hex } from "../std/encoding/hex"
+import { join } from "../std/fs/path"
+import { max, min } from "../std/math"
+import { Frame as AbiFrame, attrs, call as cCall, held as heldAs, params as cParams, ret as cRet,
+	signature } from "./backend/abi"
+import { Backend, Binary, Block, Cmp, FCmp, Type as IrType, Value, bulk, mark } from "./backend/backend"
+import * as decl from "./bc/decl"
+import { Embed, Extern, Mixin, Readonly, Static } from "./bc/decl"
+import * as kind from "./bc/kind"
+import * as op from "./bc/op"
+import { Opcode } from "./bc/op"
+import { Code, ConstBlob, ConstBool, ConstComposite, ConstFloat, ConstInt, ConstNull, ConstStr, Module, Program,
+	pair } from "./bc/program"
+import { showType } from "./bc/show"
+import { system } from "./c/bind"
+import * as c from "./c/type"
+import { CompileError } from "./error"
+import { sha256 } from "./link/bytes"
+import { fieldOf, fits } from "./resolve"
+import { builtin, root, runtime } from "./root"
+
+/// How a program is emitted: the module that gets C's main, which runs the program's main or, with tests, each of the
+/// module's tests, or if -1 each module gets two entries like it, an image's.
+export type Options = { main: i32, tests: bool, tune: Tune }
+
+/// The name of the entry of p's module m, which runs its main as C's main would, or else its tests.
+export function entry(p: Program, m: i32, tests: bool): string {
+	return `bober.${if (tests) "tests" else "main"}.${symbolPath(p, m)}`
+}
+
+/// Module m's path in symbols, with its world's hash (Program.world), as each world monomorphizes it its own way, the
+/// units of which an image holds side by side.
+export function symbolPath(p: Program, m: i32): string { return `${p.modules[m].path}^${p.world}` }
+
+/// The constants of the heuristics a build follows, as -tune sets them, which its units are hashed with.
+export class Tune {
+	/// inline functions of fewer ops: a release build's in each module calling them, another's only in their own
+	small: i32 = 64
+	/// hold by value, in a release build, classes of at most this many fields holding a ref, which each call reloads
+	refs: i32 = 2
+	/// keep in the image the units of this many monomorphizations of a module, as programs of other packages or edits of
+	/// its ABI make them
+	specs: i32 = 4
+}
+
+/// Emits module m of program p into b; a release build's as facts says.
+export function emit(p: Program, m: i32, b: Backend, o: Options, facts: Facts = new Facts()) throws CompileError {
+	new Emitter(p, m, b, o, facts).run()
+}
+
+/// Emits module m of a program into b as units (Emitter.to), of those of its decls the ones want takes by key and the
+/// decls each holds, and gives their keys, in the order of b's objects, with the decls each holds.
+export function emitUnits(p: Program, m: i32, b: Backend, o: Options,
+	want: (key: string, ds: i32[]) => bool = (_, __) => true): [string, i32[]][] throws CompileError {
+	const e = new Emitter(p, m, b, o, new Facts())
+	e.to(e.named)
+	e.plan(want)
+	e.run()
+	return e.keys.map(k => [k, e.ofUnit.get(k) ?? []] as [string, i32[]])
+}
+
+/// What a release build learns of program p by emitting each module into a backend of its own, thrown away, so that it
+/// may hold values in place where it can: a release build's emission runs twice, to learn and as learned.
+export function learn(p: Program, o: Options, backend: (m: i32) => Backend): Facts throws CompileError {
+	const f = new Facts()
+	f.phase = "learning"
+	for (const m of 0 ... p.modules.length - 1) {
+		const b = backend(m)
+		const e = new Emitter(p, m, b, o, f)
+		e.run()
+		// The last settles before its backend goes, as settle asks it too.
+		if (m == p.modules.length - 1) {
+			e.settle()
+		}
+		b.dispose()
+	}
+	return f
+}
+
+/// What emitting a program finds, for each of its modules: what emit computes of a type or decl, and in a release build
+/// what it learns of its classes and functions.
+export class Facts {
+	phase: "none" | "learning" | "learned" = "none"
+	/// The classes, by type, laid out.
+	classes = new HashMap[i32, i32]()
+	/// Those an instance of which is touched: written after its constructor, by identity or bound to a method; a write
+	/// through its owner (see newAt) only if what was made at its New also escapes that, as sites has them by function
+	/// and op.
+	touched = new HashMap[i32, bool]()
+	sites = new HashMap[i64, i32]()
+	/// Once learned, the functions, by decl, that return a tuple, object or class instance by value.
+	byValue = new HashMap[i32, bool]()
+	/// Once learned, the classes held by value.
+	inline = new HashMap[i32, bool]()
+	/// While learning, by the decl of each function, class or field whose code was emitted, the decls it calls, -1 for
+	/// what else may unwind; once learned, of those only that cannot throw, which are nounwind.
+	calls = new HashMap[i32, i32[]]()
+	/// While learning, by module, the decls of the functions it names; once learned, the symbols of those nounwind,
+	/// which it is compiled as too.
+	uses = new HashMap[i32, i32[]]()
+	nounwind = new HashMap[i32, string]()
+	/// Once learned, what these two are, which a module is compiled as: their names, the same of any build that learns
+	/// the same.
+	names = ""
+	/// By type id, what Emitter's functions of their names make of it, and by decl its symbol.
+	norms = new HashMap[i32, i32]()
+	keys = new HashMap[i32, string]()
+	layouts = new HashMap[i32, Slot[]]()
+	symbols = new HashMap[i32, string]()
+}
+
+/// An operand: a value and its type, as norm makes it.
+type V = { v: Value, t: i32 }
+/// A field of a class instance, object or tuple; an embedded one is held in place, and its decl, -1 for an object's or
+/// tuple's.
+type Slot = { name: i32, t: i32, embed: bool, mods: i32, decl: i32 }
+/// A literal of type t, of n values its Inits fill, filled so far: r its ref, or 0 if held by value, which its op makes
+/// of them.
+type Lit = { t: i32, n: i32, filled: i32, r: Value }
+
+/// An open block.
+class Frame {
+	op: Opcode
+	t: i32
+	at: i32
+	height: i32
+	/// Where br to it jumps, but for a Loop or Each.
+	exit: Block
+	/// Where br to it stores its result, if any.
+	slot: Value = 0
+	/// Where br to a Loop or Each jumps.
+	head: Block = 0
+	/// An If's else, or a Match's arms after the first, until their Else.
+	others: Block[] = []
+	/// A Default's param.
+	local = 0
+	/// A Try's: the unwind block outside it and the landing pad of its body, then of its handler if it has a
+	/// finally; where its body and handler go when they end, the finally if any; the index of its Finally or -1;
+	/// and what runs: "body", "catch" or "finally".
+	outer: Block = 0
+	pad: Block = 0
+	done: Block = 0
+	fin = -1
+	phase = "body"
+
+	constructor(o: Opcode, t: i32, at: i32, height: i32, exit: Block) {
+		this.op = o
+		this.t = t
+		this.at = at
+		this.height = height
+		this.exit = exit
+	}
+}
+
+/// What a call of a function needs: its symbol, function and type, result and params as its decl types them, whether
+/// this or an env comes first, and whether it returns by value, stored where its last param points.
+type Callee = {
+	sym: string,
+	fn: Value,
+	type: IrType,
+	ret: i32,
+	params: i32[],
+	self: bool,
+	env: bool,
+	first: IrType[],
+	val: bool
+}
+
+/// The function fn being defined, as src/backend/abi.bob's code needs it.
+class CFrame implements AbiFrame {
+	private b: Backend
+	private fn: Value
+
+	constructor(b: Backend, fn: Value) {
+		this.b = b
+		this.fn = fn
+	}
+
+	alloca(t: c.Type, held: IrType): Value {
+		return this.b.alloca(if (held == 0) heldAs(this.b, t) else held, max(t.align, 8) as u32)
+	}
+
+	label(): Block { return this.b.block(this.fn) }
+}
+
+class Emitter {
+	p: Program
+	m: i32
+	path: string
+	/// Its path in symbols (symbolPath).
+	named: string
+	b: Backend
+	o: Options
+	facts: Facts
+	/// The module's decls, members and nested ones included, then its copies, defined local.
+	private decls: i32[] = []
+	private here = new HashMap[i32, bool]()
+	private copies = new HashMap[i32, bool]()
+	/// With units, the symbol of each copy (symbol).
+	private copySymbols = new HashMap[i32, string]()
+	/// The runtime's functions, and its heap's start, by name, without bober_.
+	private rts = new HashMap[string, Value]()
+	/// The functions of decls, by function, and those that never unwind.
+	private called = new HashMap[Value, i32]()
+	private nounwinds = new HashMap[Value, bool]()
+	/// By type id, what the functions of their names make of it in this module's backend, as learned or not.
+	private structs = new HashMap[i32, IrType]()
+	private shapes = new HashMap[i32, [i32, i32, i32, i32]]()
+	/// The module's string constants, by text and whether a C string, and the function values made.
+	private strs = new HashMap[string, Value]()
+	private cstrs = new HashMap[string, Value]()
+	/// The globals holding the positions of the decls sites are relative to, by decl.
+	private poses = new HashMap[i32, Value]()
+	private thunks = new HashMap[string, Value]()
+	/// Static read-only globals emitted for constant pool entries, by ConstId.
+	private constGlobals = new HashMap[i32, Value]()
+	/// The capture counts of the module's closures' functions, by decl, and once learned which captures each one's env
+	/// holds by value.
+	private copied = new HashMap[i32, bool[]]()
+	/// Those by a closure's source and owner, for the code of another instance of it a CallRef names, which its env fits.
+	private siblings = new HashMap[i64, bool[]]()
+	/// The decls by source and owner: of a closure, its instances, sharing one env.
+	private kins = new HashMap[i64, i32[]]()
+	private callees = new HashMap[i32, Callee]()
+	/// With units, the key of each, the glue's first, the unit being emitted, the units by key, and those left of
+	/// what each holds of its own: its strings, C strings, thunks and callees.
+	keys: string[] = []
+	/// With units, the key of the unit each decl that has one is in (home), the decls of each, and whether it is
+	/// emitted.
+	private unitOf = new HashMap[i32, string]()
+	ofUnit = new HashMap[string, i32[]]()
+	private wanted = new HashMap[string, bool]()
+	private unit = 0
+	private units = new HashMap[string, i32]()
+
+	private owns = new HashMap[i32,
+		[HashMap[string, Value], HashMap[string, Value], HashMap[string, Value], HashMap[i32, Callee],
+			HashMap[i32, Value]]]()
+
+	/// The union of any type, the empty one (see above).
+	private any: i32
+	// The types every module uses.
+	private i1: IrType
+	private i32: IrType
+	private i64: IrType
+	private ptr: IrType
+	private ref: IrType
+	private void: IrType
+	/// { i64, i64, ref }: a union, a string; the head of an array.
+	private unionTy: IrType
+	private stringTy: IrType
+	private arrayTy: IrType
+	// The function being emitted.
+	private fn: Value = 0
+	private code = new Code()
+	/// Per local of the code, whether a Fresh boxes it.
+	private fresh: bool[] = []
+	/// And whether it is in a cell, on the heap, so that storing to it marks a card.
+	private cells: bool[] = []
+	private ret = 0
+	/// Its decl, whether it initializes its this, local 0, as a constructor or field initializer does, and the loads of
+	/// that this, which it may write.
+	private fnDecl = 0
+	private ctor = false
+	private selves = new HashMap[Value, bool]()
+	/// The module whose source the code being emitted is of, another than m for a copy; its places are in that.
+	private src: Module
+	/// Per local, the New whose instances it alone holds, as their owner, else -1, as newsOf has them; and the values
+	/// loaded from an owner, by it.
+	private newAt: i32[] = []
+	private owned = new HashMap[Value, i32]()
+	/// Whether it returns by value, where to, and which locals hold a tuple or object by value.
+	private val = false
+	private out: Value = 0
+	private held: bool[] = []
+	/// Per local, where its room is kept if it is a string that a sum is stored to, as by q += e, else 0 (grown in
+	/// builtin/string.bob); and the value last loaded of it, which of one with a room is 0 once that is stored to.
+	private rooms: Value[] = []
+	private loaded: Value[] = []
+	/// The ref to the instance of a class held by value that a constructor or initializer initializes, else 0.
+	private self: Value = 0
+	/// Where each local is, and for a Default's param, whether it was given.
+	private locals: Value[] = []
+	private given: Value[] = []
+	/// The place each string loaded from a local in the frame has its first two words kept in, as keep has them: its
+	/// short bytes are read there, not spilled, as only a statement sets the local, after the expression the string is in.
+	private homes = new HashMap[Value, Value]()
+	/// That place of each string local in the frame, by the local's own, which put keeps up to date.
+	private words = new HashMap[Value, Value]()
+	/// The function's free scratch slots by pool and type, and those the ops being emitted hold, each with the list it
+	/// goes back to.
+	private free = [new HashMap[IrType, Value[]](), new HashMap[IrType, Value[]](), new HashMap[IrType, Value[]]()]
+	private busy: [Value[], Value][] = []
+	private entry: Block = 0
+	private dead = true
+	private stack: V[] = []
+	private lits: Lit[] = []
+	private frames: Frame[] = []
+	/// The landing pad calls go to, 0 for none.
+	private unwind: Block = 0
+	private pos = -1
+	/// Top-level function decls spawned from this module, whose entry/join wrappers are defined after normal decls.
+	private spawns: i32[] = []
+
+	constructor(p: Program, m: i32, b: Backend, o: Options, facts: Facts) {
+		this.p = p
+		this.m = m
+		this.path = p.modules[m].path
+		this.named = symbolPath(p, m)
+		this.src = p.modules[m]
+		this.b = b
+		this.o = o
+		this.facts = facts
+		this.any = p.type(kind.Union)
+		const copies = listed(p, p.modules[m].copies)
+		this.decls = [...listed(p, p.modules[m].decls), ...copies]
+		for (const d of this.decls) {
+			this.here.set(d, true)
+		}
+		for (const d of copies) {
+			this.copies.set(d, true)
+		}
+		this.i1 = b.int(1)
+		this.i32 = b.int(32)
+		this.i64 = b.int(64)
+		this.ptr = b.ptr()
+		this.ref = b.ref()
+		this.void = b.void()
+		this.unionTy = b.struct([this.i64, this.i64, this.ref])
+		this.stringTy = this.unionTy
+		this.arrayTy = this.unionTy
+		b.collected()
+		this.runtime()
+		b.source(this.path, "bober")
+	}
+
+	/// Declares what src/rt.c exports. Only alloc collects, and test calls code that may, so the others are leaves: a call
+	/// of one is no point where refs may move.
+	private runtime() {
+		const b = this.b
+		const [i32, i64, ptr, v] = [this.i32, this.i64, this.ptr, this.void]
+		const declare = (name: string, ret: IrType, params: IrType[]) => {
+			const f = b.function(`bober_${name}`, b.fn(ret, params), false)
+			this.rts.set(name, f)
+			if (!["alloc", "strbuf", "freeze", "set_lets_init", "spawn_join", "test"].includes(name)) {
+				b.attr(f, -1, "gc-leaf-function", 0)
+			}
+			if (!unwinding.includes(`bober_${name}`)) {
+				this.nounwind(f)
+			}
+			return f
+		}
+		b.allocator(declare("alloc", this.ref, [i64, ptr]))
+		b.allocator(declare("strbuf", this.ref, [i64]))
+		declare("lets_base", ptr, [])
+		declare("freeze", v, [])
+		declare("set_lets_init", v, [ptr])
+		declare("spawn_start", i64, [ptr, ptr, ptr, i64, ptr, i32])
+		declare("spawn_join", i32, [i64, ptr, ptr, ptr])
+		b.attr(declare("trap", v, [ptr, ptr, i32]), -1, "noreturn", 0)
+		b.attr(declare("fail", v, [this.ref, ptr, i32]), -1, "noreturn", 0)
+		declare("throw", v, [i64, i64, this.ref, ptr, i32, ptr])
+		b.attr(declare("uncaught", v, [this.ref]), -1, "noreturn", 0)
+		declare("caught", ptr, [])
+		declare("start", v, [i32, ptr, i32])
+		declare("test", v, [ptr, ptr, ptr])
+		declare("tested", i32, [])
+		declare("personality", i32, [])
+		declare("taint", v, [])
+		// C's, which builtin/mem's intrinsics of the names call.
+		const libc = (name: string, ret: IrType) => {
+			const f = b.function(name, b.fn(ret, [ptr, ptr, i64]), false)
+			b.attr(f, -1, "gc-leaf-function", 0)
+			this.nounwind(f)
+			this.rts.set(name, f)
+		}
+		libc("memcpy", ptr)
+		libc("memcmp", i32)
+		this.rts.set("heap", b.extern("bober_heap", i64))
+	}
+
+	run() {
+		const p = this.p
+		// With units, the glue defines every position, as one a unit defined would be gone with it.
+		for (const d of this.src.roots.filter(d => this.keys.length > 0 || p.decls[d].code() != null)) {
+			this.base(d)
+		}
+		// which only frozen reads
+		for (const d of if (this.facts.phase == "learned") this.decls else []) {
+			const k = this.kin(d)
+			this.kins.set(k, [...this.kins.get(k) ?? [], d])
+		}
+		for (const d of this.decls) {
+			const c = p.decls[d].code()
+			if (c != null) {
+				// A closure no Closure makes, as none runs where lower or mono found it, has no env and copies nothing in.
+				const own = this.envOf(d) ?? c.captures.map(_ => false)
+				const frozen = if (this.facts.phase == "learned") this.frozen(c, own) else []
+				for (const i of 0 ... c.ops.length - 1) {
+					if (c.ops[i] == op.Closure) {
+						const held = c.items(c.c(i)).map(l => frozen.length > 0 && frozen[l])
+						this.copied.set(c.a(i), held)
+						this.siblings.set(this.kin(c.a(i)), held)
+					}
+				}
+			}
+		}
+		for (const d of this.decls.filter(d => !this.unitOf.has(d) || this.wanted.has(this.unitOf.get(d)!))) {
+			this.decl(d)
+		}
+		this.spawned()
+		if (this.keys.length > 0) {
+			this.to(this.named)
+		}
+		if (this.keys.length == 0 || this.wanted.has(this.named)) {
+			this.init()
+			if (this.o.main < 0) {
+				this.cMain(entry(p, this.m, false), false)
+				this.cMain(entry(p, this.m, true), true)
+			} else if (this.m == this.o.main) {
+				this.cMain("main", this.o.tests)
+			}
+		}
+	}
+
+	/// Has the key of each decl's unit be its home, and those of the keys want takes, given the decls of each, emitted.
+	plan(want: (key: string, ds: i32[]) => bool) {
+		const p = this.p
+		// the copies in the order of their symbols, so that each unit of them is the same however the module names them
+		const tops = p.modules[this.m].copies.map(d => [this.symbolOf(d), d] as [string, i32])
+		sortBy(tops, (a, b) => a[0] < b[0])
+		this.decls = [...this.decls.filter(d => !this.copies.has(d)), ...listed(p, tops.map(x => x[1]))]
+		const ks = [this.named]
+		for (const d of this.decls) {
+			const x = p.decls[d]
+			const c = p.classOf(d)
+			if ((x.code() != null || x.kind != decl.Function) && (c < 0 || p.decls[c].kind != decl.Interface)) {
+				const k = this.home(d)
+				this.unitOf.set(d, k)
+				if (!this.ofUnit.has(k) && k != this.named) {
+					ks.push(k)
+				}
+				(this.ofUnit.get(k) ?? put(this.ofUnit, k, [])).push(d)
+			}
+		}
+		for (const k of ks.filter(k => want(k, this.ofUnit.get(k) ?? []))) {
+			this.wanted.set(k, true)
+		}
+	}
+
+	/// Has what is emitted next go in the unit of key, made the first time; the spawn wrappers its code named are defined
+	/// in the unit left. A unit is one of its module's glue, of its vars, inits and main or tests, or of a function, of
+	/// a class with its fields' initializers, or of the copies of one generic decl of another module (group), each
+	/// defining what its key names. As it names the others' symbols, it holds its own constants and
+	/// thunks, and those of decls are not local.
+	to(key: string) {
+		let n = this.units.get(key) ?? -1
+		if (n < 0) {
+			n = this.keys.length
+			this.keys.push(key)
+			this.units.set(key, n)
+		}
+		if (n == this.unit) {
+			return
+		}
+		this.spawned()
+		this.owns.set(this.unit, [this.strs, this.cstrs, this.thunks, this.callees, this.constGlobals])
+		const [strs, cstrs, thunks, callees, constGlobals] = this.owns.get(n)
+			?? [new HashMap[string, Value](), new HashMap[string, Value](), new HashMap[string, Value](),
+				new HashMap[i32, Callee](), new HashMap[i32, Value]()]
+		this.strs = strs
+		this.cstrs = cstrs
+		this.thunks = thunks
+		this.callees = callees
+		this.constGlobals = constGlobals
+		this.unit = n
+		this.b.unit(n as u32)
+	}
+
+	/// The key of the unit decl d is defined in: the glue's for a var but a field or lazy static, else that of the class
+	/// of the field or static, or of the outermost function or test it is nested in, but a var's as above.
+	private home(d: i32): string {
+		const x = this.p.decls[d]
+		if (x.kind == decl.Var && !this.lazy(d) && (this.p.classOf(d) < 0 || (x.mods & Static) != 0)) {
+			return this.named
+		}
+		const o = x.owner
+		if (o >= 0 && x.kind != decl.Class && (x.kind == decl.Var || this.p.decls[o].kind != decl.Class)) {
+			return this.home(o)
+		}
+		// a copy's, that of the copies of the decl it is an instance of, which change together
+		return if (this.copies.has(d)) `${this.named}:${this.symbolOf(if (x.generic < 0) d else x.generic)}`
+			else this.symbol(d)
+	}
+
+	/// Whether a decl's symbol is local, l, as a copy's or a nested one's is; not with units, which name each other's.
+	private onlyHere(l: bool): bool { return l && this.keys.length == 0 }
+
+	/// Defines the spawn wrappers named so far.
+	private spawned() {
+		this.src = this.p.modules[this.m]
+		for (const d of this.spawns) {
+			this.defineSpawn(d)
+		}
+		this.spawns = []
+	}
+
+	// Decls.
+	private decl(d: i32) {
+		const p = this.p
+		const x = p.decls[d]
+		const c = p.classOf(d)
+		if (c >= 0 && p.decls[c].kind == decl.Interface) {
+			return
+		}
+		if (this.unitOf.has(d)) {
+			this.to(this.unitOf.get(d)!)
+		}
+		this.fnDecl = d
+		if (this.facts.phase == "learning" && !this.facts.calls.has(d)) {
+			this.facts.calls.set(d, [])
+		}
+		this.src = p.modules[x.module]
+		this.ctor = c >= 0 && (if (x.kind == decl.Function) this.name(d) == "constructor" else (x.mods & Static) == 0)
+		const code = x.code()
+		if (x.kind == decl.Class) {
+			this.construct(d)
+		} else if (x.kind == decl.Test) {
+			this.define(this.b.function(this.symbol(d), this.b.fn(this.void, []), this.onlyHere(true)), kind.None, [],
+				false, code!)
+		} else if (x.kind == decl.Function && code != null) {
+			const f = this.callee(d)
+			const ps = [...f.first, ...f.params.map(t => this.ll(t))]
+			this.define(f.fn, f.ret, ps, f.env, code, f.val)
+			if (p.cName(d) != "" && !this.copies.has(d)) {
+				this.cExport(d)
+			}
+		} else if (x.kind == decl.Var && c >= 0 && (x.mods & Static) == 0) {
+			if (code != null) {
+				this.define(this.fieldInit(d), x.type, [this.ref], false, code)
+			}
+		} else if (x.kind == decl.Var) {
+			if (this.lazy(d)) {
+				this.defineAccessor(d)
+			} else {
+				this.varGlobal(d)
+			}
+			if (code != null && this.staticConst(d) < 0) {
+				this.define(this.initOf(d), x.type, [], false, code)
+			}
+		}
+	}
+
+	/// The initializer of var decl d.
+	private initOf(d: i32): Value {
+		return this.b.function(this.symbol(d) + ".init", this.b.fn(this.result(this.p.decls[d].type), []), true)
+	}
+
+	/// Whether var decl d is a static field of a generic class, one per instance, initialized on first use ([Modules]).
+	private lazy(d: i32): bool { return this.p.decls[d].env != 0 || this.p.identity(d).length > 0 }
+
+	/// The accessor of lazy var decl d, which gives its place.
+	private accessor(d: i32): Value { return this.b.function(this.symbol(d) + ".at", this.b.fn(this.ptr, []), false) }
+
+	/// Defines lazy var decl d's accessor: its place, its let slot, zeroed, then initialized, on first use.
+	private defineAccessor(d: i32) {
+		const b = this.b
+		const x = this.p.decls[d]
+		const f = this.accessor(d)
+		this.fn = f
+		this.unwind = 0
+		this.enter()
+		const start = this.label()
+		this.start(start)
+		const q = this.varPlace(d)
+		const set = this.atLet(this.letSlot(this.symbol(d) + ".set", this.i64))
+		const [init, done] = [this.label(), this.label()]
+		this.condBr(this.ir().icmp("eq", this.ir().load(this.i64, set, false), this.i64Const(0)), init, done)
+		this.start(init)
+		this.ir().store(this.i64Const(1), set, false) // first, as d's initializer may read d
+		this.put(q, { v: this.zero(x.type), t: this.norm(x.type) }, x.type)
+		if (x.code() != null) {
+			const g = this.initOf(d)
+			const v = this.returned(this.call(b.valueType(g), g, []), x.type)
+			this.put(q, { v: v, t: this.norm(x.type) }, x.type)
+		}
+		this.jump(done)
+		this.start(done)
+		this.ir().ret(q)
+		b.at(this.entry)
+		b.br(start)
+	}
+
+	/// The function of field d's initializer, which takes the instance.
+	private fieldInit(d: i32): Value { return this.function(d, this.b.fn(this.result(this.p.decls[d].type), [this.ref])) }
+
+	/// Defines the initializer of class c, which initializes an instance in place, field by field: each set to its zero
+	/// value or by its initializer, an embedded one initialized as new does first ([Classes and interfaces]).
+	private construct(c: i32) {
+		const n = this.norm(this.p.type(kind.Named, c))
+		const f = this.initializer(c)
+		this.fn = f
+		this.unwind = 0
+		this.enter()
+		const start = this.label()
+		this.start(start)
+		const self = this.b.param(f, 0)
+		const slots = this.layout(n)
+		for (const k of 0 ... slots.length - 1) {
+			const s = slots[k]
+			const q = this.gep(self, n, k)
+			const set = this.p.decls[s.decl].code() != null
+			const g = if (set) this.fieldInit(s.decl) else 0
+			const init = () => this.returned(this.call(this.b.valueType(g), g, [self]), s.t)
+			if (s.embed) {
+				this.initialize(q, this.norm(s.t), [])
+				if (set) {
+					init()
+				}
+			} else if (set) {
+				this.write(q, { v: init(), t: this.norm(s.t) }, s.t)
+			} else if (this.kindOf(s.t) == kind.FixedArray) {
+				this.ir().store(this.zero(s.t), q, false) // a constant, not held by address as write takes it
+			} else if (!this.packed(s.t)) {
+				// a packed union's zero is its zero bytes, as allocated (tagByte)
+				this.write(q, { v: this.zero(s.t), t: this.norm(s.t) }, s.t)
+			}
+		}
+		this.ir().retVoid()
+		this.b.at(this.entry)
+		this.b.br(start)
+	}
+
+	/// bober.init.const.<path>, once, before freezing, and bober.init.let.<path>, once per isolate: each runs the inits
+	/// of the modules it depends on, and of builtin/ but in builtin/, then its own vars and static fields.
+	private init() {
+		this.initPhase(false)
+		this.initPhase(true)
+	}
+
+	private initPhase(lets: bool) {
+		const p = this.p
+		const b = this.b
+		const phase = if (lets) "let" else "const"
+		const flag = if (lets) this.letSlot(`bober.inited.let.${this.named}`, this.i1)
+			else b.global(`bober.inited.const.${this.named}`, b.constInt(this.i1, 0), true, 0)
+		const f = b.function(`bober.init.${phase}.${this.named}`, b.fn(this.void, []), false)
+		this.fn = f
+		this.unwind = 0
+		this.start(b.block(f))
+		const done = if (lets) this.atLet(flag) else flag
+		const go = b.block(f)
+		const end = b.block(f)
+		b.condBr(b.load(this.i1, done, false), end, go)
+		this.start(go)
+		b.store(b.constInt(this.i1, 1), done, false)
+		const deps = [...p.modules[this.m].deps]
+		if (!builtin(this.path)) {
+			for (const m of 0 ... p.modules.length - 1) {
+				if (builtin(p.modules[m].path) && !deps.includes(m)) {
+					deps.push(m)
+				}
+			}
+		}
+		for (const m of deps) {
+			const g = b.function(`bober.init.${phase}.${symbolPath(p, m)}`, b.fn(this.void, []), false)
+			this.call(b.valueType(g), g, [])
+		}
+		const vars = p.modules[this.m].inits.filter(d => !this.lazy(d) && this.staticConst(d) < 0)
+		// Each let first its zero value, not the zero bits of its isolate's lets, as an initializer may read one before
+		// its own runs; in the const phase too, as a const's may (builtin/sys.bob's scratch).
+		for (const d of vars.filter(d => this.isLet(d))) {
+			const t = p.decls[d].type
+			if (this.kindOf(t) != kind.FixedArray) {
+				this.put(this.varPlace(d), { v: this.zero(t), t: this.norm(t) }, t)
+			} else {
+				this.ir().store(this.zero(t), this.varPlace(d), false)
+			}
+		}
+		for (const d of vars) {
+			const x = p.decls[d]
+			if (this.isLet(d) == lets && x.code() != null) {
+				const init = this.initOf(d)
+				this.put(this.varPlace(d),
+					{ v: this.returned(this.call(b.valueType(init), init, []), x.type), t: this.norm(x.type) }, x.type)
+			}
+		}
+		b.retVoid()
+		this.start(end)
+		b.retVoid()
+	}
+
+	/// C's main, or an entry named name like it: starts the runtime, initializes and freezes top-level consts,
+	/// initializes the primary isolate's lets, then calls main or runs the tests.
+	private cMain(name: string, tests: bool) {
+		const p = this.p
+		const b = this.b
+		const f = b.function(name, b.fn(this.i32, [this.i32, this.ptr]), false)
+		this.fn = f
+		this.unwind = 0
+		this.start(b.block(f))
+		this.rt("start", [b.param(f, 0), b.param(f, 1), b.constInt(this.i32, if (tests) 1 else 0)])
+		const initConst = b.function(`bober.init.const.${this.named}`, b.fn(this.void, []), false)
+		this.call(b.valueType(initConst), initConst, [])
+		this.rt("freeze", [], false)
+		const initLet = b.function(`bober.init.let.${this.named}`, b.fn(this.void, []), false)
+		this.rt("set_lets_init", [initLet], false)
+		let r = b.constInt(this.i32, 0)
+		for (const d of p.modules[this.m].decls) {
+			const x = p.decls[d]
+			if (tests && x.kind == decl.Test) {
+				this.rt("test",
+					[this.cstr(this.name(d)), this.cstr(this.path),
+						b.function(this.symbol(d), b.fn(this.void, []), this.onlyHere(true))])
+			} else if (!tests && x.kind == decl.Function && this.name(d) == "main") {
+				const c = this.callee(d)
+				const v = this.call(c.type, c.fn, [])
+				if (this.result(c.ret) != this.void) {
+					r = b.cast("zext", v, this.i32) // main's u8
+				}
+			}
+		}
+		if (tests) {
+			r = this.rt("tested", [])
+		}
+		b.ret(r)
+	}
+
+	// Functions.
+	/// Defines the function f of params (backend types), its code's first locals being the params after an env, which
+	/// holds its captures.
+	private define(f: Value, ret: i32, params: IrType[], env: bool, c: Code, val = false) {
+		const b = this.b
+		this.fn = f
+		this.code = c
+		this.ret = ret
+		this.val = val
+		this.out = if (val) b.param(f, params.length as u32) else 0
+		this.self = 0
+		this.selves = new HashMap[Value, bool]()
+		this.owned = new HashMap[Value, i32]()
+		this.dead = true
+		this.stack = []
+		this.lits = []
+		this.frames = []
+		this.unwind = 0
+		this.locals = []
+		this.given = []
+		this.rooms = c.locals.map(_ => 0 as Value)
+		this.loaded = c.locals.map(_ => 0 as Value)
+		this.homes = new HashMap[Value, Value]()
+		this.words = new HashMap[Value, Value]()
+		b.personality(f, this.rts.get("personality")!)
+		// Per local, whether a closure captures its cell, whether a Fresh or Each makes that cell anew, and whether what
+		// is stored to it is an Add's or Concat's, as q += e's is.
+		const cells = c.locals.map(_ => false)
+		const fresh = c.locals.map(_ => false)
+		const grown = c.locals.map(_ => false)
+		for (const i of 0 ... c.ops.length - 1) {
+			if (c.ops[i] == op.Closure) {
+				const list = c.items(c.c(i))
+				const copied = this.copied.get(c.a(i))!
+				for (const j of 0 ... list.length - 1) {
+					cells[list[j]] = cells[list[j]] || !copied[j]
+				}
+			} else if (c.ops[i] == op.Fresh || c.ops[i] == op.Each) {
+				fresh[c.a(i)] = true
+			} else if (c.ops[i] == op.SetLocal && (c.ops[i - 1] == op.Add || c.ops[i - 1] == op.Concat)) {
+				grown[c.a(i)] = true
+			}
+		}
+		for (const l of 0 ... fresh.length - 1) {
+			fresh[l] = fresh[l] && cells[l]
+		}
+		this.fresh = fresh
+		let line: u32 = 0
+		for (const pos of c.pos) {
+			if (line == 0 && pos >= 0) {
+				line = this.src.lineCol(pos)[0]
+			}
+		}
+		b.debugFunction(f, this.src.path, line)
+		this.enter()
+		// A closure's env: its code and its captures, each copied in or its cell's ref.
+		const caps = c.captures
+		const capAt = c.locals.map(_ => -1)
+		for (const k of 0 ... (if (env) caps.length else 0) - 1) {
+			capAt[caps[k]] = k
+		}
+		const copied = if (env) this.envOf(this.fnDecl)! else []
+		const ts = [this.ptr]
+		for (const k of 0 ... (if (env) caps.length else 0) - 1) {
+			ts.push(if (copied[k]) this.mem(c.locals[caps[k]].type) else this.ref)
+		}
+		const first = if (env) 1 else 0
+		const np = params.length - first
+		this.held = if (this.facts.phase == "learned" && !env) this.heldLocals(c, np, val, this.facts.byValue)
+			else c.locals.map(_ => false)
+		this.newAt = this.newsOf(c, np)
+		for (const i of 0 ... c.locals.length - 1) {
+			const t = c.locals[i].type
+			const mem = this.mem(t)
+			this.locals.push(0)
+			this.given.push(0)
+			if (mem == this.void) {
+				continue // an untyped catch's local holds nothing
+			}
+			const p = if (i < np) b.param(f, (i + first) as u32) else 0
+			if (i == 0 && np > 0 && params[first] == this.ref && this.inlined(t)) {
+				this.self = p // a constructor's or initializer's this
+				this.locals[i] = p
+			} else if (this.held[i]) {
+				this.locals[i] = b.alloca(this.struct(this.norm(t)), 0)
+				b.store(b.constZero(this.struct(this.norm(t))), this.locals[i], false)
+			} else if (capAt[i] >= 0) {
+				const k = capAt[i]
+				const at = b.field(b.struct(ts), b.param(f, 0), (k + 1) as u32)
+				this.locals[i] = if (copied[k]) at else b.load(this.ref, at, false)
+				cells[i] = true
+				if (!copied[k]) {
+					b.invariant(this.locals[i])
+				}
+			} else if (this.fresh[i]) {
+				this.locals[i] = b.alloca(this.ref, 0)
+			} else {
+				// A T[n] holding refs is a cell too: its refs are elements, not values the collector finds in the frame.
+				const k = this.kindOf(t)
+				const cell = cells[i] || k == kind.FixedArray && this.b.holdsRef(mem)
+				cells[i] = cell
+				const l = if (cell) this.fixed(t) else b.alloca(mem, 0)
+				this.locals[i] = l
+				// Its debugger's record, but in a release build, whose optimized code keeps few locals where one says and LLVM
+				// spends much on them.
+				if (c.locals[i].name != 0 && !cell && this.facts.phase == "none") {
+					b.debugLocal(this.p.strings[c.locals[i].name], l, mem, line)
+				}
+				if (i >= np) {
+					b.store(this.zero(t), l, false)
+				} else if (k == kind.FixedArray) {
+					this.put(l, { v: p, t }, t)
+				} else if (params[i + first] != mem) {
+					// An optional param: its value and, for Default, whether it was given.
+					b.store(b.extract(p, 0), l, false)
+					this.given[i] = b.extract(p, 1)
+				} else {
+					b.store(p, l, false)
+				}
+				if (!cell && k == kind.String) {
+					this.words.set(l, this.keep(b.load(mem, l, false), b.alloca(this.stringTy, 0)))
+					if (grown[i]) {
+						this.rooms[i] = b.alloca(this.i64, 0)
+						b.store(this.i64Const(0), this.rooms[i], false)
+					}
+				}
+				if (i < np && params[i + first] == mem) {
+					this.readable(p, l, t)
+				}
+			}
+		}
+		this.cells = cells
+		const start = b.block(f)
+		this.start(start)
+		this.ops(0, c.ops.length)
+		b.at(this.entry) // which the slots have been appended to meanwhile
+		b.br(start)
+	}
+
+	/// Emits the ops of the code from i up to end.
+	private ops(i: i32, end: i32) {
+		let at = i
+		while (at < end) {
+			const held = this.busy.length
+			at = this.op(at) + 1
+			this.release(held)
+		}
+	}
+
+	/// Emits op i, and returns the last op it emitted: itself, the End of an Each it unrolled, or the SetLocal of a
+	/// q += e (grow).
+	private op(i: i32): i32 {
+		const c = this.code
+		const o = c.ops[i]
+		const n = c.a(i)
+		const p = this.p
+		const b = this.b
+		this.pos = c.pos[i]
+		if (this.pos >= 0) {
+			const [line, col] = this.src.lineCol(this.pos)
+			b.line(line, col)
+		}
+		if ((o == op.Add || o == op.Concat) && this.grow(i, if (o == op.Add) 2 else n)) {
+			return i + 1
+		}
+		switch (o) {
+			case op.End: this.end()
+			case op.Unreachable: this.trap("unreachable")
+			case op.Block: this.open(o, n, i)
+			case op.Loop:
+				const f = this.open(o, kind.None, i)
+				f.head = this.label()
+				this.jump(f.head)
+				this.start(f.head)
+			case op.If:
+				const yes = this.cond()
+				const f = this.open(o, n, i)
+				f.others = [this.label()]
+				const then = this.label()
+				this.condBr(yes, then, f.others[0])
+				this.start(then)
+			case op.Match:
+				const u = this.pop()
+				const f = this.open(o, kind.None, i)
+				f.others = p.lists[n].map(_ => this.label())
+				this.branchTag(this.tagOf(this.fat(u)), p.lists[n].map(t => p.members(t)), f.others)
+				this.start(f.others.remove(0))
+			case op.Else:
+				const f = this.frames[this.frames.length - 1]
+				this.leaveBlock(f)
+				this.start(f.others.remove(0))
+			case op.Default:
+				const f = this.open(o, kind.None, i)
+				f.local = n
+				const body = this.label()
+				this.condBr(this.given[n], f.exit, body)
+				this.start(body)
+			case op.Each: return this.each(n, i)
+			case op.Try: this.try(i)
+			case op.Catch: this.catch(n, c.b(i))
+			case op.Finally: this.finally()
+			case op.Throw: this.raise(this.cast(this.pop(), this.any), [...this.site(), this.showing(n)])
+			case op.Br: this.branch(n)
+			case op.BrIf:
+				const yes = this.cond()
+				const [then, no] = [this.label(), this.label()]
+				this.condBr(yes, then, no)
+				this.start(then)
+				this.branchFrom(n)
+				this.start(no)
+			case op.BrNull:
+				const u = this.pop()
+				const [yes, no] = [this.label(), this.label()]
+				this.condBr(this.isa(u, kind.Null), yes, no)
+				this.start(yes)
+				this.push(this.bool(false), kind.Null)
+				this.branchFrom(n)
+				this.stack.pop()
+				this.start(no)
+				const rest = p.union(p.members(u.t).filter(m => m != kind.Null))
+				this.push(this.cast(u, rest), rest)
+			case op.Return: this.return()
+			case op.Call: this.invoke(n, c.b(i))
+			case op.Spawn: this.spawn(n)
+			case op.CallRef:
+				const xs = this.popN(n)
+				this.callRef(this.pop(), xs, c.b(i) - 1)
+			case op.Drop: this.stack.pop()
+			case op.Local:
+				const t = c.locals[n].type
+				const at = this.local(n)
+				const v = if (this.held[n]) this.unbox(at, this.norm(t))
+					else if (n == 0 && this.self != 0) this.self
+					else this.fetch(at, t)
+				const w = this.words.get(at)
+				if (w != null) {
+					this.homes.set(v, w)
+				}
+				if (n == 0 && this.ctor) {
+					this.selves.set(v, true)
+				} else if (this.newAt[n] >= 0) {
+					this.owned.set(v, n)
+				}
+				this.loaded[n] = v
+				this.push(v, t)
+			case op.SetLocal: this.setLocal(n, this.stack.pop())
+			case op.Fresh: this.renew(n)
+			case op.Global, op.SetGlobal:
+				const d = n
+				const t = p.decls[d].type
+				if (p.decls[d].kind == decl.Function) {
+					this.touchByIdOf(d)
+					this.push(this.value(d, false), t)
+				} else if (o == op.Global) {
+					this.push(this.cast({ v: this.fetch(this.global(d), t), t: this.own(t) }, t), t)
+				} else {
+					this.put(this.global(d), this.pop(), t)
+				}
+			case op.False, op.True: this.push(this.bool(o == op.True), kind.Bool)
+			case op.Null: this.push(this.bool(false), kind.Null)
+			case op.Int, op.Float:
+				const v = p.ints[c.b(i)]
+				if (c.ops[i + 1] == op.Call && this.isLang(c.a(i + 1), "mark")) {
+					this.push(this.position(), n) // a test's statement's, which is this op's
+				} else if (o == op.Float) {
+					this.push(b.constFloat(this.ll(n), fromBits[f64](v as u64)), n)
+				} else {
+					this.push(if (kind.isFloat(this.kindOf(n))) b.constFloat(this.ll(n), v as f64)
+						else b.constInt(this.ll(n), v), n)
+				}
+			case op.Str: this.push(this.str(p.strings[n]), kind.String)
+			case op.Const: this.emitConst(n)
+			case op.Missing: this.push(b.constZero(this.ll(n)), n)
+			case op.Member, op.Field: this.field(this.stack.pop(), this.fieldName(o, n))
+			case op.SetMember, op.SetField:
+				const name = this.fieldName(o, n)
+				const v = this.taken(this.stack.pop())
+				let obj = this.heap(this.stack.pop())
+				const owner = this.owned.get(obj.v)
+				if (owner != null && this.inlined(obj.t)) {
+					obj = { v: this.locals[owner!], t: obj.t } // in place, as it escapes not
+				} else if (owner != null) {
+					this.use(owner!, obj.t, 2)
+				} else if (!this.selves.has(obj.v)) {
+					this.touch(obj.t) // written after its constructor
+				}
+				const [q, s] = this.place(obj, name)
+				if (s.embed && this.isHeld(v) && this.same(v.t, s.t)) {
+					this.ir().store(v.v, q, false)
+					this.written(q, this.b.typeOf(v.v))
+				} else if (s.embed) {
+					this.copy(v, { v: q, t: this.norm(s.t) })
+				} else {
+					this.write(q, this.heap(v), s.t)
+				}
+			case op.Subscript:
+				const k = this.pop()
+				const [q, t] = this.element(this.pop(), k)
+				this.push(this.read(q, t), t)
+			case op.SetSubscript:
+				const v = this.pop()
+				const k = this.pop()
+				const [q, t] = this.element(this.pop(), k)
+				this.write(q, v, t, true)
+			case op.Unpack:
+				const arr = this.stack[this.stack.length - 1]
+				if (this.kindOf(arr.t) == kind.Array) {
+					this.check(this.ir().icmp("sge", this.arrLen(arr.v), this.i64Const(n)),
+						"array pattern longer than array")
+				}
+			case op.Init:
+				if (c.b(i) == 0) {
+					const held = this.facts.phase == "learned" && this.holdable(n)
+					this.lits.push(if (held) ({ t: n, n: c.c(i), filled: 0, r: 0 }) else this.literal(n, c.c(i)))
+				}
+				const l = this.lits[this.lits.length - 1]
+				l.filled++
+				if (l.r != 0) {
+					this.fill(l, c.b(i), this.pop())
+					this.push(0, kind.None) // a stand-in, which the literal's op drops
+				}
+			case op.Array, op.Object:
+				// That of the literal whose last Init is right before, as the ops between Inits make whole values.
+				const top = this.lits.length - 1
+				const l = if (top >= 0 && this.lits[top].filled == this.lits[top].n) this.lits.pop() else null
+				if (l != null && l.r != 0) {
+					this.stack = this.stack.slice(0, this.stack.length - l.n) // the Inits' stand-ins
+					this.finish(l)
+				} else {
+					this.array(n, this.popN(c.b(i)), c.items(c.c(i)))
+				}
+			case op.New: this.make(n)
+			case op.Closure:
+				const list = c.items(c.c(i))
+				const d = n
+				if (this.ctor && list.includes(0)) {
+					this.touch(c.locals[0].type) // its this, which the closure may keep
+				}
+				const copied = this.copied.get(d)!
+				const captures: Value[] = []
+				for (const k of 0 ... list.length - 1) {
+					const l = list[k]
+					captures.push(if (copied[k]) this.fetch(this.local(l), c.locals[l].type) else this.local(l))
+				}
+				this.push(this.closure(this.callee(d).fn, captures), p.decls[d].type)
+			case op.Cast: this.push(this.cast(this.pop(), n), n)
+			case op.Is: this.push(this.isa(this.pop(), n), kind.Bool)
+			case op.Assert: this.check(this.cond(), "assert failed")
+			case op.Fail: this.stop("fail", this.refOf(this.cast(this.pop(), this.any)))
+			case op.Not: this.push(this.not(this.cond()), kind.Bool)
+			case op.Eq, op.Ne, op.Lt, op.Gt, op.Le, op.Ge: this.compare(o)
+			case op.Same:
+				const [x, y] = [this.pop().v, this.pop().v]
+				const eq = (k: u32) => this.ir().icmp("eq", this.ir().extract(x, k), this.ir().extract(y, k))
+				this.push(this.ir().binary("and", eq(0), eq(1)), kind.Bool)
+			case op.Add, op.Sub, op.Mul, op.Div, op.Rem, op.Pow, op.And, op.Or, op.Xor, op.Shl, op.Shr: this.arith(o)
+			case op.Neg: this.neg()
+			case op.Concat:
+				// Room for all made once, then each appended in it.
+				const xs = this.popN(n).map(x => this.cast(x, kind.String))
+				let room = this.i64Const(0)
+				for (const x of xs.slice(1, n)) {
+					room = this.ir().binary("add", room, this.strLen(x))
+				}
+				let r = this.langCall("reserve", [xs[0], room, this.bool(false)])
+				for (const x of xs.slice(1, n)) {
+					r = this.langCall("append", [r, x])
+				}
+				this.push(r, kind.String)
+		}
+		return i
+	}
+
+	/// Stores v, as it was on the stack, in local n.
+	private setLocal(n: i32, v: V) {
+		if (this.held[n]) {
+			this.ir().store(this.unboxed(v), this.locals[n], false)
+		} else {
+			this.putLocal(n, this.local(n), this.heap(this.taken(v)), this.code.locals[n].type)
+		}
+	}
+
+	/// Stores v, of type t, at q, the place of local n, marking its card if that is a cell, and forgets its room, which
+	/// was of what it held.
+	private putLocal(n: i32, q: Value, v: V, t: i32) {
+		this.put(q, v, t)
+		if (this.cells[n]) {
+			this.written(q, this.mem(t))
+		}
+		if (this.rooms[n] != 0) {
+			this.ir().store(this.i64Const(0), this.rooms[n], false)
+			this.loaded[n] = 0
+		}
+	}
+
+	/// Whether op i, which adds the k values on top of the stack, is the append of a q += e: the first is local q's
+	/// value as last loaded, a string with its room kept, and the next op stores the sum to q. It emits both then, each
+	/// piece appended by grown, in place, which keeps the room as it does so.
+	private grow(i: i32, k: i32): bool {
+		const c = this.code
+		const n = c.a(i + 1)
+		if (c.ops[i + 1] != op.SetLocal
+			|| this.rooms[n] == 0
+			|| this.loaded[n] != this.stack[this.stack.length - k].v) {
+			return false
+		}
+		const xs = this.popN(k)
+		let r = xs[0].v
+		for (const x of xs.slice(1, k)) {
+			r = this.langCall("grown", [r, this.cast(x, kind.String), this.gc(this.rooms[n])])
+			this.b.attr(r, -1, "alwaysinline", 0)
+		}
+		this.loaded[n] = 0
+		this.put(this.local(n), { v: r, t: kind.String }, kind.String)
+		return true
+	}
+
+	// Control flow.
+	private open(o: Opcode, t: i32, at: i32): Frame {
+		const f = new Frame(o, t, at, this.stack.length, this.label())
+		if (t != kind.None) {
+			f.slot = this.slot(this.mem(t))
+		}
+		this.frames.push(f)
+		return f
+	}
+
+	private end() {
+		if (this.frames.length == 0) {
+			if (!this.dead) {
+				this.return()
+			}
+			return
+		}
+		const f = this.frames.pop()
+		if (f.op == op.Try) {
+			this.jump(f.exit)
+			this.unwind = f.outer
+		} else {
+			this.leaveBlock(f)
+			if (f.others.length > 0) {
+				this.start(f.others[0])
+				this.jump(f.exit)
+			}
+		}
+		this.start(f.exit)
+		this.stack = this.stack.slice(0, f.height)
+		if (f.slot != 0) {
+			this.push(this.fetch(f.slot, f.t), f.t)
+		}
+	}
+
+	/// Returns the value on the stack, if any, through the finallys on the way.
+	private return() {
+		if (this.val) {
+			this.ir().store(this.unboxed(this.stack.pop()), this.out, false)
+		}
+		const v = if (this.val || this.result(this.ret) == this.void) 0
+			else this.returning(this.retval(this.popOrNull(), this.ret), this.ret)
+		this.leave(0)
+		if (v == 0) {
+			this.ir().retVoid()
+		} else {
+			this.ir().ret(v)
+		}
+		this.dead = true
+	}
+
+	/// Ends the code of f's block that falls through to its end, and the stack it left.
+	private leaveBlock(f: Frame) {
+		if (!this.dead) {
+			if (f.op == op.Default) {
+				this.putLocal(f.local, this.locals[f.local], this.pop(), this.code.locals[f.local].type)
+			} else if (f.slot != 0) {
+				this.put(f.slot, this.pop(), f.t)
+			}
+			this.jump(if (f.op == op.Each) f.head else f.exit)
+		}
+		this.stack = this.stack.slice(0, f.height)
+	}
+
+	/// Branches out of the block at depth n, through the finallys on the way.
+	private branch(n: i32) {
+		const j = this.frames.length - 1 - n
+		const f = this.frames[j]
+		const v = if (f.op != op.Loop && f.slot != 0) this.pop() else null
+		this.leave(j)
+		if (f.op == op.Loop || f.op == op.Each) {
+			this.jump(f.head)
+			return
+		}
+		if (v != null) {
+			this.put(f.slot, v, f.t)
+		}
+		this.jump(f.exit)
+	}
+
+	/// A branch that leaves the stack as it found it, for the path not taken.
+	private branchFrom(n: i32) {
+		const stack = this.stack.slice(0, this.stack.length)
+		this.branch(n)
+		this.stack = stack
+	}
+
+	/// Runs the finallys of the Trys from the innermost to the one at frame j.
+	private leave(j: i32) {
+		let k = this.frames.length - 1
+		while (k >= j) {
+			const f = this.frames[k]
+			if (f.op == op.Try && f.fin >= 0 && f.phase != "finally") {
+				this.final(k)
+			}
+			k--
+		}
+	}
+
+	/// Emits the finally of the Try at frame k where it is left, as if in it.
+	private final(k: i32) {
+		const frames = this.frames
+		const stack = this.stack
+		const unwind = this.unwind
+		const f = frames[k]
+		const phase = f.phase
+		f.phase = "finally"
+		this.frames = frames.slice(0, k + 1)
+		this.stack = stack.slice(0, f.height)
+		this.unwind = f.outer
+		this.ops(f.fin + 1, this.code.next(f.fin))
+		f.phase = phase
+		this.frames = frames
+		this.stack = stack
+		this.unwind = unwind
+	}
+
+	/// Each of op i over the array, fixed array or tuple on the stack, local l holding each element in turn: a loop, or
+	/// over a tuple its body emitted once per element. A Br to it goes on to the next. Returns the last op it emitted.
+	private each(l: i32, i: i32): i32 {
+		const xs = this.pop()
+		const t = this.norm(xs.t)
+		const k = this.p.kind(t)
+		if (k == kind.Tuple) {
+			const end = this.code.next(i)
+			for (const e of 0 ... this.p.items(t).length - 1) {
+				const f = this.open(op.Each, kind.None, i)
+				f.head = f.exit
+				this.field(xs, this.p.elementName(e))
+				this.renew(l)
+				this.setLocal(l, this.stack.pop())
+				this.ops(i + 1, end)
+				this.end()
+			}
+			return end
+		}
+		if (k != kind.Array && k != kind.FixedArray) {
+			throw new CompileError(`emit: each of ${showType(this.p, xs.t)}`)
+		}
+		const f = this.open(op.Each, kind.None, i)
+		const at = this.slot(this.i64)
+		this.ir().store(this.i64Const(0), at, false)
+		const check = this.label()
+		const body = this.label()
+		f.head = this.label()
+		this.jump(check)
+		this.start(f.head)
+		this.ir().store(this.ir().binary("add", this.ir().load(this.i64, at, false), this.i64Const(1)), at, false)
+		this.jump(check)
+		this.start(check)
+		// The length read anew each time, as the body may change it; so the element is in range.
+		const x = this.ir().load(this.i64, at, false)
+		const n = if (k == kind.Array) this.arrLen(xs.v) else this.i64Const(this.p.b(t))
+		this.condBr(this.ir().icmp("slt", x, n), body, f.exit)
+		this.start(body)
+		this.renew(l)
+		const e = this.p.a(t)
+		const q = this.at(if (k == kind.Array) this.elements(xs.v) else xs.v, e, x)
+		this.setLocal(l, { v: this.read(q, e), t: this.own(e) })
+		return i
+	}
+
+	/// Makes local l a new variable, where a closure captures its cell (Fresh).
+	private renew(l: i32) {
+		if (this.fresh[l]) {
+			this.ir().store(this.fixed(this.code.locals[l].type), this.locals[l], false)
+		}
+	}
+
+	private try(i: i32) {
+		const f = this.open(op.Try, kind.None, i)
+		f.outer = this.unwind
+		f.pad = this.label()
+		let j = this.code.next(i)
+		if (this.code.ops[j] == op.Catch) {
+			j = this.code.next(j)
+		}
+		f.fin = if (this.code.ops[j] == op.Finally) j else -1
+		f.done = if (f.fin >= 0) this.label() else f.exit
+		this.unwind = f.pad
+	}
+
+	/// The handler of what a Try's body throws: the landing pad, its test of the tag and its rethrow.
+	private catch(t: i32, local: i32) {
+		const f = this.frames[this.frames.length - 1]
+		this.jump(f.done)
+		this.start(f.pad)
+		const [caught, site] = this.landing()
+		f.phase = "catch"
+		if (f.fin >= 0) {
+			f.pad = this.label()
+		}
+		this.unwind = if (f.fin >= 0) f.pad else f.outer
+		this.stack = this.stack.slice(0, f.height)
+		if (t == kind.None) {
+			return
+		}
+		const yes = this.label()
+		const no = this.label()
+		const v = { v: caught, t: this.any }
+		this.condBr(this.isa(v, t), yes, no)
+		this.start(no)
+		this.raise(caught, site)
+		this.start(yes)
+		this.putLocal(local, this.locals[local], v, t)
+	}
+
+	/// A Try's finally: in the landing pad of what its body or handler throws, and then on the normal path.
+	private finally() {
+		const f = this.frames[this.frames.length - 1]
+		this.jump(f.done)
+		this.start(f.pad)
+		const [caught, site] = this.landing()
+		this.unwind = f.outer
+		this.final(this.frames.length - 1)
+		this.raise(caught, site)
+		this.start(f.done)
+		f.phase = "finally"
+		this.stack = this.stack.slice(0, f.height)
+	}
+
+	/// The union value caught, which the exception holds, and its site, as rt.c keeps it.
+	private landing(): [Value, Value[]] {
+		this.ir().landingPad(this.b.constZero(this.ptr))
+		const p = this.rt("caught", [], false)
+		const t = this.b.struct([this.unionTy, this.ptr, this.i32, this.ptr])
+		return [this.ir().load(this.unionTy, p, false),
+			[this.ir().load(this.ptr, this.ir().field(t, p, 1), false),
+				this.ir().load(this.i32, this.ir().field(t, p, 2), false),
+				this.ir().load(this.ptr, this.ir().field(t, p, 3), false)]]
+	}
+
+	/// Throws the union value u from its site: where it is thrown and the code showing it; if nothing catches it, traps
+	/// showing it by that code.
+	private raise(u: Value, site: Value[]) {
+		this.rt("throw", [this.tagOf(u), this.bitsOf(u), this.refOf(u), ...site])
+		const shown = this.call(this.b.fn(this.stringTy, [this.unionTy]), site[2], [u])
+		this.rt("uncaught", [this.refOf(this.cast({ v: shown, t: kind.String }, this.any))], false)
+		this.ir().unreachable()
+		this.dead = true
+	}
+
+	/// The code showing a thrown value, a union, as `${}` does, by a Throw's instance d of show.
+	private showing(d: i32): Value {
+		const f = this.callee(d)
+		const sym = `${f.sym}.shown`
+		const have = this.thunks.get(sym)
+		if (have != null) {
+			return have
+		}
+		const b = this.b
+		const thunk = b.function(sym, b.fn(this.stringTy, [this.unionTy]), true)
+		this.aside(thunk, () => {
+			const u = b.param(thunk, 0)
+			b.ret(this.returning(this.callByValue(f, [this.cast({ v: u, t: this.any }, f.params[0])], false), f.ret))
+		})
+		this.thunks.set(sym, thunk)
+		return thunk
+	}
+
+	// Calls.
+	/// The callee of Function decl d, declared if of another module.
+	private callee(d: i32): Callee { return this.callees.get(d) ?? put(this.callees, d, this.calleeOf(d)) }
+
+	/// callee's, made.
+	private calleeOf(d: i32): Callee {
+		const p = this.p
+		const x = p.decls[d]
+		const ret = p.b(x.type)
+		const params = p.items(x.type)
+		const self = p.method(d)
+		const env = this.here.has(d) && this.envOf(d) != null
+		const first: IrType[] = if (env) [this.ref] else []
+		if (self) {
+			// A method takes this, as its code types it: a class instance's or array's ref, or a string; a constructor
+			// a ref, of a class held by value too.
+			first.push(if (this.name(d) == "constructor") this.ref else this.ll(x.code()!.locals[0].type))
+		}
+		const val = this.facts.byValue.has(d)
+		const ft = this.fnType(ret, first, params, val)
+		if ((x.mods & Extern) != 0 && endsWith(this.p.modules[x.module].path, " @TypeScript")) {
+			throw new CompileError(`${this.name(d)}, of TypeScript typings, is called only from JavaScript, compiled with -js`)
+		}
+		const fn = if ((x.mods & Extern) != 0) this.cFunction(this.name(d), ret, params, ft, p.modules[x.module].path)
+			else this.function(d, ft)
+		if ((x.mods & Extern) != 0 && runtime(p.modules[x.module].path) && !unwinding.includes(this.name(d))) {
+			this.nounwind(fn)
+		}
+		return {
+			sym: this.symbol(d),
+			fn: fn,
+			type: ft,
+			ret: ret,
+			params: params,
+			self: self,
+			env: env,
+			first: first,
+			val: val
+		}
+	}
+
+	/// The function type of a result and params after first; if val, storing the result where its last param points,
+	/// as LLVM's statepoints take no struct of several refs.
+	private fnType(ret: i32, first: IrType[], params: i32[], val = false): IrType {
+		const ps = [...first, ...params.map(t => this.ll(t))]
+		if (val) {
+			ps.push(this.ptr)
+		}
+		return this.b.fn(if (val) this.void else this.result(ret), ps)
+	}
+
+	/// The type of the code of a function value of result ret and params ps, which takes its env first.
+	private codeType(ret: i32, ps: i32[]): IrType { return this.fnType(ret, [this.ref], ps) }
+
+	/// Decl d as a function of type t, in this module or declared; one nested in a function or a field's initializer
+	/// local, as only the unit of its owner names it (home), and without units a copy too.
+	private function(d: i32, t: IrType): Value {
+		const x = this.p.decls[d]
+		const nested = this.here.has(d)
+			&& x.owner >= 0
+			&& (this.p.classOf(d) < 0 && (x.mods & decl.Export) == 0 || x.kind == decl.Var)
+		const f = this.b.function(this.symbol(d), t, this.onlyHere(this.copies.has(d)) || nested)
+		const code = x.code()
+		if ((x.mods & decl.Outlined) != 0
+			|| this.facts.phase == "none" && code != null && code.ops.length >= this.o.tune.small) {
+			this.b.attr(f, -1, "noinline", 0)
+		}
+		return this.of(f, d)
+	}
+
+	/// Function f of decl d, nounwind if d cannot throw.
+	private of(f: Value, d: i32): Value {
+		if (this.facts.phase == "learning" && !this.called.has(f)) {
+			const uses = this.facts.uses.get(this.m) ?? put(this.facts.uses, this.m, [])
+			uses.push(d)
+		}
+		this.called.set(f, d)
+		if (this.facts.phase == "learned" && this.facts.calls.has(d)) {
+			this.nounwind(f)
+		}
+		return f
+	}
+
+	/// Notes f as a function that never unwinds.
+	private nounwind(f: Value) {
+		this.b.attr(f, -1, "nounwind", 0)
+		this.nounwinds.set(f, true)
+	}
+
+	/// C's function name, called through a local function of type ft, bober's convention, which makes the call as C's ABI
+	/// has it (src/backend/abi.bob): a class param ...T and a class result as the struct, another class param as a pointer to it.
+	private cFunction(name: string, ret: i32, params: i32[], ft: IrType, path: string): Value {
+		const b = this.b
+		const sym = `${name}.c`
+		const have = b.named(sym)
+		if (have != 0) {
+			return have
+		}
+		const cft = new c.Fn(this.cType(ret, true))
+		for (const p of params) {
+			const pointer = this.kindOf(p) == kind.Union // a pointer param's string | T[] | u64, for cPtr
+			cft.params.push([if (pointer) c.ULong else this.cType(p, this.p.kind(p) == kind.Embed), ""])
+		}
+		const f = b.function(sym, ft, true)
+		const here = b.here()
+		const dead = this.dead
+		b.at(b.block(f))
+		this.dead = false
+		const args: Value[] = []
+		const types: c.Type[] = []
+		const [cPtr, cDone] = [this.lang("cPtr"), this.lang("cDone")]
+		const done: Value[][] = [] // the kind and pointer of each that cPtr made, for cDone
+		for (const [t] of cft.params) {
+			const p = b.param(f, args.length as u32)
+			const u = this.norm(params[args.length])
+			if (this.p.kind(u) == kind.Union) {
+				const k = this.pointee(u, b.extract(p, 0))
+				args.push(b.call(cPtr.type, cPtr.fn, [k, b.extract(p, 1), b.extract(p, 2)]))
+				done.push([k, args[args.length - 1]])
+			} else if (this.p.kind(u) == kind.FixedArray && b.typeOf(p) == this.ref) {
+				const mt = this.mem(u)
+				const q = b.alloca(mt, 0)
+				b.copy(q, this.raw(p), b.bytes(mt) as i64)
+				args.push(q)
+			} else {
+				args.push(if (t.kind == "bool") b.cast("zext", p, b.int(8))
+					else if (b.typeOf(p) == this.ref) this.raw(p)
+					else p)
+			}
+			types.push(t)
+		}
+		let callee = b.named(name)
+		if (callee == 0) {
+			callee = b.function(name, signature(b, cft), false)
+			attrs(b, callee, cft)
+			// C does not collect, so long as it calls no bober that does; but the runtime's and std's bober_ functions may
+			// park, and others run and collect meanwhile, and a package's own C may call its functions tagged @C.
+			const own = !runtime(path) && !startsWith(path, system) && !startsWith(path, `${join(root, "vendor")}/`)
+			if (!startsWith(name, "bober_") && !own) {
+				b.attr(callee, -1, "gc-leaf-function", 0)
+			}
+		}
+		const r = cCall(b, new CFrame(b, f), callee, cft, types, args)
+		for (const d of done) {
+			b.call(cDone.type, cDone.fn, d)
+		}
+		if (cft.result instanceof c.Record) {
+			const o = this.alloc(b.array(b.int(8), cft.result.size as u64))
+			b.copy(o, r, cft.result.size)
+			b.ret(o)
+		} else if (cft.result.kind == "void") {
+			b.retVoid()
+		} else {
+			b.ret(if (cft.result.kind == "bool") b.icmp("ne", r, b.constInt(b.int(8), 0)) else r)
+		}
+		b.at(here)
+		this.dead = dead
+		if (this.pos >= 0) {
+			const [line, col] = this.src.lineCol(this.pos)
+			b.line(line, col)
+		}
+		return f
+	}
+
+	/// The function C calls with C's ABI by the name function d is tagged with ([C headers]), which calls d: a class param
+	/// is the address of its struct, copied into a new instance and back once d returns; a class result the struct, copied
+	/// out; a string literal's a C string, made once, which comes back as a copy of its bytes.
+	private cExport(d: i32) {
+		const b = this.b
+		const f = this.callee(d)
+		const chars = new c.Ptr(c.Char)
+		const cOf = (t: i32, held: bool) => if (this.kindOf(t) == kind.String) chars else this.cType(t, held)
+		const cft = new c.Fn(cOf(f.ret, true))
+		const cts = f.params.map(t => cOf(t, false))
+		cft.params = cts.map(t => [t, ""])
+		for (const t of [f.ret, ...f.params]) {
+			this.touch(t) // a class held by a ref, which C's copies cross through
+		}
+		const fn = b.function(this.p.cName(d), signature(b, cft), false)
+		attrs(b, fn, cft)
+		this.fn = fn
+		this.unwind = 0
+		this.enter() // a block of its own, as C's ABI has allocas
+		const frame = new CFrame(b, fn)
+		const at = cParams(b, frame, fn, cft)
+		const back: [Value, Value, i64][] = []
+		const args: Value[] = []
+		for (const i of 0 ... cts.length - 1) {
+			const ct = cts[i]
+			const v = b.load(heldAs(b, ct), at[i], false)
+			if (ct instanceof c.Ptr && ct.base instanceof c.Record) {
+				const o = this.alloc(this.struct(f.params[i]))
+				b.copy(o, v, ct.base.size)
+				back.push([v, o, ct.base.size])
+				args.push(o)
+			} else {
+				args.push(if (ct.kind == "bool") b.icmp("ne", v, b.constInt(b.int(8), 0))
+					else if (ct instanceof c.Ptr) this.langCall("fromC", [b.cast("ptrtoint", v, this.i64)])
+					else v)
+			}
+		}
+		let r = this.call(f.type, f.fn, args, false)
+		for (const [v, o, size] of back) {
+			b.copy(v, this.raw(o), size)
+		}
+		if (cft.result instanceof c.Record) {
+			r = this.raw(r)
+		} else if (cft.result.kind == "bool") {
+			r = b.cast("zext", r, b.int(8))
+		} else if (cft.result instanceof c.Ptr) {
+			let s = b.constZero(b.ptr())
+			// a C function lists no errors, so its exact type is never a Throws
+			for (const m of this.p.members(this.p.b(this.p.decls[d].exact))) {
+				// its literals
+				const lit = this.p.strings[this.p.b(m)]
+				s = b.select(this.langCall("strEq", [r, this.str(lit)]), this.cstr(lit), s)
+			}
+			r = s
+		}
+		cRet(b, frame, fn, cft, r)
+	}
+
+	/// What builtin/'s cPtr takes for the member of u, a pointer param's string | T[] | u64, that tag says: 1 for
+	/// the string, 3 for a string[], 2 for another array, 0 for the u64.
+	private pointee(u: i32, tag: Value): Value {
+		let r = this.b.constInt(this.i32, 0)
+		for (const m of this.p.members(u)) {
+			const k = this.p.kind(m)
+			const n = if (k == kind.String) 1
+				else if (k != kind.Array) 0
+				else if (this.p.kind(this.norm(this.p.a(m))) == kind.String) 3
+				else 2
+			if (n > 0) {
+				r = this.b.select(this.b.icmp("eq", tag, this.tag(m)), this.b.constInt(this.i32, n), r)
+			}
+		}
+		return r
+	}
+
+	/// The C type t is ([C headers]): a class a struct if held, as by value or embedded, else a pointer to one.
+	private cType(t: i32, held: bool): c.Type {
+		const n = this.norm(t)
+		const k = this.p.kind(n)
+		if (k == kind.Named) {
+			const r = new c.Record("struct")
+			c.layout(r, this.layout(n).map(s => new c.Field(this.p.strings[s.name], this.cType(s.t, s.embed))), 0)
+			return if (held) r else new c.Ptr(r)
+		}
+		const s: c.Type | null = switch (k) {
+			case kind.None, kind.Null: c.Void
+			case kind.Bool: c.Bool
+			case kind.I8: c.SChar
+			case kind.I16: c.Short
+			case kind.I32: c.Int
+			case kind.I64: c.Long
+			case kind.U8: c.UChar
+			case kind.U16: c.UShort
+			case kind.U32: c.UInt
+			case kind.U64: c.ULong
+			case kind.F32: c.Float
+			case kind.F64: c.Double
+			case kind.FixedArray: new c.Arr(this.cType(this.p.a(n), false), this.p.b(n))
+			default: null
+		}
+		if (s == null) {
+			throw new CompileError(`emit: ${showType(this.p, n)} is not a C type`)
+		}
+		return s
+	}
+
+	/// The place of var decl d: its global or per-isolate let slot, or if lazy, as its accessor gives it.
+	private global(d: i32): Value {
+		if (!this.lazy(d)) {
+			return this.varPlace(d)
+		}
+		const f = this.accessor(d)
+		return this.call(this.b.valueType(f), f, [])
+	}
+
+	/// Whether var decl d lives in each isolate's let block rather than shared frozen const data.
+	private isLet(d: i32): bool {
+		const x = this.p.decls[d]
+		return (x.mods & Readonly) == 0 || this.lazy(d)
+	}
+
+	/// A local per-isolate let slot of type t, returning its offset global.
+	private letSlot(name: string, t: IrType): Value {
+		const g = this.b.global(name, this.i64Const(0), true, 0)
+		this.b.letSlot(g, t)
+		return g
+	}
+
+	/// The address in the current isolate's let block of the slot whose offset is held in global off.
+	private atLet(off: Value): Value {
+		return this.ir().gep(this.b.int(8), this.rt("lets_base", [], false), [this.ir().load(this.i64, off, false)])
+	}
+
+	/// Declares var decl d: a global for a const (or static .rodata initializer for a const T[n]), or for a let the
+	/// global of its offset in the lets, in bober_lets.
+	private varGlobal(d: i32): Value {
+		const sym = this.symbol(d)
+		const have = this.b.named(sym)
+		if (have != 0) {
+			return have
+		}
+		const x = this.p.decls[d]
+		const t = this.mem(x.type)
+		const here = this.here.has(d) && (this.keys.length == 0 || this.home(d) == this.keys[this.unit])
+		const own = this.onlyHere(this.copies.has(d) || x.owner >= 0 && this.p.classOf(d) < 0)
+		if (this.isLet(d)) {
+			if (!here) {
+				return this.b.extern(sym, this.i64)
+			}
+			const g = this.b.global(sym, this.i64Const(0), own, 0)
+			this.b.letSlot(g, t)
+			return g
+		}
+		if (!here) {
+			return this.b.extern(sym, t)
+		}
+		const sc = this.staticConst(d)
+		if (sc >= 0) {
+			const g = this.b.global(sym, this.constInit(sc, x.type), own, this.constAlign(x.type))
+			this.b.readonly(g)
+			return g
+		}
+		const g = this.b.global(sym, this.zero(x.type), own, 0)
+		this.b.root(g)
+		return g
+	}
+
+	/// The address of var decl d in the running isolate.
+	private varPlace(d: i32): Value {
+		const g = this.varGlobal(d)
+		return if (this.isLet(d)) this.atLet(g) else g
+	}
+
+	/// The constant pool id of var decl d if it is a top-level readonly FixedArray initialized directly by op.Const
+	/// with flat value data (emitted directly in .rodata / .data.rel.ro with no init function), else -1.
+	private staticConst(d: i32): i32 {
+		const x = this.p.decls[d]
+		if (x.kind != decl.Var || (x.mods & decl.Readonly) == 0 || this.lazy(d) || x.code() == null) {
+			return -1
+		}
+		const c = x.code()!
+		if (c.ops.length != 2 || c.ops[0] != op.Const || c.ops[1] != op.End) {
+			return -1
+		}
+		const id = c.a(0)
+		const n = this.norm(x.type)
+		return if (this.p.kind(n) == kind.FixedArray && this.isInlineConst(id)) id else -1
+	}
+
+	/// Call of decl d of env: a bober function, C's, or an intrinsic of builtin/, one without code.
+	private invoke(d: i32, env: i32) {
+		const p = this.p
+		const x = p.decls[d]
+		if (x.code() == null && (x.mods & Extern) == 0) {
+			this.intrinsic(this.name(d), env, p.subst(p.b(x.type), env))
+			return
+		}
+		if (this.appends(d)) {
+			return
+		}
+		this.touchByIdOf(d)
+		const f = this.callee(d)
+		let args = this.args(this.popN(f.params.length), f.params)
+		if (f.self) {
+			const obj = this.pop()
+			const q = this.upcast(obj, x.owner)
+			args = [if (q == 0) obj.v else q, ...args]
+		} else if (f.env) {
+			args = [this.b.constZero(this.ref), ...args]
+		}
+		this.pushResult(this.callByValue(f, args, (x.mods & Extern) == 0), f.ret)
+	}
+
+	/// If d is Array.append or pushBytes of xs and s, on the stack, of flat elements, grows xs once and copies s in at
+	/// once, as array copies a spread; whether it did.
+	private appends(d: i32): bool {
+		const p = this.p
+		const c = p.classOf(d)
+		const append = c >= 0 && this.name(c) == "Array" && this.name(d) == "append"
+		if (!(append && builtin(p.modules[p.decls[d].module].path) || this.isLang(d, "pushBytes"))) {
+			return false
+		}
+		const e = this.elem(this.stack[this.stack.length - 2].t)
+		if (!this.flat(e)) {
+			return false
+		}
+		const [xs, s] = this.popN(2)
+		const m = this.lenOf(s)
+		const size = this.sizeOf(e)
+		const n = this.langCall("lengthen", [xs.v, m, size])
+		const to = this.raw(this.at(this.elements(xs.v), e, n))
+		this.rt("memcpy", [to, this.raw(this.startOf(s)), this.ir().binary("mul", m, size)], false)
+		this.push(this.bool(false), kind.Null)
+		return true
+	}
+
+	/// Concrete class layout and size hint for bober_export (handles embedded fields at any offset); [-1] otherwise.
+	private classHint(t: i32): [Value, Value] {
+		const n = this.norm(t)
+		if (this.p.kind(n) == kind.Named && !this.isInterface(n)) {
+			const st = this.struct(n)
+			return [this.b.layout(st), this.b.sizeOf(st)]
+		}
+		// Of an array, -2: its elements may be a block of their own, copied with it (src/gc.c).
+		const array = this.p.members(n).some(m => this.p.kind(m) == kind.Array)
+		return [this.b.constZero(this.ptr), this.i64Const(if (array) -2 else -1)]
+	}
+
+	/// Spawn: exports args and starts decl d in a new isolate, pushing a closure () => R that awaits it.
+	private spawn(d: i32) {
+		const f = this.callee(d)
+		const xs = this.popN(f.params.length)
+		const n = f.params.length
+		const i8 = this.b.int(8)
+		const valTy = this.b.struct([this.unionTy, this.ptr, this.i64])
+		// Every arg packed first, so that no allocation boxing one makes moves a ref already stored in argsBuf.
+		const vals: Value[] = []
+		const hints: [Value, Value][] = []
+		const omitteds: bool[] = []
+		for (const k of 0 ... n - 1) {
+			const pt = f.params[k]
+			const omitted = this.kindOf(xs[k].t) == kind.Optional
+			omitteds.push(omitted)
+			if (omitted) {
+				vals.push(this.b.constZero(this.unionTy))
+				hints.push([this.b.constZero(this.ptr), this.i64Const(-1)])
+			} else {
+				const target = if (this.kindOf(pt) == kind.Optional) this.p.a(pt) else pt
+				const v = this.heap({ v: this.retval(xs[k], target), t: this.own(target) })
+				vals.push(this.cast(v, this.any))
+				hints.push(this.classHint(xs[k].t))
+			}
+		}
+		const argsBuf = if (n == 0) this.b.constZero(this.ptr) else this.scratch(this.b.array(valTy, n as u64))
+		const givenBuf = if (n == 0) this.b.constZero(this.ptr) else this.scratch(this.b.array(i8, n as u64))
+		for (const k of 0 ... n - 1) {
+			this.ir().store(this.b.constInt(i8, if (omitteds[k]) 0 else 1),
+				this.ir().gep(i8, givenBuf, [this.i64Const(k)]), false)
+			const slot = this.ir().gep(valTy, argsBuf, [this.i64Const(k)])
+			this.ir().store(vals[k], slot, false)
+			this.ir().store(hints[k][0], this.ir().field(valTy, slot, 1), false)
+			this.ir().store(hints[k][1], this.ir().field(valTy, slot, 2), false)
+		}
+		const [entryFn, joinFn] = this.spawnWrappers(d)
+		const handle = this.rt("spawn_start",
+			[entryFn, argsBuf, givenBuf, this.i64Const(n), ...this.site()], false)
+		this.push(this.closure(joinFn, [handle]), this.p.type(kind.Func, 0, f.ret))
+	}
+
+	/// Declares the local entry and join wrapper functions for spawning decl d, queuing them for defineSpawn.
+	private spawnWrappers(d: i32): [Value, Value] {
+		const f = this.callee(d)
+		const entryName = `${f.sym}.spawn.entry`
+		const joinName = `${f.sym}.spawn.join`
+		const had = this.b.named(entryName) != 0
+		const entryFn = this.b.function(entryName,
+			this.b.fn(this.i32, [this.ptr, this.ptr, this.ptr, this.ptr]), true)
+		const joinFn = this.b.function(joinName, this.codeType(f.ret, []), true)
+		if (!had) {
+			this.spawns.push(d)
+		}
+		return [entryFn, joinFn]
+	}
+
+	/// Starts emitting wrapper function f, of no code of its own.
+	private wrapping(f: Value) {
+		this.fn = f
+		this.unwind = 0
+		this.val = false
+		this.dead = true
+		this.stack = []
+		this.lits = []
+		this.frames = []
+	}
+
+	/// Defines the entry (runs f in the spawned isolate, catching throws) and join (awaits the isolate in the parent)
+	/// wrappers for decl d.
+	private defineSpawn(d: i32) {
+		const b = this.b
+		const f = this.callee(d)
+		this.fnDecl = d
+		this.pos = this.p.decls[d].pos
+		const [entryFn, joinFn] = this.spawnWrappers(d)
+		const errTy = b.struct([this.unionTy, this.ptr, this.i32, this.ptr])
+		const i8 = b.int(8)
+		// 1. Entry: i32 (ptr args, ptr given, ptr out, ptr err)
+		this.wrapping(entryFn)
+		b.personality(entryFn, this.rts.get("personality")!)
+		this.enter()
+		const estart = this.label()
+		this.start(estart)
+		const args: Value[] = []
+		if (f.env) {
+			args.push(b.constZero(this.ref))
+		}
+		for (const k of 0 ... f.params.length - 1) {
+			const t = f.params[k]
+			const at = this.ir().gep(this.unionTy, b.param(entryFn, 0), [this.i64Const(k)])
+			if (this.kindOf(t) != kind.Optional) {
+				args.push(this.retval({ v: this.ir().load(this.unionTy, at, false), t: this.any }, t))
+				continue
+			}
+			const q = this.spill(b.constZero(this.ll(t)), this.ll(t))
+			const [yes, done] = [this.label(), this.label()]
+			const g = this.ir().load(i8, this.ir().gep(i8, b.param(entryFn, 1), [this.i64Const(k)]), false)
+			this.condBr(this.ir().icmp("ne", g, b.constInt(i8, 0)), yes, done)
+			this.start(yes)
+			this.ir().store(this.cast({ v: this.ir().load(this.unionTy, at, false), t: this.any }, t), q, false)
+			this.jump(done)
+			this.start(done)
+			args.push(this.ir().load(this.ll(t), q, false))
+		}
+		const pad = this.label()
+		this.unwind = pad
+		const r = this.callByValue(f, args, (this.p.decls[d].mods & Extern) == 0)
+		this.unwind = 0
+		const void = this.result(f.ret) == this.void
+		const rv = if (void) ({ v: this.bool(false), t: kind.Null as i32 }) else this.heap({ v: r, t: this.own(f.ret) })
+		const outU = this.cast(rv, this.any)
+		const valTy = b.struct([this.unionTy, this.ptr, this.i64])
+		const [hLay, hSize] = if (void) [b.constZero(this.ptr), this.i64Const(-1)] else this.classHint(f.ret)
+		const outP = b.param(entryFn, 2)
+		this.ir().store(outU, outP, false)
+		this.ir().store(hLay, this.ir().field(valTy, outP, 1), false)
+		this.ir().store(hSize, this.ir().field(valTy, outP, 2), false)
+		this.ir().ret(b.constInt(this.i32, 0))
+		this.start(pad)
+		const [eu, site] = this.landing()
+		const ep = b.param(entryFn, 3)
+		this.ir().store(eu, ep, false)
+		this.ir().store(site[0], this.ir().field(errTy, ep, 1), false)
+		this.ir().store(site[1], this.ir().field(errTy, ep, 2), false)
+		this.ir().store(site[2], this.ir().field(errTy, ep, 3), false)
+		this.ir().ret(b.constInt(this.i32, 1))
+		b.at(this.entry)
+		b.br(estart)
+		// 2. Join closure: (ref env) => R
+		this.wrapping(joinFn)
+		this.enter()
+		const jstart = this.label()
+		this.start(jstart)
+		const handle = this.captured(b.param(joinFn, 0), 1, this.i64)
+		const outSlot = this.slot(this.unionTy)
+		const errSlot = this.slot(errTy)
+		const trapSlot = this.slot(this.stringTy)
+		const status = this.rt("spawn_join", [handle, outSlot, errSlot, trapSlot], false)
+		const [okBlk, errBlk, trapBlk] = [this.label(), this.label(), this.label()]
+		this.ir().switch(status, [0, 1], [okBlk, errBlk], trapBlk)
+		this.start(okBlk)
+		const resU = this.ir().load(this.unionTy, outSlot, false)
+		if (void) {
+			this.ir().retVoid()
+		} else {
+			this.ir().ret(this.returning(this.retval({ v: resU, t: this.any }, f.ret), f.ret))
+		}
+		this.start(errBlk)
+		const errU = this.ir().load(this.unionTy, errSlot, false)
+		const eFile = this.ir().load(this.ptr, this.ir().field(errTy, errSlot, 1), false)
+		const eAt = this.ir().load(this.i32, this.ir().field(errTy, errSlot, 2), false)
+		const eShow = this.ir().load(this.ptr, this.ir().field(errTy, errSlot, 3), false)
+		this.raise(errU, [eFile, eAt, eShow])
+		this.start(trapBlk)
+		this.langCall("throwTrap", [this.ir().load(this.stringTy, trapSlot, false)])
+		this.ir().unreachable()
+		b.at(this.entry)
+		b.br(jstart)
+	}
+
+	/// Pushes the result of calling the function value f with xs: its code, or that of closure via, with its env.
+	private callRef(f: V, xs: V[], via = -1) {
+		const ps = this.p.items(f.t)
+		const res = this.p.b(f.t)
+		const ft = this.codeType(res, ps)
+		const code = if (via < 0) this.captured(f.v, 0, this.ptr) else this.function(via, ft)
+		const r = this.call(ft, code, [f.v, ...this.args(xs, ps)])
+		this.pushResult(this.returned(r, res), res)
+	}
+
+	/// What copied has of closure d, else of another instance of its source and owner.
+	private envOf(d: i32): bool[] | null { return this.copied.get(d) ?? this.siblings.get(this.kin(d)) }
+
+	private kin(d: i32): i64 {
+		const x = this.p.decls[d]
+		return pair(if (x.generic < 0) d else x.generic, x.owner)
+	}
+
+	/// The intrinsic name of builtin/, with the type args of env, in place; ret is its result type. An address, a u64,
+	/// is the collector's to change no more than any other integer.
+	private intrinsic(name: string, env: i32, ret: i32) {
+		if (name == "deref") {
+			this.push(this.ir().cast("ptrtoint", this.pop().v, this.i64), ret)
+			return
+		}
+		if (name == "strbuf") {
+			this.push(this.rt("strbuf", [this.pop().v], false), ret)
+			return
+		}
+		if (name == "memcpy" || name == "memcmp") {
+			const n = this.pop().v
+			const from = this.ir().cast("inttoptr", this.pop().v, this.ptr)
+			const to = this.ir().cast("inttoptr", this.pop().v, this.ptr)
+			this.push(this.returned(this.rt(name, [to, from, n], false), ret), ret)
+			return
+		}
+		// builtin/fiber.bob's: what a call throws, kept in a Thrown, whose fields are laid out as the union thrown, then
+		// where rt.c has it thrown.
+		if (name == "catching") {
+			const into = this.pop()
+			const f = this.pop()
+			const threw = this.spill(this.bool(false), this.i1)
+			const unwind = this.unwind
+			const done = this.label()
+			this.unwind = this.label()
+			const pad = this.unwind
+			this.callRef(f, [])
+			this.stack.pop()
+			this.unwind = unwind
+			this.jump(done)
+			this.start(pad)
+			const [u, site] = this.landing()
+			this.ir().store(u, into.v, false)
+			this.written(into.v, this.unionTy)
+			for (const i of 0 ... 2) {
+				this.ir().store(site[i], this.gep(into.v, into.t, 3 + i), false)
+			}
+			this.ir().store(this.bool(true), threw, false)
+			this.jump(done)
+			this.start(done)
+			this.push(this.ir().load(this.i1, threw, false), ret)
+			return
+		}
+		if (name == "rethrow") {
+			const from = this.pop()
+			const kept = (i: i32, t: IrType) => this.ir().load(t, this.gep(from.v, from.t, i), false)
+			this.raise(this.ir().load(this.unionTy, from.v, false),
+				[kept(3, this.ptr), kept(4, this.i32), kept(5, this.ptr)])
+			this.push(this.bool(false), ret)
+			return
+		}
+		const t = this.p.lists[env][0]
+		if (name == "get" || name == "set") {
+			// Through x itself: of an array, its header, else the elements of one, or a copy of x held in place, which a
+			// constant i leaves a register.
+			const v = if (name == "set") this.pop() else null
+			const i = this.pop().v
+			const x = this.pop()
+			const head = this.kindOf(x.t) == kind.Array
+			const ty = this.ll(x.t)
+			const at = if (ty == this.ref) x.v else this.spill(x.v, ty, this.scratch(ty, promoted))
+			const q = this.ir().gep(this.b.int(8), at, [i])
+			if (v == null) {
+				const r = this.read(q, t)
+				this.push(if (head) this.header(r) else r, ret)
+				return
+			}
+			if (head) {
+				this.header(this.ir().store(this.cast(v, t), q, false))
+				this.written(q, this.stored(t))
+			} else {
+				this.write(q, v, t, true)
+			}
+			this.push(this.bool(false), kind.Null)
+			return
+		}
+		if (name == "addr" && this.kindOf(t) == kind.Union) {
+			// Its ref, or the address of a copy of its bits.
+			const v = this.pop()
+			if (!this.isLang(this.fnDecl, "idOf")) {
+				this.touch(v.t) // by identity, but idOf's by its uses (touchByIdOf)
+			}
+			const u = this.fat(v)
+			const r = this.ir().cast("ptrtoint", this.refOf(u), this.i64)
+			const bits = this.spill(this.bitsOf(u), this.i64, this.slot(this.i64))
+			const at = this.ir().cast("ptrtoint", bits, this.i64)
+			this.push(this.ir().select(this.ir().icmp("eq", r, this.i64Const(0)), at, r), ret)
+			return
+		}
+		switch (name) {
+			case "sizeOf": this.push(this.sizeOf(t), ret)
+			case "alloc": this.push(this.alloc(this.stored(t), this.pop().v), ret)
+			case "array": this.push(this.cellOf(t, this.pop().v), ret)
+			case "zero": if (this.kindOf(t) == kind.FixedArray) {
+				// Held by address, as array makes one: in the frame if of no refs and no more than bulk bytes.
+				const m = this.mem(t)
+				const q = if (this.b.bytes(m) <= bulk && !this.b.holdsRef(m)) this.gc(this.slot(m)) else this.fixed(t)
+				this.ir().store(this.zero(t), q, false)
+				this.push(q, t)
+			} else {
+				this.push(this.zero(t), t)
+			}
+			case "load": this.push(this.read(this.ir().cast("inttoptr", this.pop().v, this.ptr), t), t)
+			case "store":
+				const v = this.pop()
+				this.write(this.ir().cast("inttoptr", this.pop().v, this.ptr), v, t)
+				this.push(this.bool(false), kind.Null)
+			case "addr":
+				const v = this.pop()
+				if (!this.isLang(this.fnDecl, "idOf")) {
+					this.touch(v.t) // by identity, but idOf's by its uses (touchByIdOf)
+				}
+				const q = if (this.ll(t) == this.ref) v.v else this.spill(v.v, this.ll(t), this.slot(this.ll(t)))
+				this.push(this.ir().cast("ptrtoint", q, this.i64), ret)
+			default: throw new CompileError(`emit: ${name} is not an intrinsic`)
+		}
+	}
+
+	/// Notes the class of idOf's arg touched if d is idOf, called or taken as a value, but not by show: its ids only tell
+	/// whether it is within an instance, which one held by value never is.
+	private touchByIdOf(d: i32) {
+		if (this.isLang(d, "idOf") && !this.isLang(this.fnDecl, "show")) {
+			this.touch(this.p.items(this.p.decls[d].type)[0])
+		}
+	}
+
+	/// Whether d is builtin/'s function name or an instance of it.
+	private isLang(d: i32, name: string): bool {
+		const g = this.p.decls[d].generic
+		return (if (g >= 0) g else d) == this.p.lang(name)
+	}
+
+	/// The function builtin/ exports by the name, which mono keeps for emit to call.
+	private lang(name: string): Callee { return this.callee(this.p.lang(name)) }
+
+	/// A call of builtin/'s function name.
+	private langCall(name: string, args: Value[]): Value {
+		const f = this.lang(name)
+		return this.call(f.type, f.fn, args)
+	}
+
+	/// The args as values of the params.
+	private args(vs: V[], ps: i32[]): Value[] {
+		const r: Value[] = []
+		for (const k of 0 ... vs.length - 1) {
+			// Once learned, a T[n] by its place, which the callee copies on entry.
+			r.push(if (this.facts.phase == "learned" && this.kindOf(ps[k]) == kind.FixedArray) vs[k].v
+				else this.retval(vs[k], ps[k]))
+		}
+		return r
+	}
+
+	/// A call of f with args; if it returns by value, into a slot, loaded from field by field, as LLVM's statepoints
+	/// relocate no struct. The slot lives only until loaded, lest LLVM load it after a later call that collects, as
+	/// statepoints relocate no ref in memory.
+	private callByValue(f: Callee, args: Value[], unwinds: bool = true): Value {
+		if (!f.val) {
+			return this.returned(this.call(f.type, f.fn, args, unwinds), f.ret)
+		}
+		const n = this.norm(f.ret)
+		const out = this.scratch(this.struct(n), results)
+		this.ir().lifetime(out, true)
+		this.call(f.type, f.fn, [...args, out], unwinds)
+		const v = this.unbox(out, n)
+		this.ir().lifetime(out, false)
+		return v
+	}
+
+	/// A call, an invoke unwinding to the innermost Try's pad if it may throw; its result. While learning, noted as a
+	/// call of the decl whose function is being emitted, if any.
+	private call(t: IrType, f: Value, args: Value[], unwinds: bool = true): Value {
+		const may = !this.nounwinds.has(f)
+		const by = this.called.get(this.fn)
+		if (may && by != null && this.facts.phase == "learning") {
+			this.facts.calls.get(by!)!.push(this.called.get(f) ?? -1)
+		} else if (may && this.nounwinds.has(this.fn)) {
+			throw new CompileError(`emit: ${this.name(this.fnDecl)}, nounwind, calls what may unwind`)
+		}
+		if (unwinds && may && this.unwind != 0) {
+			const ok = this.label()
+			const r = this.ir().invoke(t, f, args, ok, this.unwind)
+			this.start(ok)
+			return r
+		}
+		return this.ir().call(t, f, args)
+	}
+
+	/// The value r of a call returning a t, as result has it: false if t is null, of which the function returns none,
+	/// and a class held by value out of its box.
+	private returned(r: Value, t: i32): Value {
+		return if (this.result(t) == this.void) this.bool(false)
+			else if (this.inlined(t)) this.unbox(r, this.norm(t))
+			else r
+	}
+
+	/// v as a function returns a t, as result has it: a tuple, object or class instance held by value boxed.
+	private returning(v: Value, t: i32): Value { return this.heap({ v: v, t: this.norm(t) }, true).v }
+
+	/// A call of the runtime's function name.
+	private rt(name: string, args: Value[], unwinds: bool = true): Value {
+		const f = this.rts.get(name)!
+		return this.call(this.b.valueType(f), f, args, unwinds)
+	}
+
+	/// v, of type t, stored at at, or if 0, in a scratch slot.
+	private spill(v: Value, t: IrType, at: Value = 0): Value {
+		const q = if (at == 0) this.scratch(t) else at
+		this.ir().store(v, q, false)
+		return q
+	}
+
+	/// Byte 0 of string s, its length if it is short, and whether it is long, which 0xff there marks.
+	private strHead(s: Value): [Value, Value] {
+		const low = this.ir().binary("and", this.ir().extract(s, 0), this.i64Const(0xff))
+		return [low, this.ir().icmp("eq", low, this.i64Const(0xff))]
+	}
+
+	/// The length of string s: byte 0 of a short one, the rest of the first word of a long one.
+	private strLen(s: Value): Value {
+		const [low, long] = this.strHead(s)
+		// Masked to below 2^31, as lengths are i32s, for the optimizer to know.
+		const high = this.ir().binary("lshr", this.ir().extract(s, 0), this.i64Const(8))
+		return this.ir().select(long, this.ir().binary("and", high, this.i64Const(0x7fffffff)), low)
+	}
+
+	/// The length of array a, masked as a string's is.
+	private arrLen(a: Value): Value {
+		return this.ir().binary("and", this.header(this.ir().load(this.i64, a, false)), this.i64Const(0x7fffffff))
+	}
+
+	/// Access, a load or store of an array's header, marked as such: see Backend.aliasing.
+	private header(access: Value): Value {
+		this.b.aliasing(access, true)
+		return access
+	}
+
+	/// States that the bytes or elements of v, a string or array param of type t stored at l, can be read, so that a
+	/// loop over them may read ahead of its exit, vectorized. Only for LLVM, which optimizes.
+	private readable(v: Value, l: Value, t: i32) {
+		const k = this.kindOf(t)
+		if (k == kind.String) {
+			const w = this.words.get(l)
+			if (w != null) {
+				this.homes.set(v, w) // not for a cell, which a closure may set
+			}
+			this.b.readable(() => this.strBytes(v), () => this.strLen(v), 1)
+		} else if (k == kind.Array) {
+			// The elements follow its length, capacity and data in its 16-aligned cell, or are a cell of their own; none: null.
+			this.b.readable(() => this.elements(v),
+				() => this.ir().binary("mul", this.arrLen(v), this.sizeOf(this.elem(t))), 8)
+		}
+	}
+
+	/// Stores at w the first two words of string s, which hold a short one's bytes, and returns w. Not its ref: once
+	/// w's address is taken, the collector does not update one there.
+	private keep(s: Value, w: Value): Value {
+		for (const k of 0 ... 1) {
+			this.b.store(this.b.extract(s, k as u32), this.b.field(this.stringTy, w, k as u32), false)
+		}
+		return w
+	}
+
+	/// Where the bytes of string s are: after its length in place if short, else at its second word's offset into its
+	/// third, a buffer, or from 0 if null.
+	private strBytes(s: Value): Value {
+		const at = this.homes.get(s) ?? this.keep(s, this.scratch(this.stringTy))
+		const here = this.gc(this.ir().gep(this.b.int(8), at, [this.i64Const(1)]))
+		const far = this.ir().gep(this.b.int(8), this.ir().extract(s, 2), [this.ir().extract(s, 1)])
+		return this.ir().select(this.strHead(s)[1], far, here)
+	}
+
+	/// Pushes r, a result of type t.
+	private pushResult(r: Value, t: i32) {
+		const k = this.kindOf(t)
+		if (k == kind.Null) {
+			this.push(this.bool(false), t)
+		} else if (k != kind.None) {
+			this.push(r, t)
+		}
+	}
+
+	/// A function d as a value: its closure, a constant { thunk } calling it, or bound to an object the thunk of
+	/// { thunk, this }.
+	private value(d: i32, bound: bool): Value {
+		const b = this.b
+		const f = this.callee(d)
+		const sym = f.sym + (if (bound) ".bound" else ".value")
+		const have = this.thunks.get(sym)
+		if (have != null) {
+			return have
+		}
+		const thunk = b.function(sym, this.codeType(f.ret, f.params), true)
+		this.aside(thunk, () => {
+			const args = if (bound) [this.captured(b.param(thunk, 0), 1, this.ref)] else [] as Value[]
+			for (const i of 0 ... f.params.length - 1) {
+				args.push(b.param(thunk, (i + 1) as u32))
+			}
+			const r = this.callByValue(f, args, false)
+			if (this.result(f.ret) == this.void) {
+				b.retVoid()
+			} else {
+				b.ret(this.returning(r, f.ret))
+			}
+		})
+		const v = if (bound) thunk else this.closure(thunk, [])
+		this.thunks.set(sym, v)
+		return v
+	}
+
+	/// The code of a closure { code, g } calling a function g of type from as one of type to ([Function types]): its
+	/// args cast to from's params, Missing for those to lacks, its result to to's.
+	private adapter(from: i32, to: i32): Value {
+		const b = this.b
+		const p = this.p
+		const sym = `adapt.${this.key(from)}.${this.key(to)}`
+		const have = this.thunks.get(sym)
+		if (have != null) {
+			return have
+		}
+		const fps = p.items(from)
+		const tps = p.items(to)
+		const fr = p.b(from)
+		const tr = p.b(to)
+		const code = b.function(sym, this.codeType(tr, tps), true)
+		this.thunks.set(sym, code)
+		this.aside(code, () => {
+			const g = this.captured(b.param(code, 0), 1, this.ref)
+			const start = this.label()
+			this.start(start)
+			const args = [g]
+			// Missing for each param from has past to's.
+			for (const i of 0 ... fps.length - 1) {
+				args.push(if (i < tps.length) this.through(b.param(code, (i + 1) as u32), tps[i], fps[i])
+					else b.constZero(this.ll(fps[i])))
+			}
+			const r = this.call(this.codeType(fr, fps), this.captured(g, 0, this.ptr), args)
+			if (this.result(tr) == this.void) {
+				this.ir().retVoid()
+			} else {
+				this.ir().ret(this.returning(this.through(this.returned(r, fr), fr, tr), tr))
+			}
+			b.at(this.entry)
+			b.br(start)
+		})
+		return code
+	}
+
+	/// Value x of type from cast to to.
+	private through(x: Value, from: i32, to: i32): Value { return this.cast({ v: x, t: this.own(from) }, to) }
+
+	/// Whether a value of type f converts to t it fits other than as is: a number to a wider one
+	/// ([Numbers and constants]), also as a function's result or param, or a function to one of fewer params.
+	private converts(f: i32, t: i32): bool {
+		const p = this.p
+		const [a, b] = [this.norm(f), this.norm(t)]
+		if (p.kind(a) == kind.Func && p.kind(b) == kind.Func) {
+			const [fps, tps] = [p.items(a), p.items(b)]
+			let r = fps.length > tps.length || this.converts(p.b(a), p.b(b))
+			for (const k of 0 ... tps.length - 1) {
+				r = r || this.converts(tps[k], fps[k])
+			}
+			return r
+		}
+		return (isNumber(p.kind(b)) || p.kind(b) == kind.Union)
+			&& p.members(a).some(m => isNumber(p.kind(m)) && !this.holds(b, m))
+	}
+
+	/// Emits by emit the code of fn, a thunk, then goes on with what was being emitted.
+	private aside[E](fn: Value, emit: () => void throws E) throws E {
+		const outer = this.fn
+		const entry = this.entry
+		const unwind = this.unwind
+		const here = this.b.here()
+		const dead = this.dead
+		const free = this.free
+		const busy = this.busy
+		this.fn = fn
+		this.unwind = 0
+		this.enter()
+		emit()
+		this.b.at(here)
+		this.fn = outer
+		this.entry = entry
+		this.unwind = unwind
+		this.dead = dead
+		this.free = free
+		this.busy = busy
+	}
+
+	// Values.
+	/// Pushes the field of held of the name, a Str, as its layout says.
+	private field(held: V, name: i32) {
+		const p = this.p
+		const text = p.strings[name]
+		if (this.isHeld(held)) {
+			const slots = this.layout(held.t)
+			for (const i of 0 ... slots.length - 1) {
+				if (slots[i].name == name) {
+					const x = this.ir().extract(held.v, i as u32)
+					const t = slots[i].t
+					const p = this.stored(t)
+					this.push(if (this.packed(t)) this.unpack(this.spill(x, p, this.scratch(p, promoted)), t) else x, t)
+					return
+				}
+			}
+		}
+		const obj = this.heap(held)
+		const t = this.norm(obj.t)
+		const k = p.kind(t)
+		const method = if (k == kind.Named) p.member(p.a(t), name) else -1
+		if (text == "length" && (k == kind.String || k == kind.Array)) {
+			const len = if (k == kind.String) this.strLen(obj.v) else this.arrLen(obj.v)
+			this.push(this.ir().cast("trunc", len, this.i32), kind.I32)
+		} else if (text == "length" && (k == kind.FixedArray || k == kind.Tuple)) {
+			this.push(if (k == kind.Tuple) this.b.constInt(this.i32, p.items(t).length)
+				else this.ir().cast("trunc", this.length(t), this.i32), kind.I32)
+		} else if (method >= 0 && p.decls[method].kind == decl.Function) {
+			this.touch(t) // bound, by ref
+			const f = this.closure(this.value(method, true), [this.taken(obj).v])
+			this.push(f, p.subst(p.decls[method].type, p.b(t)))
+		} else {
+			// A method promoted from a class it embeds ([Classes and interfaces]), as lower reads one: through the
+			// field embedding it.
+			const via = this.layout(t).find(s => method < 0
+				&& (s.mods & Mixin) != 0
+				&& this.kindOf(fieldOf(p, this.norm(s.t), name)) == kind.Func)
+			if (via != null) {
+				this.field(obj, via.name)
+				this.field(this.pop(), name)
+				return
+			}
+			const [q, s] = this.place(obj, name)
+			// An embedded field in place, as load holds one.
+			this.push(if (s.embed) q else this.read(q, s.t), s.t)
+		}
+	}
+
+	/// The place and slot of the field of a class instance, object or tuple of the name, a Str, also of one an embedded
+	/// field holds.
+	private place(obj: V, name: i32): [Value, Slot] {
+		const r = this.find(obj, name)
+		if (r == null) {
+			throw new CompileError(`emit: no field ${this.p.strings[name]} in ${showType(this.p, obj.t)}`)
+		}
+		return r
+	}
+
+	private find(obj: V, name: i32): [Value, Slot] | null {
+		const slots = this.layout(obj.t)
+		for (const i of 0 ... slots.length - 1) {
+			if (slots[i].name == name) {
+				return [this.gep(obj.v, obj.t, i), slots[i]]
+			}
+		}
+		for (const i of 0 ... slots.length - 1) {
+			if ((slots[i].mods & Mixin) != 0) {
+				const r = this.find({ v: this.gep(obj.v, obj.t, i), t: this.norm(slots[i].t) }, name)
+				if (r != null) {
+					return r
+				}
+			}
+		}
+		return null
+	}
+
+	/// The place of field i of r, a ref to an instance, object or tuple of type t.
+	private gep(r: Value, t: i32, i: i32): Value { return this.ir().field(this.struct(t), r, i as u32) }
+
+	/// The ref to obj as an instance of class decl c: obj, or a field embedded in it; 0 if neither.
+	private upcast(obj: V, c: i32): Value {
+		const n = obj.t
+		if (this.p.kind(n) != kind.Named) {
+			return 0
+		} else if (this.p.a(n) == c) {
+			return this.cast(obj, n)
+		}
+		const slots = this.layout(n)
+		for (const i of 0 ... slots.length - 1) {
+			if ((slots[i].mods & Mixin) != 0) {
+				const q = this.upcast({ v: this.gep(obj.v, n, i), t: this.norm(slots[i].t) }, c)
+				if (q != 0) {
+					return q
+				}
+			}
+		}
+		return 0
+	}
+
+	/// Copies the fields of v, an object or instance, held by value or not, to those of the name of dst. A union, as mono
+	/// holds an object type, is copied from the member its tag names.
+	private copy(v: V, dst: V) {
+		const src = this.heap(v, true)
+		const u = src.t
+		if (this.p.kind(u) == kind.Union) {
+			const ms = this.p.members(u)
+			const x = this.fat(src)
+			this.cases(ms.length, to => this.branchTag(this.tagOf(x), ms.map(m => [m]), to),
+				i => this.copy({ v: this.unbits(x, ms[i]), t: ms[i] }, dst))
+			return
+		}
+		const held = this.busy.length
+		for (const s of this.layout(dst.t)) {
+			this.release(held) // each field's, as an object can have hundreds
+			if (this.kindOf(fieldOf(this.p, u, s.name)) == kind.Func) {
+				this.field(src, s.name) // a function field, or a method of the value spread bound to it
+				this.write(this.place(dst, s.name)[0], this.pop(), s.t)
+				continue
+			}
+			const r = this.find(src, s.name)
+			if (r == null) {
+				continue // a field a spread does not give
+			}
+			const [sp, f] = r
+			const [dp, d] = this.place(dst, s.name)
+			if (d.embed) {
+				this.copy({ v: sp, t: this.norm(f.t) }, { v: dp, t: this.norm(d.t) })
+			} else {
+				this.write(dp, { v: this.read(sp, f.t), t: this.norm(f.t) }, d.t)
+			}
+		}
+	}
+
+	/// The place of element k of an array, fixed array or string, and its type; traps out of range.
+	private element(arr: V, k: V): [Value, i32] {
+		const t = this.norm(arr.t)
+		const i = this.ext(k)
+		if (this.kindOf(t) == kind.FixedArray) {
+			this.check(this.ir().icmp("ult", i, this.length(t)), "index out of range")
+			return [this.at(arr.v, this.p.a(t), i), this.p.a(t)]
+		}
+		if (this.p.kind(t) == kind.String) {
+			this.check(this.ir().icmp("ult", i, this.strLen(arr.v)), "index out of range")
+			return [this.ir().gep(this.b.int(8), this.strBytes(arr.v), [i]), kind.U8]
+		}
+		if (this.p.kind(t) != kind.Array) {
+			throw new CompileError(`emit: subscript of ${showType(this.p, t)}`)
+		}
+		this.check(this.ir().icmp("ult", i, this.arrLen(arr.v)), "index out of range")
+		return [this.at(this.elements(arr.v), this.p.a(t), i), this.p.a(t)]
+	}
+
+	/// The place of element i of type e of those at q.
+	private at(q: Value, e: i32, i: Value): Value { return this.ir().gep(this.stored(e), q, [i]) }
+
+	/// A new array of n zero elements of type e.
+	private cellOf(e: i32, n: Value, empty = false): Value {
+		return this.cell(this.sizeOf(e), n, this.b.layout(this.stored(e)), empty)
+	}
+
+	/// An array, tuple, fixed array or object of type t of the values; a spread's elements appended, or its fields copied.
+	private array(t: i32, vs: V[], spreads: i32[]) {
+		const n = this.norm(t)
+		const k = this.p.kind(n)
+		if (this.facts.phase == "learned" && spreads.length == 0 && this.holdable(n)) {
+			let x = this.b.constZero(this.struct(n))
+			const slots = this.layout(n)
+			for (const i of 0 ... vs.length - 1) {
+				const s = slots[i].t
+				if (this.packed(s)) {
+					const q = this.scratch(this.stored(s), promoted)
+					this.pack(q, vs[i], s)
+					x = this.ir().insert(x, this.ir().load(this.stored(s), q, false), i as u32)
+				} else {
+					x = this.ir().insert(x, this.cast(vs[i], s), i as u32)
+				}
+			}
+			this.push(x, t)
+			return
+		}
+		if (k == kind.Array && spreads.length > 0) {
+			// The elements, each converted, in a block of the length, which the spreads' lengths make up; a string
+			// spreads its bytes.
+			const e = this.p.a(n)
+			let len = this.i64Const(vs.length - spreads.length)
+			for (const s of spreads) {
+				len = this.ir().binary("add", len, this.lenOf(vs[s]))
+			}
+			const r = this.cellOf(e, len)
+			const at = this.ir().gep(this.arrayTy, r, [this.i64Const(1)])
+			const i = this.slot(this.i64)
+			this.ir().store(this.i64Const(0), i, false)
+			const set = (v: V) => {
+				const j = this.ir().load(this.i64, i, false)
+				this.write(this.at(at, e, j), v, e)
+				this.ir().store(this.ir().binary("add", j, this.i64Const(1)), i, false)
+			}
+			// Elements of e's type holding no refs, as a string's bytes into a u8[], are copied at once.
+			for (const j of 0 ... vs.length - 1) {
+				const s = vs[j]
+				if (!spreads.includes(j)) {
+					set(s)
+				} else if (this.flat(e) && this.norm(this.itemOf(s.t)) == this.norm(e)) {
+					const m = this.lenOf(s)
+					const to = this.ir().load(this.i64, i, false)
+					const size = this.ir().binary("mul", m, this.sizeOf(e))
+					this.rt("memcpy", [this.raw(this.at(at, e, to)), this.raw(this.startOf(s)), size], false)
+					this.ir().store(this.ir().binary("add", to, m), i, false)
+				} else {
+					this.forEach(s, set)
+				}
+			}
+			this.push(r, t)
+			return
+		}
+		const l = this.literal(t, vs.length - spreads.length)
+		let f = 0
+		for (const j of 0 ... vs.length - 1) {
+			if (spreads.includes(j)) {
+				this.copy(vs[j], { v: l.r, t: n })
+			} else {
+				this.fill(l, f, vs[j])
+				f++
+			}
+		}
+		this.finish(l)
+	}
+
+	/// A literal of type t of n values but those spread, to place them in.
+	private literal(t: i32, n: i32): Lit {
+		const u = this.norm(t)
+		const k = this.p.kind(u)
+		const st = if (k == kind.FixedArray) this.mem(u) else 0
+		// A T[n] is copied where stored, so one holding no refs, which would have the collector find it, is in the frame.
+		const r = if (k == kind.Array) this.cellOf(this.p.a(u), this.i64Const(n), n == 0)
+			else if (k != kind.FixedArray) this.instance(u)
+			else if (!this.b.holdsRef(st)) this.gc(this.spill(this.zero(u), st, this.slot(st)))
+			else this.fixed(u)
+		return { t, n, filled: 0, r }
+	}
+
+	/// Stores v as value j of literal l but those spread.
+	private fill(l: Lit, j: i32, v: V) {
+		const u = this.norm(l.t)
+		const e = this.p.a(u)
+		switch (this.p.kind(u)) {
+			case kind.Array:
+				const at = this.ir().gep(this.arrayTy, l.r, [this.i64Const(1)])
+				this.write(this.at(at, e, this.i64Const(j)), v, e)
+			case kind.FixedArray: this.write(this.at(l.r, e, this.i64Const(j)), v, e)
+			default: this.write(this.gep(l.r, u, j), v, this.layout(u)[j].t)
+		}
+	}
+
+	/// Pushes literal l, its values placed.
+	private finish(l: Lit) { this.push(l.r, l.t) }
+
+	/// Whether constant pool entry id is stored in-place (not a heap ref) and can be emitted directly as static data.
+	/// GC invariant: inline constants hold NO GC heap pointers (ConstStr has a null ref word), so omitting GC roots on
+	/// staticConst globals and write barriers on b.copy is sound.
+	private isInlineConst(id: i32): bool {
+		const p = this.p
+		const c = p.consts[id]
+		const n = this.norm(c.type)
+		const k = p.kind(n)
+		return switch (c.kind) {
+			case ConstNull, ConstBool, ConstInt, ConstFloat, ConstStr: true
+			case ConstBlob: k == kind.FixedArray
+			case ConstComposite: k == kind.FixedArray
+				&& p.kind(this.norm(p.a(n))) != kind.Union
+				&& c.items.every(x => this.isInlineConst(x))
+		}
+	}
+
+	/// Raw little-endian bytes for a primitive ConstBlob or arbitrarily nested FixedArray/Array of FixedArray blobs,
+	/// else null.
+	private flatBytes(id: i32): string | null {
+		const p = this.p
+		const c = p.consts[id]
+		if (c.kind == ConstBlob) {
+			return p.strings[c.val]
+		}
+		if (c.kind != ConstComposite) {
+			return null
+		}
+		const n = this.norm(c.type)
+		const k = p.kind(n)
+		if ((k != kind.FixedArray && k != kind.Array)
+			|| c.items.length == 0
+			|| p.kind(this.norm(p.a(n))) != kind.FixedArray) {
+			return null
+		}
+		let raw = ""
+		for (const x of c.items) {
+			const part = this.flatBytes(x)
+			if (part == null) {
+				return null
+			}
+			raw += part!
+		}
+		return raw
+	}
+
+	/// Required alignment for a static constant global of type t.
+	private constAlign(t: i32): u32 {
+		const n = this.norm(t)
+		const k = this.p.kind(n)
+		if (k == kind.FixedArray || k == kind.Array) {
+			return this.constAlign(this.p.a(n))
+		}
+		if (k == kind.String || k == kind.Tuple || k == kind.Object || k == kind.Union) {
+			return 8
+		}
+		const w = kind.width(k) / 8
+		return if (w > 1) w as u32 else 1
+	}
+
+	/// Static initializer Value for a standalone global of constant pool entry id (prefers raw bytes for nested blobs).
+	private constInit(id: i32, targetType: i32): Value {
+		const raw = this.flatBytes(id)
+		if (raw != null) {
+			return this.b.constBytes(raw!)
+		}
+		return this.constInitVal(id, targetType)
+	}
+
+	/// Builds a Backend constant Value of exact IR type this.stored(targetType) for non-blob inline entry id.
+	private constInitVal(id: i32, targetType: i32): Value {
+		const p = this.p
+		const b = this.b
+		const c = p.consts[id]
+		const n = this.norm(targetType)
+		switch (c.kind) {
+			case ConstNull: return this.bool(false)
+			case ConstBool: return this.bool(c.val != 0)
+			case ConstInt: return b.constInt(this.ll(n), p.ints[c.val])
+			case ConstFloat: return b.constFloat(this.ll(n), fromBits[f64](p.ints[c.val] as u64))
+			case ConstStr: return this.str(p.strings[c.val])
+			case ConstBlob: return b.constBytes(p.strings[c.val])
+			default:
+				const e = p.a(n)
+				return b.constArray(this.stored(e), c.items.map(x => this.constInitVal(x, e)))
+		}
+	}
+
+	/// A private read-only global in .rodata / .data.rel.ro for constant pool entry id, memoized.
+	private constGlobal[E](id: i32, init: () => Value throws E, align: u32): Value throws E {
+		const have = this.constGlobals.get(id)
+		if (have != null) {
+			return have!
+		}
+		const g = this.b.constant(init(), align)
+		this.constGlobals.set(id, g)
+		return g
+	}
+
+	/// Allocates a mutable T[] of len elements and copies bytes from memoized read-only global id into it.
+	private copyConstArray(id: i32, t: i32, len: i64, bytes: i64, init: () => Value) {
+		const e = this.p.a(this.norm(t))
+		const r = this.cellOf(e, this.i64Const(len))
+		if (bytes > 0) {
+			const g = this.constGlobal(id, init, this.constAlign(e))
+			const dst = this.ir().gep(this.arrayTy, r, [this.i64Const(1)])
+			this.b.copy(this.raw(dst), g, bytes)
+		}
+		this.push(r, t)
+	}
+
+	/// Emits op.Const id, pushing its runtime value onto the operand stack.
+	private emitConst(id: i32) {
+		const p = this.p
+		const b = this.b
+		const c = p.consts[id]
+		const t = c.type
+		const n = this.norm(t)
+		const k = p.kind(n)
+		switch (c.kind) {
+			case ConstNull: this.push(this.bool(false), kind.Null)
+			case ConstBool: this.push(this.bool(c.val != 0), kind.Bool)
+			case ConstInt: this.push(b.constInt(this.ll(n), p.ints[c.val]), t)
+			case ConstFloat: this.push(b.constFloat(this.ll(n), fromBits[f64](p.ints[c.val] as u64)), t)
+			case ConstStr: this.push(this.str(p.strings[c.val]), kind.String)
+			case ConstBlob:
+				const raw = p.strings[c.val]
+				if (k == kind.FixedArray) {
+					this.push(this.gc(this.constGlobal(id, () => b.constBytes(raw), this.constAlign(t))), t)
+					return
+				}
+				const esize = b.bytes(this.stored(p.a(n))) as i64
+				const len = if (esize > 0) (raw.length as i64) / esize else 0
+				this.copyConstArray(id, t, len, raw.length as i64, () => b.constBytes(raw))
+			case ConstComposite:
+				// 1. FixedArray of inline values (2D/3D+ primitives, string[_]): zero-copy pointer into .rodata.
+				if (k == kind.FixedArray && this.isInlineConst(id)) {
+					this.push(this.gc(this.constGlobal(id, () => this.constInit(id, t), this.constAlign(t))), t)
+					return
+				}
+				// 2. Mutable Array of flat bytes (T[n][]) or non-blob inline values (string[]): 1 alloc + 1 memcpy.
+				if (k == kind.Array) {
+					const raw = this.flatBytes(id)
+					if (raw != null) {
+						this.copyConstArray(id, t, c.items.length as i64, raw!.length as i64, () => b.constBytes(raw!))
+						return
+					}
+					const e = p.a(n)
+					if (p.kind(this.norm(e)) != kind.Union && c.items.every(x => this.isInlineConst(x))) {
+						const len = c.items.length as i64
+						this.copyConstArray(id, t, len, len * (b.bytes(this.stored(e)) as i64),
+							() => b.constArray(this.stored(e), c.items.map(x => this.constInitVal(x, e))))
+						return
+					}
+				}
+				// 3. Generic recursive fallback (e.g. f64[][], [string, string][], tuples, unions).
+				const l = this.literal(t, c.items.length)
+				for (const j of 0 ... c.items.length - 1) {
+					this.emitConst(c.items[j])
+					this.fill(l, j, this.pop())
+				}
+				this.finish(l)
+		}
+	}
+
+	/// New: a class instance, its constructor called; or a zero object.
+	private make(t: i32) {
+		const n = this.norm(t)
+		if (this.p.kind(n) == kind.Object) {
+			this.finish(this.literal(t, 0))
+			return
+		}
+		if (this.p.kind(n) != kind.Named) {
+			throw new CompileError(`emit: new ${showType(this.p, n)}`)
+		}
+		const ctor = this.p.member(this.p.a(n), this.p.intern("constructor"))
+		const args = if (ctor >= 0) this.popN(this.callee(ctor).params.length) else []
+		const q = this.instance(n)
+		this.initialize(q, n, args)
+		this.push(if (this.inlined(n)) this.unbox(q, n) else q, t)
+	}
+
+	/// A new zero struct of class instance, object or tuple type n.
+	private instance(n: i32): Value { return this.alloc(this.struct(n)) }
+
+	/// The function initializing an instance of class decl c in place, defined where c is listed.
+	private initializer(c: i32): Value {
+		return this.of(this.b.function(this.symbol(c) + ":init", this.b.fn(this.void, [this.ref]),
+			this.onlyHere(this.copies.has(c) || this.here.has(c) && this.p.decls[c].owner >= 0)), c)
+	}
+
+	/// Runs the initializers of class n on the instance at refers to, then its constructor, if it has one, with args.
+	private initialize(at: Value, n: i32, args: V[]) {
+		const q = this.gc(at)
+		const c = this.p.a(n)
+		const g = this.initializer(c)
+		this.call(this.b.valueType(g), g, [q])
+		const ctor = this.p.member(c, this.p.intern("constructor"))
+		if (ctor >= 0) {
+			const f = this.callee(ctor)
+			const xs = this.args(args, f.params)
+			// The params left out, all of an embedded field's, are defaulted ([Classes and interfaces]): their zero is
+			// Missing.
+			for (const t of f.params.slice(args.length, f.params.length)) {
+				xs.push(this.b.constZero(this.ll(t)))
+			}
+			this.call(f.type, f.fn, [q, ...xs])
+		}
+	}
+
+	/// v converted to t: Cast's conversions, and the implicit ones into a union or an optional.
+	private cast(v: V, to: i32): Value {
+		const p = this.p
+		const f = this.norm(v.t)
+		const t = this.norm(to)
+		if (f == t) {
+			return if (this.inlined(t) && this.b.typeOf(v.v) == this.ref) this.unbox(v.v, t) else v.v
+		}
+		const fk = p.kind(f)
+		const tk = p.kind(t)
+		if ((fk == kind.Int || fk == kind.Float) && tk == kind.Union) {
+			// An untyped constant of the union's number member that mono's would be, else i64 or f64.
+			const n = p.numberIn(t, fk)
+			const u = if (n != t) n else if (fk == kind.Int) kind.I64 else kind.F64
+			return this.cast({ v: this.cast(v, u), t: u }, t)
+		}
+		if (tk == kind.Union && (kind.isInt(fk) || kind.isFloat(fk)) && !this.holds(t, v.t)) {
+			const u = p.numberIn(t, fk)
+			if (u == t) {
+				// Of no number it widens to: as mono holds a field read where a narrowing leaves no type, never run.
+				this.check(this.bool(false), "cast to a type that is not the value's")
+				return this.b.constZero(this.ll(t))
+			}
+			return this.cast({ v: this.cast(v, u), t: u }, t)
+		}
+		const called = if (tk == kind.Union && fk == kind.Func && !this.holds(t, v.t)) this.calledAs(f, t) else null
+		if (called != null) {
+			return this.cast({ v: this.cast(v, called), t: called }, t)
+		}
+		if (tk == kind.Optional) {
+			// Given, or as given as v, an optional of another type, as a generic's param bound.
+			const opt = fk == kind.Optional
+			const inner: V = { v: if (opt) this.ir().extract(v.v, 0) else v.v, t: if (opt) p.a(f) else f }
+			const x = this.cast(inner, p.a(t))
+			const given = if (opt) this.ir().extract(v.v, 1) else this.bool(true)
+			return this.ir().insert(this.ir().insert(this.b.undef(this.ll(t)), x, 0), given, 1)
+		}
+		if (tk == kind.Union && fk == kind.Union) {
+			// Tags mean the same in every union: the value passes as is, checked only if f has a member t lacks; a
+			// number member t lacks but has a wider one for widens ([Numbers and constants]), a function one is called as one of
+			// fewer params. A thin one is made fat for it, and thin again.
+			const u = this.fat(v)
+			const lacking = this.p.members(f).filter(m => !this.holds(t, m))
+			const widened = lacking.filter(m => this.p.members(t).some(x => kind.widens(m, x)))
+			const fns = lacking.filter(m => this.calledAs(m, t) != null)
+			return this.byMember(u, fns, t, () => {
+				if (lacking.length > widened.length + fns.length) {
+					const ok = this.ir().binary("or", this.isaOf(v, lacking, t), this.tagIn(this.tagOf(u), widened))
+					this.check(ok, "cast to a type that is not the value's")
+				}
+				const r = this.widen(u, widened, t)
+				return if (this.thin(t)) this.refOf(r) else r
+			})
+		}
+		if (tk == kind.Union) {
+			return if (this.thin(t)) this.refIn(v.v, f) else this.unionOf(this.tag(v.t), v.v, f)
+		}
+		if (fk == kind.Union && this.thin(f) && t != kind.Null && this.holds(f, to)) {
+			// A thin union's member is its ref, checked not zero, with no union made of it, as of x!.
+			this.check(this.isa(v, to), "cast to a type that is not the value's")
+			return if (this.inlined(t)) this.unbox(v.v, t) else v.v
+		}
+		if (fk == kind.Union) {
+			// Of a member that converts to t, as a number widens or a function is called as one of fewer params, that
+			// converted; else t, which may be no member, where a test of a class the union does not hold narrows to it.
+			const u = this.fat(v)
+			const ms = p.members(f).filter(m => this.converts(m, t) && (kind.widens(m, t) || p.kind(m) == kind.Func))
+			return this.byMember(u, ms, t, () => {
+				this.check(this.isa(v, to), "cast to a type that is not the value's")
+				return this.unbits(u, t)
+			})
+		}
+		if (fk == kind.Func && tk == kind.Func) {
+			return this.closure(this.adapter(f, t), [v.v])
+		}
+		if ((fk == kind.Named || fk == kind.Object) && tk == kind.Named && (fk != tk || p.a(f) != p.a(t))) {
+			// Of another class or an object, as mono holds an interface of one: a type param's value cast down, or after
+			// an instanceof that cannot hold.
+			this.check(this.bool(false), "cast to a type that is not the value's")
+			return this.b.constZero(this.ll(t))
+		}
+		if (!isNumber(fk) || !isNumber(tk)) {
+			return v.v
+		}
+		const fw = kind.width(fk)
+		const tw = kind.width(tk)
+		const tt = this.ll(t)
+		if (tk == kind.Bool) {
+			return if (kind.isFloat(fk)) this.ir().fcmp("une", v.v, this.b.constFloat(this.ll(f), 0.0))
+				else this.ir().icmp("ne", v.v, this.b.constInt(this.ll(f), 0))
+		}
+		if (kind.isFloat(fk) && kind.isFloat(tk)) {
+			return if (fw == tw) v.v else this.ir().cast(if (fw < tw) "fpext" else "fptrunc", v.v, tt)
+		}
+		if (kind.isFloat(tk)) {
+			return this.ir().cast(if (kind.isSigned(fk)) "sitofp" else "uitofp", v.v, tt)
+		}
+		if (kind.isFloat(fk)) {
+			return this.ir().saturate(kind.isSigned(tk), v.v, tt)
+		}
+		if (fw == tw) {
+			return v.v
+		}
+		return this.ir().cast(if (fw > tw) "trunc" else if (kind.isSigned(fk)) "sext" else "zext", v.v, tt)
+	}
+
+	/// Union u converted to t: of a member of ms, that member's value cast to t, else other's.
+	private byMember[E](u: Value, ms: i32[], t: i32, other: () => Value throws E): Value throws E | CompileError {
+		if (ms.length == 0) {
+			return other()
+		}
+		const r = this.scratch(this.ll(t), promoted)
+		const done = this.label()
+		for (const m of ms) {
+			const [yes, no] = [this.label(), this.label()]
+			this.condBr(this.ir().icmp("eq", this.tagOf(u), this.tag(m)), yes, no)
+			this.start(yes)
+			this.ir().store(this.cast({ v: this.unbits(u, m), t: m }, t), r, false)
+			this.jump(done)
+			this.start(no)
+		}
+		this.ir().store(other(), r, false)
+		this.jump(done)
+		this.start(done)
+		return this.ir().load(this.ll(t), r, false)
+	}
+
+	/// The member of union t a function of type f it lacks is called as, one of fewer params, if any.
+	private calledAs(f: i32, t: i32): i32 | null {
+		return this.p.members(t).find(m => this.p.kind(m) == kind.Func && fits(this.p, f, m))
+	}
+
+	/// The union of tag holding x of type t: a number's bits in the second word, else in the third its ref.
+	private unionOf(tag: Value, x: Value, t: i32): Value {
+		const n = this.norm(t)
+		const k = this.p.kind(n)
+		let bits = this.i64Const(0)
+		let ref = this.b.constZero(this.ref)
+		if (k == kind.F32) {
+			bits = this.ir().cast("zext", this.ir().cast("bitcast", x, this.i32), this.i64)
+		} else if (k == kind.F64) {
+			bits = this.ir().cast("bitcast", x, this.i64)
+		} else if (isNumber(k)) {
+			bits = this.ext({ v: x, t: n })
+		} else {
+			ref = this.refIn(x, n)
+		}
+		return this.union(tag, bits, ref)
+	}
+
+	/// The ref of a union holding x of type n, no number: the box of a string or of a class held by value, a fixed
+	/// array's as retval makes it, zero for null.
+	private refIn(x: Value, n: i32): Value {
+		const k = this.p.kind(n)
+		if (k == kind.String || this.inlined(n)) {
+			const r = this.alloc(this.ll(n))
+			this.ir().store(this.cast({ v: x, t: n }, n), r, false)
+			return r
+		}
+		return if (k == kind.Null || k == kind.None) this.b.constZero(this.ref) else this.retval({ v: x, t: n }, n)
+	}
+
+	/// The union of the tag, bits and ref.
+	private union(tag: Value, bits: Value, ref: Value): Value {
+		return this.ir().insert(this.ir().insert(this.ir().insert(this.b.undef(this.unionTy), tag, 0), bits, 1), ref, 2)
+	}
+
+	/// The tag of a union holding a value of type t: t's id.
+	private tag(t: i32): Value { return this.i64Const(this.id(this.own(t))) }
+
+	/// What tells owned type n apart in a switch on a tag: in a closed world its number, past those mono numbered if
+	/// it did not, else its hash, which no two types share.
+	private id(n: i32): i64 {
+		const tags = this.p.tags
+		return if (tags != null) (tags.get(n) ?? (tags.size + n)) as i64 else this.p.hash(n) as i64
+	}
+
+	/// Whether union u holds a value of type t: has it as a member, or is the union of any type.
+	private holds(u: i32, t: i32): bool { return u == this.any || this.p.members(u).includes(this.own(t)) }
+
+	/// The value of type t union u holds.
+	private unbits(u: Value, t: i32): Value {
+		const n = this.norm(t)
+		const k = this.p.kind(n)
+		const b = this.bitsOf(u)
+		if (k == kind.Null) {
+			return this.bool(false)
+		} else if (k == kind.F32) {
+			return this.ir().cast("bitcast", this.ir().cast("trunc", b, this.i32), this.b.f32())
+		} else if (k == kind.F64) {
+			return this.ir().cast("bitcast", b, this.b.f64())
+		} else if (isNumber(k)) {
+			return if (this.ll(n) == this.i64) b else this.ir().cast("trunc", b, this.ll(n))
+		}
+		return if (k == kind.String || this.inlined(n)) this.ir().load(this.ll(n), this.refOf(u), false)
+			else this.refOf(u)
+	}
+
+	/// Union u, a number of a type of ms widened to t's wider member.
+	private widen(u: Value, ms: i32[], t: i32): Value {
+		let r = u
+		for (const m of ms) {
+			const w = this.cast({ v: this.unbits(u, m), t: m }, t)
+			const is = this.ir().icmp("eq", this.tagOf(u), this.tag(m))
+			const pick = (x: Value, y: Value) => this.ir().select(is, x, y) // by part, as TPDE takes no aggregate
+			r = this.union(pick(this.tagOf(w), this.tagOf(r)), pick(this.bitsOf(w), this.bitsOf(r)),
+				pick(this.refOf(w), this.refOf(r)))
+		}
+		return r
+	}
+
+	/// Whether union v, whose members t lacks are lacking, is of t: by the tag alone if those are null, as of x!.
+	private isaOf(v: V, lacking: i32[], t: i32): Value {
+		const nullOnly = lacking.length == 1 && lacking[0] == kind.Null
+		return if (nullOnly) this.ir().icmp("ne", this.tagOf(this.fat(v)), this.tag(kind.Null)) else this.isa(v, t)
+	}
+
+	/// Whether v's type, the type of its tag if a union, fits t.
+	private isa(v: V, t: i32): Value {
+		const u = this.own(t)
+		const ts = this.p.members(u)
+		if (this.p.kind(v.t) != kind.Union) {
+			return this.bool(ts.includes(v.t))
+		}
+		if (this.thin(v.t)) {
+			// Of null if its ref is zero, else of its member.
+			const none = ts.includes(kind.Null)
+			const some = this.p.members(this.norm(v.t)).some(m => m != kind.Null && ts.includes(m))
+			return if (none == some) this.bool(none)
+				else this.ir().icmp(if (none) "eq" else "ne", this.ir().cast("ptrtoint", v.v, this.i64),
+					this.i64Const(0))
+		}
+		return this.tagIn(this.tagOf(v.v), ts)
+	}
+
+	/// Whether tag is that of one of the types: an or of the tests, of more than a few a binary search of their ids,
+	/// branchTag's, in a sorted table.
+	private tagIn(tag: Value, ts: i32[]): Value {
+		if (ts.length > few) {
+			const ids = ts.map(t => this.id(this.own(t)))
+			sort(ids)
+			const table = this.b.constant(this.b.constArray(this.i64, ids.map(n => this.i64Const(n))))
+			return this.langCall("idIn", [tag, this.b.constCast("ptrtoint", table, this.i64), this.i64Const(ids.length)])
+		}
+		let r = this.bool(false)
+		for (const t of ts) {
+			r = this.ir().binary("or", r, this.ir().icmp("eq", tag, this.tag(t)))
+		}
+		return r
+	}
+
+	/// Whether a value of t is a union packed in memory ([Unions]): not of any type, nor of more than 256 members, which
+	/// its tag byte tells apart, nor with a T[n] member.
+	private packed(t: i32): bool {
+		const n = this.norm(t)
+		const ms = this.p.members(n)
+		return this.p.kind(n) == kind.Union
+			&& n != this.any
+			&& ms.length <= 256
+			&& !ms.some(m => this.p.kind(m) == kind.FixedArray)
+	}
+
+	/// Whether a value of t is thin: a union of null and one member held by a ref, itself that ref, zero for null, as
+	/// packed (shape's -1).
+	private thin(t: i32): bool {
+		const n = this.norm(t)
+		return this.packed(n) && this.shape(n)[0] < 0
+	}
+
+	/// v as the tag, bits and ref of a union, which a thin one is made.
+	private fat(v: V): Value { return if (this.thin(v.t)) this.tagged(v.v, this.norm(v.t)) else v.v }
+	/// The ref of union u of type n: u itself, if thin.
+	private refAs(u: Value, n: i32): Value { return if (this.thin(n)) u else this.refOf(u) }
+
+	/// The union of n, of null and a ref, holding ref x, null if zero.
+	private tagged(x: Value, n: i32): Value {
+		const ms = this.p.members(n)
+		const none = this.ir().icmp("eq", this.ir().cast("ptrtoint", x, this.i64), this.i64Const(0))
+		const m = if (ms[0] == kind.Null) ms[1] else ms[0]
+		return this.union(this.ir().select(none, this.tag(kind.Null), this.tag(m)), this.i64Const(0), x)
+	}
+
+	/// The byte packed union n's tag is in, -1 if its members are null and a ref, which null is the zero of; the word its
+	/// members' refs share, -1 if none; and its size and alignment ([Unions]).
+	private shape(n: i32): [i32, i32, i32, i32] { return this.shapes.get(n) ?? put(this.shapes, n, this.measure(n)) }
+
+	/// shape's, made.
+	private measure(n: i32): [i32, i32, i32, i32] {
+		const ms = this.p.members(n)
+		const r = if (ms.some(m => this.spare(m) == 23)) 16 else if (ms.some(m => this.spare(m) == 7)) 0 else -1
+		// Its members' end and alignment; a struct of a byte and a value is padded to the value's alignment.
+		let end = 0
+		let align = 1
+		for (const m of ms) {
+			const l = this.inUnion(m)
+			const bytes = this.b.bytes(l) as i32
+			align = max(align, (this.b.bytes(this.b.struct([this.b.int(8), l])) as i32) - bytes)
+			end = max(end, this.placed(r, m) + bytes)
+		}
+		// The tag in the top byte of the refs' word, else after the members.
+		const at = if (ms.length == 2 && ms.includes(kind.Null) && r == 0) -1 else if (r >= 0) r + 7 else end
+		return [at, r, (max(end, at + 1) + align - 1) / align * align, align]
+	}
+
+	/// The type of member t of a packed union: a class's a ref, as a union boxes one held by value ([Unions]).
+	private inUnion(t: i32): IrType { return if (this.inlined(t)) this.ref else this.stored(t) }
+
+	/// The byte of a value of member t that it does not use, else -1: a ref's last, a string's ref's
+	/// ([Numbers and constants]).
+	private spare(t: i32): i32 {
+		const l = this.inUnion(t)
+		return if (l == this.ref) 7 else if (l == this.stringTy) 23 else -1
+	}
+
+	/// The offset of member m of a packed union whose refs share the word at r: a ref's r, a number's of more than 4 bytes
+	/// after it if at 0, else 0, so that the word holds a ref or less than 2^32 ([Unions]).
+	private placed(r: i32, m: i32): i32 {
+		const l = this.inUnion(m)
+		return if (l == this.ref) r else if (r == 0 && this.b.bytes(l) > 4) 8 else 0
+	}
+
+	/// The value of packed union t at place q, as a union holds it.
+	private unpack(q: Value, t: i32): Value {
+		const n = this.norm(t)
+		const ms = this.p.members(n)
+		const [at, r] = this.shape(n)
+		if (at < 0) {
+			const x = this.ir().load(this.ref, q, false)
+			return if (this.thin(n)) x else this.tagged(x, n)
+		}
+		// The tag, read as the refs' word's top byte if there, so that taking it off a ref is a mask.
+		const tag = if (r >= 0) this.ir().binary("lshr",
+			this.ir().load(this.i64, this.ir().gep(this.b.int(8), q, [this.i64Const(r)]), false), this.i64Const(56))
+			else this.ir().cast("zext",
+				this.ir().load(this.b.int(8), this.ir().gep(this.b.int(8), q, [this.i64Const(at)]), false), this.i64)
+		// A ref's tag taken off by the tag read, not each case's own, so that the cases are alike.
+		const off = this.ir().binary("sub", this.i64Const(0), this.ir().binary("shl", tag, this.i64Const(56)))
+		if (ms.every(m => m == kind.Null || this.spare(m) == 7)) {
+			// Of refs at word 0, null's 0 too: the ref loaded once, its type's id looked up by the tag, not switched on.
+			const ids = ms.map(_ => this.i64Const(0))
+			for (const i of 0 ... ms.length - 1) {
+				ids[this.tagByte(n, i)] = this.tag(ms[i])
+			}
+			const table = this.b.constant(this.b.constArray(this.i64, ids))
+			const id = this.ir().load(this.i64, this.ir().gep(this.i64, table, [tag]), false)
+			return this.union(id, this.i64Const(0),
+				this.ir().gep(this.b.int(8), this.ir().load(this.ref, q, false), [off]))
+		}
+		const u = this.scratch(this.unionTy, promoted)
+		const bytes: i64[] = []
+		for (const i of 0 ... ms.length - 2) {
+			bytes.push(this.tagByte(n, i))
+		}
+		this.cases(ms.length, to => this.switch(tag, bytes, to), i => {
+			const boxed = this.inlined(ms[i])
+			const p = this.ir().gep(this.b.int(8), q, [this.i64Const(this.placed(r, ms[i]))])
+			let x = if (boxed) this.ir().load(this.ref, p, false) else this.fetch(p, ms[i])
+			const k = this.spare(ms[i])
+			if (k >= 0) {
+				// Without the tag, in the top byte of its ref: a pointer derived from it, which statepoints move with it.
+				const ref = if (k == 7) x else this.ir().extract(x, 2)
+				const bare = this.ir().gep(this.b.int(8), ref, [off])
+				x = if (k == 7) bare else this.ir().insert(x, bare, 2)
+			}
+			this.ir().store(if (boxed) this.union(this.tag(ms[i]), this.i64Const(0), x)
+				else this.unionOf(this.tag(ms[i]), x, ms[i]), u, false)
+		})
+		return this.ir().load(this.unionTy, u, false)
+	}
+
+	/// Stores v at place q of packed union type t: its member's value, then the tag.
+	private pack(q: Value, v: V, t: i32) {
+		const n = this.norm(t)
+		const ms = this.p.members(n)
+		const [at, r] = this.shape(n)
+		this.ir().store(this.b.constZero(this.stored(n)), q, false)
+		const store = (i: i32, x: V) => {
+			const p = this.ir().gep(this.b.int(8), q, [this.i64Const(this.placed(r, ms[i]))])
+			if (this.inlined(ms[i])) {
+				this.ir().store(this.refAs(this.cast(x, n), n), p, false) // its box
+			} else {
+				this.put(p, x, ms[i])
+			}
+			if (at >= 0) {
+				this.ir().store(this.b.constInt(this.b.int(8), this.tagByte(n, i)),
+					this.ir().gep(this.b.int(8), q, [this.i64Const(at)]), false)
+			}
+		}
+		const i = if (this.p.kind(v.t) == kind.Union) -1 else ms.indexOf(v.t)
+		if (i >= 0) {
+			store(i, v) // as is, not boxed in a union first
+			return
+		}
+		const u = this.cast(v, t)
+		if (ms.every(m => m == kind.Null || this.spare(m) == 7)) {
+			// Of refs at word 0, null's 0 too: the ref stored once, then only its tag byte by the case of its type.
+			this.ir().store(this.refAs(u, n), q, false)
+			if (at >= 0) {
+				const tag = this.ir().gep(this.b.int(8), q, [this.i64Const(at)])
+				this.cases(ms.length, to => this.branchTag(this.tagOf(u), ms.map(m => [m]), to),
+					i => this.ir().store(this.b.constInt(this.b.int(8), this.tagByte(n, i)), tag, false))
+			}
+			return
+		}
+		this.cases(ms.length, to => this.branchTag(this.tagOf(u), ms.map(m => [m]), to), i => {
+			if (this.inlined(ms[i])) {
+				store(i, { v: u, t: n }) // its box
+			} else {
+				store(i, { v: this.unbits(u, ms[i]), t: ms[i] })
+			}
+		})
+	}
+
+	/// The tag byte of member i of packed union n: its index from the member its zero is of, so that zero bytes are
+	/// its zero.
+	private tagByte(n: i32, i: i32): i64 {
+		const ms = this.p.members(n)
+		const z = max(0, ms.indexOf(kind.Null as i32))
+		return ((i - z + ms.length) % ms.length) as i64
+	}
+
+	/// Emits each(i) in block i of the n that branch branches to, which then join.
+	private cases[E](n: i32, branch: (to: Block[]) => void throws E, each: (i: i32) => void throws E) throws E {
+		const to: Block[] = []
+		for (const _ of 1 ... n) {
+			to.push(this.label())
+		}
+		const done = this.label()
+		branch(to)
+		for (const i of 0 ... n - 1) {
+			this.start(to[i])
+			each(i)
+			this.jump(done)
+		}
+		this.start(done)
+	}
+
+	/// Branches to the block of to where v is the key at its index, else to the last.
+	private switch(v: Value, keys: i64[], to: Block[]) {
+		this.ir().switch(v, keys, to.slice(0, keys.length), to[to.length - 1])
+		this.dead = true
+	}
+
+	/// Branches to the block of to of the first list of types ts whose member tag is of, else to the last: of a few
+	/// types by comparing tag with each one's; else by a switch on its id, in a closed
+	/// world a number, else a hash, by its top bits and then comparing it with the ids of those.
+	private branchTag(tag: Value, ts: i32[][], to: Block[]) {
+		const types: i32[] = []
+		const targets: Block[] = []
+		for (const i of 0 ... ts.length - 2) {
+			for (const t of ts[i].map(t => this.own(t))) {
+				if (!types.includes(t)) {
+					types.push(t)
+					targets.push(to[i])
+				}
+			}
+		}
+		const other = to[ts.length - 1]
+		// Branches to the target of the first of the types that v is the value of, else to other.
+		const compare = (v: Value, of: i32[], value: (t: i32) => Value) => {
+			for (const t of of) {
+				const no = this.label()
+				this.condBr(this.ir().icmp("eq", v, value(t)), targets[types.indexOf(t)], no)
+				this.start(no)
+			}
+			this.jump(other)
+		}
+		if (types.length <= few) {
+			compare(tag, types, t => this.tag(t))
+			return
+		}
+		if (this.p.tags != null) {
+			this.switch(tag, types.map(t => this.id(t)), [...targets, other])
+			return
+		}
+		let shift = 63 as u64 // to the top bits of a hash, of twice as many values as there are types
+		while (((1 as u64) << (64 - shift)) < 2 * (types.length as u64)) {
+			shift--
+		}
+		const top = (t: i32) => (this.p.hash(t) >> shift) as i64
+		const keys: i64[] = []
+		for (const t of types) {
+			if (!keys.includes(top(t))) {
+				keys.push(top(t))
+			}
+		}
+		const buckets = keys.map(_ => this.label())
+		this.switch(this.ir().binary("lshr", tag, this.i64Const(shift as i64)), keys, [...buckets, other])
+		for (const k of 0 ... keys.length - 1) {
+			this.start(buckets[k])
+			compare(tag, types.filter(t => top(t) == keys[k]), t => this.i64Const(this.id(t)))
+		}
+	}
+
+	/// The tag, the bits, and the ref of union value u.
+	private tagOf(u: Value): Value { return this.ir().extract(u, 0) }
+	private bitsOf(u: Value): Value { return this.ir().extract(u, 1) }
+	private refOf(u: Value): Value { return this.ir().extract(u, 2) }
+
+	// Operators.
+	private compare(o: Opcode) {
+		const b = this.pop()
+		const a = this.pop()
+		if (a.t != kind.Null && b.t != kind.Null) {
+			this.touch(a.t) // by identity
+			this.touch(b.t)
+		}
+		// Of the type of the operand not held as a union, if one is.
+		const t = if (this.p.kind(b.t) == kind.Union && this.p.kind(a.t) != kind.Union) b.t else a.t
+		const x = this.cast(a, t)
+		const y = this.cast(b, t)
+		const k = this.p.kind(this.norm(t))
+		const m = mnemonic(o)
+		const eqs = o == op.Eq || o == op.Ne
+		let r: Value = 0
+		if (k == kind.FixedArray) {
+			// The checker lets none through but a field equal compares in an assert ([Tests and assertions]).
+			throw new CompileError(`emit: ${showType(this.p, t)} is not comparable`)
+		}
+		if (k == kind.Null) {
+			r = this.bool(o != op.Ne)
+		} else if (k == kind.String && eqs || k == kind.Union && !this.thin(t)) {
+			r = if (k == kind.String) this.strEq(x, y) else this.unionEq(x, y, t)
+			if (o == op.Ne) {
+				r = this.not(r)
+			}
+		} else if (k == kind.String) {
+			r = this.ir().icmp(`s${m}` as Cmp, this.langCall("strCompare", [x, y]), this.b.constInt(this.i32, 0))
+		} else if (kind.isFloat(k)) {
+			r = this.ir().fcmp(`${if (o == op.Ne) "u" else "o"}${m}` as FCmp, x, y)
+		} else {
+			r = this.ir().icmp((if (eqs) m else `${if (kind.isSigned(k)) "s" else "u"}${m}`) as Cmp, x, y)
+		}
+		this.push(r, kind.Bool)
+	}
+
+	/// Whether strings x and y are equal, as builtin strEq: by their words, which LLVM folds with a literal's, calling
+	/// it only where they differ and one is long.
+	private strEq(x: Value, y: Value): Value {
+		const word = (i: u32) => this.ir().icmp("eq", this.ir().extract(x, i), this.ir().extract(y, i))
+		const same = this.ir().binary("and", word(0), this.ir().binary("and", word(1), word(2)))
+		const long = this.ir().binary("or", this.strHead(x)[1], this.strHead(y)[1])
+		const r = this.slot(this.i1)
+		this.ir().store(same, r, false)
+		const slow = this.label()
+		const join = this.label()
+		this.condBr(this.ir().binary("and", this.not(same), long), slow, join)
+		this.start(slow)
+		this.ir().store(this.langCall("strEq", [x, y]), r, false)
+		this.jump(join)
+		this.start(join)
+		return this.ir().load(this.i1, r, false)
+	}
+
+	/// Whether unions x and y hold one value: one tag, and one string or float by value, else the same bits and ref.
+	private unionEq(x: Value, y: Value, t: i32): Value {
+		const ta = this.tagOf(x)
+		const same = this.ir().icmp("eq", ta, this.tagOf(y))
+		const eq = (a: Value, b: Value) => this.ir().icmp("eq", a, b)
+		// The members held as h, as a distinct type's are as its base's.
+		const alike = (h: i32) => (if (t == this.any) [h] else this.p.members(t)).filter(m => this.norm(m) == h)
+		let plain = this.ir().binary("and", same,
+			this.ir().binary("and", eq(this.bitsOf(x), this.bitsOf(y)), eq(this.refOf(x), this.refOf(y))))
+		for (const f of [kind.F32, kind.F64]) {
+			if (alike(f).length > 0) {
+				const v = this.ir().fcmp("oeq", this.unbits(x, f), this.unbits(y, f))
+				plain = this.ir().select(this.ir().binary("and", same, this.tagIn(ta, alike(f))), v, plain)
+			}
+		}
+		if (alike(kind.String).length == 0) {
+			return plain
+		}
+		const r = this.slot(this.i1)
+		this.ir().store(plain, r, false)
+		const yes = this.label()
+		const join = this.label()
+		this.condBr(this.ir().binary("and", same, this.tagIn(ta, alike(kind.String))), yes, join)
+		this.start(yes)
+		this.ir().store(this.strEq(this.unbits(x, kind.String), this.unbits(y, kind.String)), r, false)
+		this.jump(join)
+		this.start(join)
+		return this.ir().load(this.i1, r, false)
+	}
+
+	/// An arithmetic or bitwise op: LLVM's of its name, but for strings, float powers, shifts and integer division.
+	private arith(o: Opcode) {
+		const b = this.pop()
+		const a = this.pop()
+		const t = a.t
+		const k = this.p.kind(this.norm(t))
+		const ty = this.ll(t)
+		const x = this.cast(a, t)
+		const y = this.cast(b, t)
+		const name = mnemonic(o)
+		let r: Value = 0
+		if (k == kind.String) {
+			r = this.langCall("concat", [x, y])
+			this.b.attr(r, -1, "alwaysinline", 0) // in place it is a few instructions, which a string built up repeats
+		} else if (kind.isFloat(k)) {
+			r = this.ir().binary(`f${name}` as Binary, x, y)
+		} else if ([op.Add, op.Sub, op.Mul, op.And, op.Or, op.Xor].includes(o)) {
+			r = this.ir().binary(name as Binary, x, y)
+		} else if (o == op.Shl || o == op.Shr) {
+			const c = this.ir().binary("and", y, this.b.constInt(ty, kind.width(k) - 1))
+			r = this.ir().binary(if (o == op.Shl) "shl" else if (kind.isSigned(k)) "ashr" else "lshr", x, c)
+		} else {
+			this.check(this.ir().icmp("ne", y, this.b.constInt(ty, 0)), "division by zero")
+			if (kind.isSigned(k)) {
+				// x / -1 is -x, wrapped, and x % -1 is 0, where LLVM's would overflow.
+				const minus = this.ir().icmp("eq", y, this.b.constInt(ty, -1))
+				const d = this.ir().select(minus, this.b.constInt(ty, 1), y)
+				const q = this.ir().binary(`s${name}` as Binary, x, d)
+				const neg = if (o == op.Div) this.ir().binary("sub", this.b.constInt(ty, 0), x)
+					else this.b.constInt(ty, 0)
+				r = this.ir().select(minus, neg, q)
+			} else {
+				r = this.ir().binary(`u${name}` as Binary, x, y)
+			}
+		}
+		this.push(r, t)
+	}
+
+	/// -x: fneg of a float, 0 - x of an integer, wrapping.
+	private neg() {
+		const a = this.pop()
+		const x = a.v
+		this.push(if (kind.isFloat(this.kindOf(a.t))) this.ir().unary("fneg", x)
+			else this.ir().binary("sub", this.b.constInt(this.ll(a.t), 0), x), a.t)
+	}
+
+	// Values held in place, once a release build's emission has learned where it can: tuples and objects that functions
+	// return or locals hold, and class instances.
+	/// Settles what the program's emission learned: the classes held by value, then the functions that return by value,
+	/// and those that cannot throw.
+	settle() {
+		this.facts.inline = this.inlines()
+		this.facts.phase = "learned"
+		this.facts.byValue = this.byValue()
+		this.nothrow()
+		const names = this.facts.classes.values().filter(t => this.inlined(t)).map(t => this.key(t))
+		for (const d of 0 ... this.p.decls.length - 1) {
+			if (this.facts.byValue.has(d)) {
+				names.push(this.symbol(d))
+			}
+		}
+		for (const m of 0 ... this.p.modules.length - 1) {
+			const ds = (this.facts.uses.get(m) ?? []).filter(d => this.facts.calls.has(d))
+			this.facts.nounwind.set(m, ds.map(d => this.symbol(d)).join(" "))
+		}
+		sort(names)
+		this.facts.names = names.join(" ")
+	}
+
+	/// The classes held by value: each of which no instance is touched, of no C header or builtin/, with no field
+	/// embedded or a T[n] and at most tune.refs holding a ref, embedded in none, and none holding itself.
+	private inlines(): HashMap[i32, bool] {
+		const p = this.p
+		const r = new HashMap[i32, bool]()
+		const embedded: i32[] = []
+		const all: i32[] = []
+		for (const t of this.facts.classes.values()) {
+			const slots = this.layout(t)
+			for (const s of slots.filter(s => s.embed)) {
+				embedded.push(this.norm(s.t))
+			}
+			const path = p.modules[p.decls[p.a(t)].module].path
+			const refs = slots.filter(s => {
+				const k = this.kindOf(s.t)
+				return k == kind.String || k > kind.Float
+			}).length
+			if (!builtin(path)
+				&& endsWith(path, ".bob")
+				&& !this.facts.touched.has(t)
+				&& !slots.some(s => s.embed || this.kindOf(s.t) == kind.FixedArray)
+				&& refs <= this.o.tune.refs) {
+				r.set(t, true)
+				all.push(t)
+			}
+		}
+		for (const t of embedded) {
+			r.delete(t)
+		}
+		let changed = true
+		while (changed) {
+			changed = false
+			for (const t of all) {
+				if (r.has(t) && this.nests(t, t, r, [])) {
+					r.delete(t)
+					changed = true
+				}
+			}
+		}
+		return r
+	}
+
+	/// Whether class t holds an instance of class of by value, as classes r are held, through none of the classes seen.
+	private nests(t: i32, of: i32, r: HashMap[i32, bool], seen: i32[]): bool {
+		seen.push(t)
+		return this.layout(t).some(s => {
+			const n = this.norm(s.t)
+			return r.has(n) && (n == of || !seen.includes(n) && this.nests(n, of, r, seen))
+		})
+	}
+
+	/// Leaves in calls the decls that cannot throw: each whose code was emitted, throwing nothing and calling no function
+	/// value, C's or the runtime's that may unwind, and calling only such.
+	private nothrow() {
+		const calls = this.facts.calls
+		let more = true
+		while (more) {
+			more = false
+			for (const d of 0 ... this.p.decls.length - 1) {
+				const cs = calls.get(d)
+				if (cs != null && cs.some(c => !calls.has(c))) {
+					calls.delete(d)
+					more = true
+				}
+			}
+		}
+	}
+
+	/// Whether t is a class held by value.
+	private inlined(t: i32): bool { return this.facts.phase == "learned" && this.facts.inline.has(this.norm(t)) }
+
+	/// Notes the class of t, or of each member of a union t, as one an instance of which is touched (see Facts).
+	private touch(t: i32) {
+		if (this.facts.phase == "none") {
+			return
+		}
+		const n = this.norm(t)
+		if (this.p.kind(n) == kind.Named) {
+			if (this.inlined(n)) {
+				throw new CompileError(`emit: ${showType(this.p, n)} touched only once learned`)
+			}
+			this.facts.touched.set(n, true)
+		} else if (this.p.kind(n) == kind.Union) {
+			for (const m of this.p.members(n)) {
+				this.touch(m)
+			}
+		}
+	}
+
+	/// The functions of the program that return a tuple, object or class instance by value: each returning a class held
+	/// by value, or at each of its returns a fresh tuple or object, a literal, a call of another such function or a local
+	/// of only such that the code only reads fields of. Closures, called by ref, return refs.
+	private byValue(): HashMap[i32, bool] {
+		const p = this.p
+		const vals = new HashMap[i32, bool]()
+		const closures = new HashMap[i32, bool]()
+		const fns: i32[] = []
+		for (const m of 0 ... p.modules.length - 1) {
+			for (const d of listed(p, [...p.modules[m].decls, ...p.modules[m].copies])) {
+				const x = p.decls[d]
+				const c = x.code()
+				if (c == null) {
+					continue
+				}
+				for (const i of 0 ... c.ops.length - 1) {
+					// Or the code of one a CallRef names, for a closure taking or giving a Type.
+					const f = if (c.ops[i] == op.Closure) c.a(i) else if (c.ops[i] == op.CallRef) c.b(i) - 1 else -1
+					if (f >= 0) {
+						closures.set(f, true)
+					}
+				}
+				// A finally may collect after a return has stored its value where the caller's slot is, no root; nor one
+				// C calls (@C), whose stub takes its result as a ref.
+				if (x.kind == decl.Function
+					&& (x.mods & Extern) == 0
+					&& this.holdable(p.b(x.type))
+					&& !c.ops.includes(op.Finally)
+					&& p.cName(d) == "") {
+					fns.push(d)
+				}
+			}
+		}
+		let more = true
+		while (more) {
+			more = false
+			for (const d of fns) {
+				const x = p.decls[d]
+				const np = p.items(x.type).length + (if (p.method(d)) 1 else 0)
+				const ret = p.b(x.type)
+				if (!vals.has(d)
+					&& !closures.has(d)
+					&& (this.inlined(ret) || this.returnsFresh(x.code()!, np, ret, vals))) {
+					vals.set(d, true)
+					more = true
+				}
+			}
+		}
+		return vals
+	}
+
+	/// Whether code c, with np params, returns a fresh ret at each Return, and has one.
+	private returnsFresh(c: Code, np: i32, ret: i32, vals: HashMap[i32, bool]): bool {
+		const held = this.heldLocals(c, np, true, vals)
+		let any = false
+		for (const k of 1 ... c.ops.length - 1) {
+			if (c.ops[k] == op.Return) {
+				const t = if (c.ops[k - 1] == op.Local && held[c.a(k - 1)]) c.locals[c.a(k - 1)].type
+					else this.made(c, k - 1, vals)
+				if (t < 0 || !this.same(t, ret)) {
+					return false
+				}
+				any = true
+			}
+		}
+		return any
+	}
+
+	/// The locals of code c, past its np params, that can hold a tuple or object by value: set only to fresh ones and
+	/// only read fields of, or returned if val.
+	private heldLocals(c: Code, np: i32, val: bool, vals: HashMap[i32, bool]): bool[] {
+		const held = c.locals.map(l => this.holdable(l.type))
+		for (const i of 0 ... np - 1) {
+			held[i] = false
+		}
+		const set = held.map(_ => false)
+		for (const k of 0 ... c.ops.length - 1) {
+			const o = c.ops[k]
+			const l = c.a(k)
+			const a = this.assigned(c, k)
+			if (o == op.Closure) {
+				for (const x of c.items(c.c(k))) {
+					held[x] = false
+				}
+			} else if (o == op.Fresh) {
+				held[l] = false
+			} else if (a >= 0) {
+				// Set by a SetLocal of a fresh one, else by what may be no such.
+				const t = if (o == op.SetLocal && k > 0) this.made(c, k - 1, vals) else -1
+				held[a] = held[a] && t >= 0 && this.same(t, c.locals[a].type)
+				set[a] = true
+			} else if (o == op.Local && held[l]) {
+				const next = if (k + 1 < c.ops.length) k + 1 else k
+				held[l] = val && c.ops[next] == op.Return
+					|| c.ops[next] == op.Field
+						&& this.layout(this.norm(c.locals[l].type)).some(s => s.name == c.a(next))
+			}
+		}
+		for (const i of 0 ... held.length - 1) {
+			held[i] = held[i] && set[i]
+		}
+		return held
+	}
+
+	/// The type of the fresh tuple or object op k of c makes, held by value: a literal or a call returning one; else -1.
+	private made(c: Code, k: i32, vals: HashMap[i32, bool]): i32 {
+		const o = c.ops[k]
+		if ((o == op.Array || o == op.Object) && c.c(k) == 0 && this.holdable(c.a(k))) {
+			return c.a(k)
+		}
+		return if (o == op.Call && vals.has(c.a(k))) this.p.b(this.p.decls[c.a(k)].type) else -1
+	}
+
+	/// Whether values of a and b are held alike.
+	private same(a: i32, b: i32): bool { return this.struct(this.norm(a)) == this.struct(this.norm(b)) }
+
+	/// Whether a value of t can be held by value: a class held so, or a tuple or object, as the struct of its fields,
+	/// none embedded or a T[n].
+	private holdable(t: i32): bool {
+		const n = this.norm(t)
+		const k = this.p.kind(n)
+		return this.inlined(n)
+			|| (k == kind.Tuple || k == kind.Object)
+				&& !this.layout(n).some(s => s.embed || this.kindOf(s.t) == kind.FixedArray)
+	}
+
+	/// Whether v is held by value, not by a ref.
+	private isHeld(v: V): bool {
+		return this.facts.phase == "learned" && this.b.typeOf(v.v) != this.ref && this.holdable(v.t)
+	}
+
+	/// v by ref: a tuple or object held by value boxed on the heap, field by field, which LLVM forwards, unlike a
+	/// struct's; a class instance stays held by value, unless a function's result (see result).
+	private heap(v: V, result = false): V {
+		if (!this.isHeld(v) || this.inlined(v.t) && !result) {
+			return v
+		}
+		const q = this.alloc(this.struct(v.t))
+		for (const i of 0 ... this.layout(v.t).length - 1) {
+			this.ir().store(this.ir().extract(v.v, i as u32), this.gep(q, v.t, i), false)
+		}
+		return { v: q, t: v.t }
+	}
+
+	/// The struct of n held by value that q points to, loaded field by field, which LLVM forwards from the stores that
+	/// made it, unlike a struct's, so that it may drop the box, and splits into refs that statepoints relocate.
+	private unbox(q: Value, n: i32): Value {
+		let v = this.b.undef(this.struct(n))
+		const slots = this.layout(n)
+		for (const i of 0 ... slots.length - 1) {
+			v = this.ir().insert(v, this.ir().load(this.stored(slots[i].t), this.gep(q, n, i), false), i as u32)
+		}
+		return v
+	}
+
+	/// v, which must be held by value, as its struct.
+	private unboxed(v: V): Value {
+		if (this.inlined(v.t)) {
+			return this.cast(v, v.t)
+		}
+		if (!this.isHeld(v)) {
+			throw new CompileError(`emit: ${showType(this.p, v.t)} by ref where held by value`)
+		}
+		return v.v
+	}
+
+	/// v as anything may take it: the class of a constructor's this it lets escape touched, an instance its owner.
+	private taken(v: V): V {
+		if (this.selves.has(v.v)) {
+			this.touch(v.t)
+		}
+		const owner = this.owned.get(v.v)
+		if (owner != null) {
+			this.use(owner!, v.t, 1)
+		}
+		return v
+	}
+
+	/// Notes, learning, that an instance of class t owned by local l escapes it (1) or is written through it (2),
+	/// touching t once both of what was made at its New.
+	private use(l: i32, t: i32, how: i32) {
+		if (this.facts.phase != "learning") {
+			return
+		}
+		const site = pair(this.fnDecl, this.newAt[l])
+		const was = this.facts.sites.get(site) ?? 0
+		this.facts.sites.set(site, was | how)
+		if ((was | how) == 3) {
+			this.touch(t)
+		}
+	}
+
+	/// Per local of c, of np params, the New whose instances it alone holds, else -1: one of its own, not a param or
+	/// capture, set by nothing but a SetLocal right after it, and captured by no closure.
+	private newsOf(c: Code, np: i32): i32[] {
+		const r = c.locals.map(_ => -1)
+		if (this.facts.phase == "none") {
+			return r
+		}
+		const other = c.locals.map(_ => false)
+		for (const k of 1 ... c.ops.length - 1) {
+			const l = this.assigned(c, k)
+			if (c.ops[k] == op.SetLocal && l >= np && !c.captures.includes(l) && c.ops[k - 1] == op.New && r[l] < 0) {
+				r[l] = k - 1
+			} else if (l >= 0) {
+				other[l] = true
+			} else if (c.ops[k] == op.Closure) {
+				for (const x of c.items(c.c(k))) {
+					other[x] = true
+				}
+			}
+		}
+		for (const l of 0 ... r.length - 1) {
+			if (other[l]) {
+				r[l] = -1
+			}
+		}
+		return r
+	}
+
+	/// The locals of c a closure can capture by value, as none is set once they are captured: each captured set at most
+	/// once, before the closures, and out of a loop unless made fresh in it, and set by none of the closures; of c's own
+	/// captures, as own has them, those copied in, which nothing sets.
+	private frozen(c: Code, own: bool[]): bool[] {
+		const sets = c.locals.map(_ => 0)
+		const at = c.locals.map(_ => -1)
+		const looped = c.locals.map(_ => false)
+		const first = c.locals.map(_ => c.ops.length)
+		const fresh = c.locals.map(_ => false)
+		const ok = c.locals.map(l => this.kindOf(l.type) != kind.FixedArray)
+		for (const k of 0 ... c.captures.length - 1) {
+			ok[c.captures[k]] = own[k]
+		}
+		const open: Opcode[] = []
+		for (const k of 0 ... c.ops.length - 1) {
+			const o = c.ops[k]
+			const l = this.assigned(c, k)
+			if (l >= 0) {
+				sets[l]++
+				at[l] = k
+				looped[l] = open.includes(op.Loop) || open.includes(op.Each) || o == op.Each
+			}
+			if (o == op.Fresh) {
+				fresh[c.a(k)] = true
+			} else if (o == op.Closure) {
+				const list = c.items(c.c(k))
+				for (const j of 0 ... list.length - 1) {
+					first[list[j]] = min(first[list[j]], k)
+					ok[list[j]] = ok[list[j]] && !this.writes(c.a(k), j)
+				}
+			}
+			if (op.opens[o]) {
+				open.push(o)
+			} else if (o == op.End && open.length > 0) {
+				open.pop()
+			}
+		}
+		for (const l of 0 ... c.locals.length - 1) {
+			ok[l] = ok[l]
+				&& first[l] < c.ops.length
+				&& (sets[l] == 0 || sets[l] == 1 && at[l] < first[l] && (fresh[l] || !looped[l]))
+		}
+		return ok
+	}
+
+	/// The local op k of c sets, or -1.
+	private assigned(c: Code, k: i32): i32 {
+		const o = c.ops[k]
+		return if (o == op.SetLocal || o == op.Default || o == op.Each) c.a(k) else if (o == op.Catch) c.b(k) else -1
+	}
+
+	/// Whether closure decl d, or one it makes, sets its capture j: an instance of it of the same owner, so a CallRef of
+	/// it may name, too.
+	private writes(d: i32, j: i32): bool { return (this.kins.get(this.kin(d)) ?? [d]).some(e => this.wrote(e, j)) }
+
+	private wrote(d: i32, j: i32): bool {
+		const c = this.p.decls[d].code()!
+		const l = c.captures[j]
+		for (const k of 0 ... c.ops.length - 1) {
+			if (this.assigned(c, k) == l) {
+				return true
+			}
+			const list = if (c.ops[k] == op.Closure) c.items(c.c(k)) else []
+			for (const i of 0 ... list.length - 1) {
+				if (list[i] == l && this.writes(c.a(k), i)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// Places.
+	/// Where local n is: of one a Fresh boxes, the box it holds.
+	private local(n: i32): Value {
+		return if (this.fresh[n]) this.ir().load(this.ref, this.locals[n], false) else this.locals[n]
+	}
+
+	/// The length of array or string xs.
+	private lenOf(xs: V): Value {
+		return if (this.kindOf(xs.t) == kind.String) this.strLen(xs.v) else this.arrLen(xs.v)
+	}
+
+	/// Where the elements of array xs, or the bytes of string xs, are.
+	private startOf(xs: V): Value {
+		return if (this.kindOf(xs.t) == kind.String) this.strBytes(xs.v) else this.elements(xs.v)
+	}
+
+	/// The type of an element of array type t, or of a byte of string type t.
+	private itemOf(t: i32): i32 { return if (this.kindOf(t) == kind.String) kind.U8 else this.elem(t) }
+	/// Whether values of type t hold no refs, so are copied as bytes.
+	private flat(t: i32): bool { return !this.b.holdsRef(this.stored(t)) }
+
+	/// Runs f on each element of array xs, or byte of string xs.
+	private forEach[E](xs: V, f: (x: V) => void throws E) throws E | CompileError {
+		const i = this.slot(this.i64)
+		this.ir().store(this.i64Const(0), i, false)
+		const loop = this.label()
+		const body = this.label()
+		const done = this.label()
+		this.jump(loop)
+		this.start(loop)
+		const k = this.ir().load(this.i64, i, false)
+		this.condBr(this.ir().icmp("slt", k, this.lenOf(xs)), body, done)
+		this.start(body)
+		const from = this.itemOf(xs.t)
+		f({ v: this.read(this.at(this.startOf(xs), from, k), from), t: this.own(from) })
+		this.ir().store(this.ir().binary("add", k, this.i64Const(1)), i, false)
+		this.jump(loop)
+		this.start(done)
+	}
+
+	/// Where the elements of the array at a are.
+	private elements(a: Value): Value {
+		return this.header(this.ir().load(this.ref, this.ir().field(this.arrayTy, a, 2), false))
+	}
+
+	/// The value at place q of type t; a fixed array is its place.
+	private fetch(q: Value, t: i32): Value {
+		return if (this.kindOf(t) == kind.FixedArray) this.gc(q) else this.ir().load(this.ll(t), q, false)
+	}
+
+	/// Stores v at place q of type t, an array's element if elem, copying a fixed array, one of more than bulk bytes
+	/// and no refs by memcpy.
+	private put(q: Value, v: V, t: i32, elem = false) {
+		if (this.kindOf(t) == kind.FixedArray) {
+			const m = this.mem(t)
+			if (this.b.bytes(m) > bulk && !this.b.holdsRef(m)) {
+				this.ir().copy(q, this.cast(v, t), this.b.bytes(m) as i64)
+			} else {
+				this.ir().store(this.ir().load(m, this.cast(v, t), false), q, false)
+			}
+		} else {
+			const x = this.cast(v, t)
+			const s = this.ir().store(x, q, false)
+			if (elem) {
+				this.b.aliasing(s, false)
+			}
+			const w = this.words.get(q)
+			if (w != null) {
+				this.keep(x, w)
+			}
+		}
+	}
+
+	/// v as a result or argument of type to: a fixed array copied to the heap, where it outlives the frame.
+	private retval(v: V, to: i32): Value {
+		if (this.kindOf(to) != kind.FixedArray) {
+			return this.cast(v, to)
+		}
+		const q = this.fixed(to)
+		this.put(q, v, to)
+		return q
+	}
+
+	/// A new cell of a value of t, of zero bytes.
+	private fixed(t: i32): Value { return this.alloc(this.mem(t)) }
+
+	/// A ref to n new zero values of t, one if n is 0, in which the collector finds refs as t lays them out.
+	private alloc(t: IrType, n: Value = 0): Value {
+		const size = if (n == 0) this.b.sizeOf(t) else this.ir().binary("mul", n, this.b.sizeOf(t))
+		return this.rt("alloc", [size, this.b.layout(t)], false)
+	}
+
+	/// A new array of n zero elements, each of size bytes laid out as layout, in one cell: its length, capacity and
+	/// data, which points past them to the elements; the layout's low bit tells the collector so (src/gc.c). If empty,
+	/// the data is null, never dereferenced, as one into the cell would keep LLVM from dropping an array not used.
+	private cell(size: Value, n: Value, layout: Value, empty = false): Value {
+		const bytes = this.ir().binary("add", this.b.sizeOf(this.arrayTy), this.ir().binary("mul", n, size))
+		const r = this.rt("alloc", [bytes, this.ir().gep(this.b.int(8), layout, [this.i64Const(1)])], false)
+		this.ir().store(n, r, false)
+		this.ir().store(n, this.ir().field(this.arrayTy, r, 1), false)
+		const data = if (empty) this.b.constZero(this.ref) else this.ir().gep(this.arrayTy, r, [this.i64Const(1)])
+		this.ir().store(data, this.ir().field(this.arrayTy, r, 2), false)
+		return r
+	}
+
+	/// A closure: a new env { code, capture... } of code and the captures, each a cell's ref or copied in, stored once,
+	/// as captured loads them; of none, a constant { code }, no ref of the collector's.
+	private closure(code: Value, words: Value[]): Value {
+		if (words.length == 0) {
+			const b = this.b
+			return b.constCast("inttoptr", b.constCast("ptrtoint", b.constant(b.constStruct([code])), this.i64),
+				this.ref)
+		}
+		const t = this.b.struct([this.ptr, ...words.map(v => this.b.typeOf(v))])
+		const env = this.alloc(t)
+		this.b.invariant(this.ir().store(code, env, false))
+		for (const k of 0 ... words.length - 1) {
+			this.b.invariant(this.ir().store(words[k], this.ir().field(t, env, (k + 1) as u32), false))
+		}
+		return env
+	}
+
+	/// Slot k, of type t, of the env of a closure: its code for 0, else capture k.
+	private captured(env: Value, k: i32, t: IrType): Value {
+		const l = this.ir().load(t, if (k == 0) env else this.ir().gep(this.ptr, env, [this.i64Const(k)]), false)
+		this.b.invariant(l)
+		return l
+	}
+
+	/// Place q as a ref: one into the frame or a constant is no ref of the collector's, which leaves it as it is.
+	private gc(q: Value): Value {
+		return if (this.b.typeOf(q) == this.ref) q
+			else this.ir().cast("inttoptr", this.ir().cast("ptrtoint", q, this.i64), this.ref)
+	}
+
+	/// Ref r as a plain pointer, which C takes: what it refers to stays where it is while no bober runs.
+	private raw(r: Value): Value {
+		return this.ir().cast("inttoptr", this.ir().cast("ptrtoint", r, this.i64), this.ptr)
+	}
+
+	/// An alloca in the entry block.
+	private slot(t: IrType): Value {
+		const here = this.b.here()
+		this.b.at(this.entry)
+		const s = this.b.alloca(t, 0)
+		this.b.at(here)
+		return s
+	}
+
+	/// A slot of t for the op being emitted alone, which the ops after it reuse, so that a frame, and its stack maps at
+	/// each call, hold only one op's scratch refs. Its pool keeps apart the slots only loaded and stored, which LLVM's
+	/// sroa promotes, as statepoints relocate no ref in memory, and the results calls return in, which lifetime markers
+	/// bound, from those other uses.
+	private scratch(t: IrType, pool = addressed): Value {
+		const m = this.free[pool]
+		const free = m.get(t) ?? put(m, t, [])
+		const s = if (free.length > 0) free.pop() else this.slot(t)
+		this.busy.push([free, s])
+		return s
+	}
+
+	/// Frees the scratch slots taken since held of them were, for those after to reuse.
+	private release(held: i32) {
+		while (this.busy.length > held) {
+			const [free, s] = this.busy.pop()
+			free.push(s)
+		}
+	}
+
+	/// The integer, bool or Type v extended to an i64.
+	private ext(v: V): Value {
+		return if (this.b.typeOf(v.v) == this.i64) v.v
+			else this.ir().cast(if (kind.isSigned(this.norm(v.t))) "sext" else "zext", v.v, this.i64)
+	}
+
+	/// Traps with what unless cond.
+	private check(cond: Value, what: string) {
+		const ok = this.label()
+		const bad = this.label()
+		this.condBr(cond, ok, bad)
+		this.start(bad)
+		this.trap(what)
+		this.start(ok)
+	}
+
+	private trap(what: string) { this.stop("trap", this.cstr(what)) }
+
+	/// Calls rt.c's function name, which traps with what at the site.
+	private stop(name: string, what: Value) {
+		this.rt(name, [what, ...this.site()], false)
+		this.ir().unreachable()
+		this.dead = true
+	}
+
+	/// The source path and position of the op being emitted, as rt.c's functions that trap take them.
+	private site(): Value[] { return [this.cstr(this.src.path), this.position()] }
+
+	/// The position of the op being emitted, or -1: its offset in the decl it is in, added to that decl's position,
+	/// which the global <symbol>:pos holds, so that a function's code is the same wherever in its source it is.
+	private position(): Value {
+		if (this.pos < 0) {
+			return this.b.constInt(this.i32, -1)
+		}
+		const d = this.p.based(this.fnDecl)
+		return this.ir().binary("add", this.ir().load(this.i32, this.base(d), false),
+			this.b.constInt(this.i32, this.pos - this.p.decls[d].pos))
+	}
+
+	/// The global <symbol>:pos holding the position of decl d, which its module defines, and a copy elsewhere reaches.
+	private base(d: i32): Value {
+		const found = this.poses.get(d)
+		if (found != null) {
+			return found
+		}
+		const x = this.p.decls[d]
+		const name = `${this.symbolOf(d)}:pos`
+		return put(this.poses, d,
+			if (x.module == this.m && this.unit == 0) this.b.literal(name, this.b.constInt(this.i32, x.pos))
+				else this.b.extern(name, this.i32))
+	}
+
+	// The stack and the blocks.
+	private push(v: Value, t: i32) { this.stack.push({ v: v, t: this.own(t) }) }
+	private pop(): V { return this.heap(this.taken(this.stack.pop())) }
+	/// The bool popped.
+	private cond(): Value { return this.cast(this.pop(), kind.Bool) }
+
+	private popOrNull(): V {
+		const none: V = { v: this.bool(false), t: kind.Null }
+		return if (this.stack.length > 0) this.pop() else none
+	}
+
+	/// The n values on top of the stack, as anything may take them.
+	private popN(n: i32): V[] {
+		const at = this.stack.length - n
+		const vs = this.stack.slice(at, this.stack.length)
+		this.stack = this.stack.slice(0, at)
+		return vs.map(v => this.heap(this.taken(v)))
+	}
+
+	/// The backend, appending to a new block if the last one ended.
+	private ir(): Backend {
+		if (this.dead) {
+			this.start(this.label())
+		}
+		return this.b
+	}
+
+	private condBr(cond: Value, yes: Block, no: Block) {
+		this.ir().condBr(cond, yes, no)
+		this.dead = true
+	}
+
+	private jump(to: Block) {
+		if (!this.dead) {
+			this.b.br(to)
+			this.dead = true
+		}
+	}
+
+	private start(l: Block) {
+		this.b.at(l)
+		this.dead = false
+	}
+
+	private label(): Block { return this.b.block(this.fn) }
+	private bool(v: bool): Value { return this.b.constInt(this.i1, if (v) 1 else 0) }
+	private i64Const(n: i64): Value { return this.b.constInt(this.i64, n) }
+	private not(v: Value): Value { return this.ir().binary("xor", v, this.bool(true)) }
+
+	/// The string literal s, a constant: in place as a short string if it fits, else long.
+	private str(s: string): Value {
+		if (s.length > 15) {
+			return this.long(s)
+		}
+		const w = [s.length as i64, 0 as i64]
+		for (const i of 0 ... s.length - 1) {
+			w[(i + 1) >> 3] |= (s[i] as i64) << (8 * ((i + 1) & 7))
+		}
+		return this.b.constStruct([this.i64Const(w[0]), this.i64Const(w[1]), this.b.constZero(this.ref)])
+	}
+
+	/// s as a long string, made once, a constant, of the program's one copy of its bytes, named by them, or past 64
+	/// bytes by their SHA-256, so that equal literals are one value, whose words Same compares ([Literal types]); ""
+	/// all zeros, as the zero string.
+	private long(s: string): Value {
+		const have = this.strs.get(s)
+		if (have != null) {
+			return have
+		}
+		const b = this.b
+		let [head, bytes] = [this.i64Const(0), this.i64Const(0)]
+		if (s != "") {
+			head = this.i64Const((s.length as i64) << 8 | 0xff)
+			const name = hex(if (s.length <= 64) s else sha256(s))
+			bytes = b.constCast("ptrtoint", b.literal(`bober.str.${name}`, b.constBytes(s)), this.i64)
+		}
+		const v = b.constStruct([head, bytes, b.constZero(this.ref)])
+		this.strs.set(s, v)
+		return v
+	}
+
+	/// The C string of s, made once.
+	private cstr(s: string): Value {
+		return this.cstrs.get(s) ?? put(this.cstrs, s, this.b.constant(this.b.constBytes(s + "\0")))
+	}
+
+	/// Starts the function this.fn: its entry block.
+	private enter() {
+		this.free = [new HashMap[IrType, Value[]](), new HashMap[IrType, Value[]](), new HashMap[IrType, Value[]]()]
+		this.busy = []
+		this.entry = this.b.block(this.fn)
+		this.start(this.entry)
+	}
+
+	/// The value of type t at place q.
+	private read(q: Value, t: i32): Value {
+		return if (this.packed(this.norm(t))) this.unpack(q, t) else this.fetch(q, t)
+	}
+
+	/// Stores v at place q, a field or an element, which elem says it is, of type t.
+	private write(q: Value, v: V, t: i32, elem = false) {
+		if (this.packed(this.norm(t))) {
+			this.pack(q, v, t)
+		} else {
+			this.put(q, v, t, elem)
+		}
+		this.written(q, this.stored(t))
+	}
+
+	/// Marks the card of place q, where a value of t was stored, if it holds a ref and the backend marks none itself.
+	private written(q: Value, t: IrType) {
+		if (this.b.holdsRef(t) && !this.b.marks()) {
+			mark(this.ir(), this.ir().load(this.i64, this.rts.get("heap")!, false), q, this.ir().bytes(t))
+		}
+	}
+
+	// Types, each computed once per id.
+	/// t as its values are held: a literal type or distinct one as its base, a rest or embed as what it holds, another
+	/// re-made of its parts as tagged (own), a union's of which may collapse; equal types have equal ids.
+	private norm(t: i32): i32 {
+		const k = this.p.kind(t)
+		return this.facts.norms.get(t)
+			?? put(this.facts.norms, t,
+				if (k == kind.Literal || k == kind.Rest || k == kind.Embed) this.norm(this.p.a(t))
+					else if (k == kind.Alias) this.norm(this.p.baseOf(t))
+					else this.p.map(t, x => this.own(x)))
+	}
+
+	/// t as a value of it is tagged: as norm holds it, but a distinct type as its own (src/check.bob, [Type aliases]).
+	private own(t: i32): i32 { return if (this.p.kind(t) == kind.Alias) t else this.norm(t) }
+
+	/// The kind of t as held.
+	private kindOf(t: i32): kind.Kind { return this.p.kind(this.norm(t)) }
+
+	/// The length of fixed array t.
+	private length(t: i32): Value { return this.i64Const(this.p.b(this.norm(t))) }
+
+	/// t as text, equal for equal types of any build of the program.
+	private key(t: i32): string {
+		const have = this.facts.keys.get(t)
+		if (have != null) {
+			return have
+		}
+		const p = this.p
+		const [k, a, b] = [p.kind(t), p.a(t), p.b(t)]
+		const keys = (ts: i32[]) => ts.map(x => this.part(x)).join(",")
+		const r = if (kind.isPrimitive(t)) showType(p, t) else switch (k) {
+			case kind.Named, kind.Alias: this.symbol(a) + (if (b == 0) "" else `[${keys(p.lists[b])}]`)
+			case kind.Literal: `Literal(${this.key(a)},${if (a == kind.String) hex(p.strings[b]) else if (kind.isInt(a)) `${p.ints[b]}` else `${b}`})`
+			case kind.Union, kind.Tuple: `${rows[k - kind.Array]}(${keys(p.parts(t))})`
+			case kind.Func: `Func(${keys(p.parts(t))})`
+			case kind.Object: `Object(${this.layout(t).map(s => `${if (s.mods == 0) "" else `${s.mods}`}${p.strings[s.name]}:${this.part(s.t)}`).join(",")})`
+			default: `${rows[k - kind.Array]}(${this.part(a)},${b})`
+		}
+		this.facts.keys.set(t, r)
+		return r
+	}
+
+	/// t's key in another's: if long, its hash, lest a key grow as its parts nest.
+	private part(t: i32): string {
+		const k = this.key(t)
+		return if (k.length <= 64) k else `#${this.p.hash(t)}`
+	}
+
+	/// The type of a value of t.
+	private ll(t: i32): IrType {
+		const n = this.norm(t)
+		const k = this.p.kind(n)
+		if (k == kind.Type
+			|| k == kind.Param
+			|| k == kind.Of
+			|| k == kind.String16
+			|| k == kind.String32
+			|| k == kind.Named && this.isInterface(n)) {
+			throw new CompileError(`emit: ${showType(this.p, n)} is not flat`)
+		}
+		if (this.inlined(n)) {
+			return this.struct(n)
+		}
+		return switch (k) {
+			case kind.None: this.void
+			case kind.Null, kind.Bool: this.i1
+			case kind.F32: this.b.f32()
+			case kind.F64, kind.Float: this.b.f64()
+			case kind.Union: if (this.thin(n)) this.ref else this.unionTy
+			case kind.String: this.stringTy
+			case kind.Optional: this.b.struct([this.ll(this.p.a(n)), this.i1])
+			default: if (kind.isInt(k)) this.b.int(kind.width(k) as u32) else this.ref
+		}
+	}
+
+	private isInterface(n: i32): bool { return this.p.decls[this.p.a(n)].kind == decl.Interface }
+
+	/// The type of t in a frame or global, a fixed array's elements in place.
+	private mem(t: i32): IrType {
+		const n = this.norm(t)
+		if (this.p.kind(n) != kind.FixedArray) {
+			return this.ll(n)
+		}
+		const e = this.stored(this.p.a(n))
+		this.fits(this.b.bytes(e) * (this.p.b(n) as u64), n) // before the type is made, as TPDE's lists its scalars
+		return this.b.array(e, this.p.b(n) as u64)
+	}
+
+	/// An error if type n, held in bytes, takes 2 GiB or more, so that an array's length, an i32, times its element's
+	/// size is no overflow.
+	private fits(bytes: u64, n: i32) {
+		if (bytes >> 31 != 0) {
+			throw new CompileError(`${showType(this.p, n)} takes 2 GiB or more`)
+		}
+	}
+
+	/// The type of t as a field or element: a union packed ([Unions]), the word its members' refs share a ref.
+	private stored(t: i32): IrType {
+		const n = this.norm(t)
+		if (!this.packed(n)) {
+			return this.mem(n)
+		}
+		const [_, r, size, align] = this.shape(n)
+		if (align < 8) {
+			return this.b.array(this.b.int((8 * align) as u32), (size / align) as u64)
+		}
+		const words: IrType[] = []
+		for (const w of 0 ... size / 8 - 1) {
+			words.push(if (8 * w == r) this.ref else this.i64)
+		}
+		return this.b.struct(words)
+	}
+
+	/// The type of a function's result, unless through a slot: void for null, and a ref to a class held by value, boxed,
+	/// as LLVM's statepoints take no struct returned of more scalars than the target has registers for.
+	private result(t: i32): IrType {
+		const k = this.kindOf(t)
+		return if (k == kind.Null || k == kind.None) this.void else if (this.inlined(t)) this.ref else this.ll(t)
+	}
+
+	/// The fields of a class instance, object, tuple or interface, in order, their types as declared; while learning, the
+	/// class noted as laid out.
+	private layout(t: i32): Slot[] {
+		if (this.p.kind(t) == kind.Named && this.facts.phase == "learning") {
+			this.facts.classes.set(this.norm(t), this.norm(t))
+		}
+		return this.facts.layouts.get(t) ?? put(this.facts.layouts, t, this.slots(t))
+	}
+
+	/// layout's, made.
+	private slots(t: i32): Slot[] {
+		const p = this.p
+		const [k, a, b] = [p.kind(t), p.a(t), p.b(t)]
+		const slots: Slot[] = []
+		if (k == kind.Named) {
+			for (const f of p.decls[a].members) {
+				const d = p.decls[f]
+				if (d.kind == decl.Var && (d.mods & Static) == 0) {
+					slots.push({ name: d.name, t: d.type, embed: (d.mods & Embed) != 0, mods: d.mods, decl: f })
+				}
+			}
+		} else {
+			const ts = p.lists[a]
+			for (const i of 0 ... ts.length - 1) {
+				const mods = if (k == kind.Object) p.names[b][2 * i + 1] else 0
+				const name = if (k == kind.Object) p.names[b][2 * i] else p.elementName(i)
+				slots.push({ name: name, t: ts[i], embed: (mods & Embed) != 0, mods: mods, decl: -1 })
+			}
+		}
+		return slots
+	}
+
+	/// The struct a class instance, object or tuple refers to, an embedded one's in place; of no bytes a byte more, so
+	/// that a ref to one embedded last is not at its object's end, where the collector would take it for the next's
+	/// (src/gc.c).
+	private struct(t: i32): IrType {
+		const n = this.norm(t)
+		const known = this.structs.get(n)
+		if (known != null) {
+			return known
+		}
+		const fields = this.layout(n).map(s => if (s.embed) this.struct(s.t) else this.stored(s.t))
+		const s = this.b.struct(fields)
+		this.fits(this.b.bytes(s), n)
+		return put(this.structs, n, if (this.b.bytes(s) == 0) this.b.struct([...fields, this.b.int(8)]) else s)
+	}
+
+	/// The size of an element of array type t, an i64 constant.
+	private sizeOf(t: i32): Value { return this.b.sizeOf(this.stored(t)) }
+	private elem(t: i32): i32 { return this.p.a(this.norm(t)) }
+
+	/// The zero value of t ([Variables]) as a constant; a fixed array's is its elements'.
+	private zero(t: i32): Value {
+		const n = this.norm(t)
+		const k = this.p.kind(n)
+		if (k == kind.Union && !this.thin(n)) {
+			const z = if (this.holds(n, kind.Null)) kind.Null else this.p.members(n)[0]
+			return this.b.constStruct([this.tag(z), this.i64Const(0), this.b.constZero(this.ref)])
+		}
+		const e = if (k == kind.FixedArray) this.elem(n) else -1
+		if (e >= 0
+			&& (this.kindOf(e) == kind.Union && !this.packed(this.norm(e)) || this.kindOf(e) == kind.FixedArray)) {
+			// A boxed union's zero is not all zero bits.
+			const zs: Value[] = []
+			for (const _ of 1 ... this.p.b(n)) {
+				zs.push(this.zero(e))
+			}
+			return this.b.constArray(this.stored(e), zs)
+		}
+		return this.b.constZero(this.mem(n))
+	}
+
+	// Decls.
+	/// The symbol of decl d; with units, a copy's under its module's path, as no longer local.
+	private symbol(d: i32): string {
+		return if (this.keys.length == 0 || !this.copies.has(d)) this.symbolOf(d)
+			else this.copySymbols.get(d) ?? put(this.copySymbols, d, `${this.named}:${this.symbolOf(d)}`)
+	}
+
+	/// The symbol of decl d, the same in each build of its module: <path>:<name>, a test's <path>:test <name>, so that it
+	/// does not clash with a declaration's; an owned one's its owner's .<name>, with #n after it of the nth of its
+	/// owner's of its name; an instance's then with the keys of its own args.
+	private symbolOf(d: i32): string {
+		const have = this.facts.symbols.get(d)
+		if (have != null) {
+			return have
+		}
+		const p = this.p
+		const x = p.decls[d]
+		const path = symbolPath(p, x.module)
+		const name = p.strings[x.name]
+		let r = if (x.kind == decl.Test) `${path}:test ${name}`
+			else if (x.owner < 0) `${path}:${name}`
+			else `${this.symbolOf(x.owner)}.${name}${if (x.nth == 0) "" else `#${x.nth}`}`
+		const n = if (x.generic < 0) 0 else p.decls[x.generic].params.length
+		if (n > 0) {
+			const args = p.lists[x.env]
+			r += `[${args.slice(args.length - n, args.length).map(t => this.key(t)).join(",")}]`
+		}
+		this.facts.symbols.set(d, r)
+		return r
+	}
+
+	private name(d: i32): string { return this.p.strings[this.p.decls[d].name] }
+
+	/// The name, a Str, of the field of a Field's or of a Member's decl.
+	private fieldName(o: Opcode, n: i32): i32 {
+		return if (o == op.Field || o == op.SetField) n else this.p.decls[n].name
+	}
+}
+
+/// Decls ds of p, a module's, and those they own, in a release build those mono keeps.
+export function listed(p: Program, ds: i32[]): i32[] {
+	const r = ds.slice(0, ds.length)
+	let i = 0
+	while (i < r.length) {
+		r.append(p.decls[r[i]].members)
+		i++
+	}
+	return r
+}
+
+/// The scratch pools: slots a call takes the address of, slots only loaded and stored, and the results calls return in.
+const addressed = 0
+const promoted = 1
+const results = 2
+/// Of src/rt.c's and src/rt.h's functions, those that may unwind: throw, and those that run bober code on the caller's
+/// stack. The others are nounwind.
+const unwinding = ["bober_throw", "bober_set_lets_init", "bober_test", "bober_subtest"]
+/// The most types branchTag or tagIn compares a tag with one by one.
+const few = 4
+
+/// The names of the kinds from Array on, as keys name them.
+const rows = ["Array", "Optional", "Rest", "Embed", "FixedArray", "Tuple", "Union", "Object", "Func", "Named", "Param",
+	"Literal"]
+
+/// What LLVM calls an op, an instruction or a comparison predicate, give or take a prefix: its name in lower case.
+function mnemonic(o: Opcode): string { return chr(op.names[o][0] + 0x20) + op.names[o].slice(1, op.names[o].length) }
+function isNumber(k: i32): bool { return kind.isInt(k) || kind.isFloat(k) || k == kind.Bool }
+
+/// v, kept as what m has for k: a memo's the first time, as `m.get(k) ?? put(m, k, ...)`.
+function put[K, T](m: HashMap[K, T], k: K, v: T): T {
+	m.set(k, v)
+	return v
+}
