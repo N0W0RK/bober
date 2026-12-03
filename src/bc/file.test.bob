@@ -1,0 +1,443 @@
+//! Tests of src/bc/file.bob: modules lowered, written, and read back into another Program.
+
+import { makeTempDir, open, removeAll } from "../../std/fs"
+import { replace } from "../../std/string"
+import { ParseError } from "../../std/types"
+import { Lift, compilerId } from "../lift"
+import { zeros } from "../link/bytes"
+import { lower } from "../lower"
+import { mono } from "../mono"
+import { host } from "../target"
+import * as decl from "./decl"
+import { abi, head, read, readUnit, seen, sigMarks, write, writeUnit } from "./file"
+import * as kind from "./kind"
+import { Code, Import, Program } from "./program"
+import { showDecl, showType } from "./show"
+
+/// The modules of main.bob of source src, where it imports lib.bob of source lib.
+function lowered(src: string, lib: string = ""): Program {
+	return lower(["main.bob"], [], [], path => if (path == "main.bob") src else if (path == "lib.bob") lib else null)
+}
+
+/// Module m of p shown, with its comments, top-level decls, inits, deps and imports; its decls as a file has them.
+function shown(p: Program, m: i32): string {
+	const x = p.modules[m]
+	const names = (ds: i32[]) => ds.map(d => p.strings[p.decls[d].name]).join(", ")
+	const deps = x.deps.map(d => p.modules[d].path).join(", ")
+	return `${comments(p, m)}[${names(x.decls)}] [${names(x.inits)}] [${deps}]\n${imports(p, m)}${owned(p, x.decls)}`
+}
+
+/// The imports of module m of p, one a line: where, specifier, module, namespace and names.
+function imports(p: Program, m: i32): string {
+	const names = (x: Import) => x.names.map(e => `${p.strings[p.decls[e[0]].name]} ${p.strings[e[1]]}`).join(", ")
+	return p.modules[m].imports.map(x => `${x.pos} ${p.strings[x.spec]} ${p.modules[x.module].path} ${p.strings[x.ns]} [${names(x)}]\n`).join("")
+}
+
+/// The comments of module m of p, one a line: where, whether it trails code, the decl whose doc it is, and its text.
+function comments(p: Program, m: i32): string {
+	const owner = (d: i32) => if (d < 0) "-" else p.strings[p.decls[d].name]
+	return p.modules[m].comments.map(c => `${c.pos}${if (c.trails) " trails" else ""} ${owner(c.owner)} //${c.text}\n`).join("")
+}
+
+/// The decls ds of p shown, each with its type as spelled and its code's marks before those it owns.
+function owned(p: Program, ds: i32[]): string {
+	return ds.map(d => `${showDecl(p, d)}${showType(p, p.decls[d].spelled)}${marks(p, p.decls[d].code())}\n${owned(p, p.decls[d].members)}`).join("")
+}
+
+/// The marks of code c of p, each its op, form and type.
+function marks(p: Program, c: Code | null): string {
+	const fs = c?.forms ?? []
+	let s = ""
+	for (const k of 0 ... fs.length / 3 - 1) {
+		s += ` ${fs[3 * k]}:${fs[3 * k + 1]} ${showType(p, fs[3 * k + 2])}`
+	}
+	return s
+}
+
+/// Writes each module of p, reads them all into a new Program, and asserts each reads back as it was written, of the
+/// same ABI hash.
+function roundTrip(p: Program) {
+	const files: string[] = []
+	const sources: u64[] = []
+	for (const m of 0 ... p.modules.length - 1) {
+		files.push(write(p, m, 1))
+		sources.push(p.modules[m].source)
+	}
+	const q = new Program()
+	const ms = read(q, files, 1, sources)!
+	for (const m of 0 ... p.modules.length - 1) {
+		assert shown(q, ms[m]) == shown(p, m)
+		assert q.modules[ms[m]].abi == abi(p, m) && q.modules[ms[m]].source == sources[m]
+	}
+}
+
+/// Whether reading bytes, of source hash 0, into a new Program throws a ParseError.
+function malformed(bytes: string): bool {
+	try {
+		read(new Program(), [bytes], 1, [0])
+		return false
+	} catch (e: ParseError) {
+		return true
+	}
+}
+
+test "a module reads back as written" {
+	const p = lowered(`//! The main module.
+import { Box, Pair as Two, twice } from "./lib"
+import * as lib from "./lib"
+/// Doubles.
+export function f(b: Box[i32]): i32 { return twice(b.v) + g[i32](1) }
+// Not a doc.
+function g[T](x: T): T { return (() => x)() }
+export function h(p: Two[i32] | "x", f: (n: i32) => void throws string, b: lib.Box[i32]) {}
+export const k: "a" | "b" = "a" /// Which one.
+const c = ("A" as u8) + 0x1
+test "f" { assert f(new Box(2)) == 5 }
+function m(x: i32 | null): string {
+	let s: string
+	s = \`\${x!}\`
+	let n = g[i32](0)
+	n++
+	n *= 2
+	return s + \`\`
+}`,
+		`export class Box[T] {
+	/// The value,
+	///
+	///boxed.
+	v: T // and not a doc
+	constructor(v: T) { this.v = v }
+}
+export function twice(x: i32): i32 throws string { return 2 * x }
+export type Pair[T] = [T, T]`)
+	const [main, lib] = [p.module("main.bob"), p.module("lib.bob")]
+	assert comments(p, main)
+		== "0 - //! The main module.\n98 f /// Doubles.\n181 - // Not a doc.\n365 trails k /// Which one.\n"
+	assert comments(p, lib) == "23 v /// The value,\n39 v ///\n44 v ///boxed.\n60 trails - // and not a doc\n"
+	assert p.strings[p.decls[p.find(lib, p.find(lib, -1, "Box"), "v")].doc] == "The value,\n\nboxed."
+	assert imports(p, main) == "21 ./lib lib.bob  [Box , Pair Two, twice ]\n69 ./lib lib.bob lib []\n"
+	assert marks(p, p.decls[p.find(main, -1, "c")].code()) == " 0:2 none 0:1 u8 1:3 none"
+	roundTrip(p)
+}
+
+test "std/encoding/json and the compiler read back as written" {
+	roundTrip(lower(["std/encoding/json.bob"]))
+	roundTrip(lower(["src/bober.bob"]))
+}
+
+test "a truncated or corrupt file is malformed" {
+	const p = lowered(`export function f(x: i32): i32 { return x + 1 }`)
+	p.modules[0].source = 0
+	const f = write(p, 0, 1)
+	for (const n of 0 ... f.length - 1) {
+		assert malformed(f.slice(0, n))
+	}
+	assert malformed(f + "x")
+	assert malformed("rebob" + f.slice(5, f.length))
+	assert !malformed(f)
+}
+
+test "a file of another compiler or source, or of a dep since changed, is stale" {
+	const lib = `export class P { x: i32 = 0 }`
+	const main = `import { P } from "./lib"
+export function f(p: P): P { return p }`
+	const p = lowered(main, lib)
+	const m = p.module("main.bob")
+	const lib1 = write(p, p.module("lib.bob"), 1)
+	const main1 = write(p, m, 1)
+	const sources = [p.modules[p.module("lib.bob")].source, p.modules[m].source]
+	assert read(new Program(), [lib1], 0, [sources[0]]) == null
+	assert read(new Program(), [lib1], 1, [0]) == null
+	assert read(new Program(), [main1], 1, [sources[1]]) == null
+	const q = lowered(main, `export class P { x: i64 = 0 }`)
+	const lib2 = write(q, q.module("lib.bob"), 1)
+	assert read(new Program(), [lib2, main1], 1, [q.modules[q.module("lib.bob")].source, sources[1]]) == null
+	assert read(new Program(), [lib1, main1], 1, sources) != null
+}
+
+/// Modules a.bob and b.bob of exported classes A and B, of fields of each other's type, the one of B of type t, made
+/// by t.
+function cycle(t: (p: Program, a: i32) => i32): Program {
+	const p = new Program()
+	const ms = [p.addModule("a.bob"), p.addModule("b.bob")]
+	const cs = [p.decl(ms[0], -1, "A", decl.Class), p.decl(ms[1], -1, "B", decl.Class)]
+	p.decls[p.decl(ms[0], cs[0], "b", decl.Var)].type = p.type(kind.Named, cs[1])
+	p.decls[p.decl(ms[1], cs[1], "a", decl.Var)].type = t(p, cs[0])
+	for (const i of 0 ... 1) {
+		p.decls[cs[i]].mods = decl.Export
+		p.modules[ms[i]].decls = [cs[i]]
+	}
+	return p
+}
+
+test "modules whose signatures name each other have one ABI hash, whatever order it is made in" {
+	const named = (p: Program, a: i32) => p.type(kind.Named, a)
+	const p = cycle(named)
+	const q = cycle(named)
+	assert abi(q, 1) == abi(p, 0) && abi(p, 1) == abi(p, 0)
+	assert abi(cycle((p: Program, a: i32) => p.type(kind.Array, p.type(kind.Named, a))), 0) != abi(p, 0)
+}
+
+/// The ABI hashes of lib.bob of source lib and of main.bob, which uses its class P.
+function abis(lib: string): [u64, u64] {
+	const p = lowered(`import { P } from "./lib"
+export function g(p: P): i32 { return 0 }`, lib)
+	return [abi(p, p.module("lib.bob")), abi(p, p.module("main.bob"))]
+}
+
+test "the ABI hash changes with signatures and consts, also of a dep, not with bodies" {
+	const base = abis(`export class P { x: i32 = 0 }
+export const n = 1
+export function f(): i32 { return h() }
+function h(): i32 { return 1 }`)
+	assert abis(`export class P { x: i32 = 0 }
+export const n = 1
+export function f(): i32 { return h() + 1 }
+function h(): i32 { return 2 }
+function k() {}`) == base
+	const layout = abis(`export class P { x: i64 = 0 }
+export const n = 1
+export function f(): i32 { return h() }
+function h(): i32 { return 1 }`)
+	assert layout[0] != base[0] && layout[1] != base[1]
+	const n = abis(`export class P { x: i32 = 0 }
+export const n = 2
+export function f(): i32 { return h() }
+function h(): i32 { return 1 }`)
+	assert n[0] != base[0]
+	assert abis(`export class P { x: i32 = 0 }
+export const n = 1
+export function f(): i64 { return 1 }`)[0] != base[0]
+	assert abis(`export class P { x: i32 = 0 }
+export const n = 1
+export function f(): i32 throws P { return h() }
+function h(): i32 { return 1 }`)[0] != base[0]
+}
+
+test "the ABI hash changes with what a const's code lists" {
+	const lib = (xs: string) => abis(`export class P { x: i32 = 0 }
+const a = [1]
+const b = [2]
+export const xs: (i32 | i32[])[] = ${xs}`)[0]
+	assert lib("[...a, b]") != lib("[a, ...b]")
+}
+
+test "a decl imported is the one of its name and nth in its owner" {
+	const p = new Program()
+	const a = p.addModule("a.bob")
+	const b = p.addModule("b.bob")
+	const f = p.decl(a, -1, "f", decl.Function)
+	const first = p.decl(a, f, "C", decl.Class)
+	p.decl(a, f, "C", decl.Class)
+	p.modules[a].decls = [f]
+	const v = p.decl(b, -1, "v", decl.Var)
+	p.decls[v].type = p.type(kind.Named, first)
+	p.modules[b].decls = [v]
+	const q = new Program()
+	const ms = read(q, [write(p, a, 1), write(p, b, 1)], 1, [0, 0])!
+	assert q.decls[q.a(q.decls[q.modules[ms[1]].decls[0]].type)].nth == 0
+}
+
+test "monomorphized, a module's file is the same as lines are added above what of another module it copies" {
+	const main = (lib: string) => {
+		const p = lowered(`import { twice } from "./lib"\n\nexport function f(): i32 { return twice(1) }`, lib)
+		mono(p, p.module("main.bob"), true)
+		return write(p, p.module("main.bob"), 1)
+	}
+	const lib = `export function twice[T](x: T): T {\n\tassert x == x\n\treturn x\n}`
+	const [a, b] = [main(lib), main(`// moved\n\n${lib}`)]
+	assert a == b
+}
+
+test "a decl's signature mark read is the one made anew, as is that of a decl naming it" {
+	const p = lowered(`import { Box, f, k } from "./lib"\n\nexport function g(b: Box[i32]): i32 { return f(b) + k }`,
+		`export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n}\n\nexport const k = 3\n\n`
+			+ `export function f(b: Box[i32]): i32 { return b.v }`)
+	sigMarks(p)
+	const files = p.modules.map(x => write(p, p.module(x.path), 1))
+	const sources = p.modules.map(x => x.source)
+	const [anew, mixed] = [new Program(), new Program()]
+	read(anew, files, 1, sources)
+	read(mixed, files, 1, sources)
+	const stored = mixed.decls.map(x => x.sig)
+	for (const x of anew.decls) {
+		x.sig = 0
+	}
+	for (const x of mixed.decls.filter(x => mixed.modules[x.module].path == "main.bob")) {
+		x.sig = 0
+	}
+	sigMarks(anew)
+	sigMarks(mixed)
+	const [made, again] = [anew.decls.map(x => x.sig), mixed.decls.map(x => x.sig)]
+	assert made.length == p.decls.length && !made.includes(0)
+	assert stored.join(" ") == made.join(" ") && again.join(" ") == made.join(" ")
+}
+
+test "a decl read from a file reads its code once asked, and only its" {
+	const p = lowered(`export function f(): i32 { return 1 }\n\nexport function g(): i32 { return 2 }`)
+	const q = new Program()
+	const ms = read(q, p.modules.map(x => write(p, p.module(x.path), 1)), 1, p.modules.map(x => x.source))!
+	const m = ms[p.module("main.bob")]
+	const [f, g] = [q.decls[q.find(m, -1, "f")], q.decls[q.find(m, -1, "g")]]
+	const linked = f.held == null && f.later != null
+	const code = f.code()
+	assert linked && code != null && f.held == code && f.later == null && g.held == null && g.coded()
+}
+
+test "a module linked from the cache, and the paths it loads, are as they were once the file it was of is written over" {
+	const [main, lib] = ["/a/path/of/main.bob", "/a/path/of/lib.bob"] // longer than a string held inline
+	const p = lower([main], [], [],
+		x => if (x == main) "import { k } from \"./lib\"\n\nexport function f(): i32 { return k }"
+			else if (x == lib) "export const k = 1"
+			else null)
+	const dir = makeTempDir("bober-")
+	const bc = write(p, p.module(main), compilerId())
+	writeFile(`${dir}/bc`, bc)
+	const f = open(`${dir}/bc`, "r+")
+	const l = new Lift()
+	l.cache.set(main, f.map())
+	l.cache.set(lib, write(p, p.module(lib), compilerId()))
+	for (const path of [main, lib]) {
+		l.heads.set(path, head(l.cache.get(path)!))
+	}
+	const loaded: string[] = []
+	const m = l.module(main, x => {
+		loaded.push(x)
+		return l.module(x) >= 0
+	})
+	f.writeAt(0, zeros(bc.length))
+	f.close()
+	removeAll(dir)
+	const q = l.prog
+	const shown = showDecl(q, q.find(m, -1, "f"))
+	assert loaded == [lib] && q.modules[m].path == main && shown == showDecl(p, p.find(p.module(main), -1, "f"))
+}
+
+test "a code malformed within its length throws once read, its decl linked" {
+	const [p, o] = [lowered("export function f(): i32 { return 1 }"), lowered("export function f(): i32 {  return 1}")]
+	const files = p.modules.map(x => write(p, p.module(x.path), 1))
+	const m = p.module("main.bob")
+	o.modules[o.module("main.bob")].source = p.modules[m].source
+	const [x, y] = [files[m], write(o, o.module("main.bob"), 1)]
+	let i = 0
+	while (x[i] == y[i]) {
+		i++ // to f's body hash
+	}
+	i += 8
+	while (x[i] == y[i]) {
+		i++ // into f's code, of its ops' positions, as the files are of one length
+	}
+	files[m] = `${x.slice(0, i)}\xff${x.slice(i + 1, x.length)}`
+	const q = new Program()
+	const ms = read(q, files, 1, p.modules.map(x => x.source))!
+	const f = q.decls[q.find(ms[m], -1, "f")]
+	let threw = false
+	try {
+		f.code()
+	} catch (e: ParseError) {
+		threw = true
+	}
+	assert f.coded() && threw
+}
+
+test "of files with signature marks and one without, read together, each mark is the one made anew" {
+	const p = lowered(`import { Box, f } from "./lib"\n\nexport function g(b: Box[i32]): i32 { return f(b) }`,
+		`export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n}\n\nexport function f(b: Box[i32]): i32 { return b.v }`)
+	const lib = p.module("lib.bob")
+	const bare = write(p, lib, 1) // before any mark is made
+	sigMarks(p)
+	const files = p.modules.map(x => write(p, p.module(x.path), 1))
+	const sources = p.modules.map(x => x.source)
+	const [anew, mixed] = [new Program(), new Program()]
+	read(anew, files, 1, sources)
+	read(mixed, files.map(f => if (f == files[lib]) bare else f), 1, sources)
+	for (const x of anew.decls) {
+		x.sig = 0
+	}
+	sigMarks(anew)
+	sigMarks(mixed)
+	assert mixed.decls.map(x => x.sig).join(" ") == anew.decls.map(x => x.sig).join(" ")
+}
+
+test "a test file's hash of a module holds as decls it does not import change, not as a private one it imports does" {
+	const t = "import { f, h } from \"./lib\"\n\ntest \"t\" { assert f() == h() }\n"
+	const files = (h: string) => (path: string) => if (path == "t.test.bob") t
+		else if (path == "lib.bob") `export function f(): i32 { return 1 }\n\n${h}\n`
+		else null
+	const p = lower(["t.test.bob"], [], [], files("function h(): i32 { return 1 }"))
+	const x = head(write(p, p.module("t.test.bob"), 1))
+	const i = x.paths.indexOf("lib.bob")
+	const holds = (h: string) => {
+		const q = lower(["lib.bob"], [], [], files(h))
+		return x.hashes[i] == seen(q, q.module("lib.bob"), x.hidden[i])
+	}
+	assert x.hidden[i] == ["h"]
+	assert holds("function h(): i32 { return 2 }\n\nconst k = 7\n\nfunction g(): i32 { return k }")
+	assert !holds("function h(): i64 { return 1 }") && !holds("function h2(): i32 { return 1 }")
+}
+
+/// main.bob of source src, of lib.bob of source lib and of other.bob of source other, which it does not import, lowered
+/// as one package and monomorphized as its units.
+function units(src: string, lib: string, other = `export function h(): i32 { return 1 }`): Program {
+	const p = lower(["main.bob", "other.bob"], [], [], path => switch (path) {
+		case "main.bob": src
+		case "lib.bob": lib
+		case "other.bob": other
+		default: null
+	})
+	mono(p, p.module("main.bob"), true)
+	return p
+}
+
+const unitLib = `export class Box[T] {
+	v: T
+	constructor(v: T) { this.v = v }
+	get(): T { return this.v }
+}
+export interface Shape { area(): i32 }
+export class Sq implements Shape {
+	s = 2
+	area(): i32 { return this.s * this.s }
+}
+export function twice(x: i32): i32 { return 2 * x }`
+
+const unitMain = `import { Box, Shape, Sq, twice } from "./lib"
+let n = 1
+export function f(xs: i32[]): i32 {
+	const s: Shape = new Sq()
+	return twice(new Box[i32](xs.map(x => x + n).length).get()) + s.area()
+}`
+
+test "a unit reads back as written, of the module's code but of the signatures of what it names" {
+	const p = units(unitMain, unitLib)
+	const m = p.module("main.bob")
+	const u = writeUnit(p, m, 1)
+	assert readUnit(u, 2) == null
+	const [q, qm, target] = readUnit(u, 1)!
+	assert target == host
+	// but for docs, as a unit keeps none
+	const names = (p: Program, ds: i32[]) =>
+		ds.map(d => `${replace(showDecl(p, d), `/// ${p.strings[p.decls[d].doc]}\n`, "")}${p.decls[d].hash}`).join("")
+	for (const lists of [(p: Program, m: i32) => p.modules[m].decls, (p: Program, m: i32) => p.modules[m].copies]) {
+		assert names(q, lists(q, qm)) == names(p, lists(p, m))
+	}
+	assert q.module("other.bob") < 0
+	const f = q.find(qm, -1, "f")
+	assert q.decls[f].code()!.ops.length == p.decls[p.find(m, -1, "f")].code()!.ops.length
+	const twice = q.find(q.module("lib.bob"), -1, "twice")
+	assert twice >= 0 && q.decls[twice].code()!.ops.length == 0 && q.decls[twice].pos == 0
+}
+
+test "a unit is the same while its module and the signatures it names are" {
+	const unit = (main: string, lib: string, other: string) => {
+		const p = units(main, lib, other)
+		return writeUnit(p, p.module("main.bob"), 1)
+	}
+	const other = `export function h(): i32 { return 1 }`
+	const base = unit(unitMain, unitLib, other)
+	assert unit(unitMain, unitLib, `export function h(): i32 { return 2 + k() }
+function k(): i32 { return 3 }`) == base
+	assert unit(unitMain, replace(unitLib, "return 2 * x", "return x + x + 0"), other) == base
+	assert unit(unitMain, replace(unitLib, "twice(x: i32)", "twice(x: i32, y = 0)"), other) != base
+	assert unit(replace(unitMain, "x + n", "x - n"), unitLib, other) != base
+}

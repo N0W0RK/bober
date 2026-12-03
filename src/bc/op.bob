@@ -1,0 +1,359 @@
+//! Opcodes, each documented as pops → pushes; T is the type an immediate names, or that the operands have.
+//!
+//! ## Code
+//!
+//! A code is a function's, method's or test's body, or a variable's initializer: its locals, params first and `this`
+//! first in a method, then ops up to the End that closes it, which yields an initializer's value. Locals other than
+//! params start at their zero value ([Variables]); one of a type without one is stored before it is loaded. An op pops
+//! its operands, pushed in source order, and pushes its result; only ops that make a value with a layout name its type.
+//! A `Local`, `Global`, `Member`, `Field` or `Subscript` that yields a FixedArray names its place, which the
+//! `SetLocal`, `SetGlobal`, `SetMember`, `SetField` or `SetSubscript` consuming it writes in place.
+//!
+//! Control flow is WebAssembly's. `Block`, `Loop`, `If`, `Match`, `Each`, `Try` and `Default` open a block to its
+//! `End`; `Br n` leaves the n-th enclosing block, carrying its result if it has one, or restarts a `Loop`, or goes on
+//! to an `Each`'s next element. Nothing follows `Unreachable`, `Br`, `Return`, `Throw` or `Fail` before the next
+//! `Else`, `Catch`, `Finally` or `End`.
+//!
+//! A `Try` is its body, then a `Catch`, a `Finally` or both, in that order. A throw unwinds to the innermost `Try` of
+//! the fiber whose `Catch` handles the value, running the `Finally` of each `Try` it leaves on the way. A `Finally`
+//! runs once its `Try`'s body or handler is left: at the end, by a throw, or by a `Br` or `Return` out of it; at its
+//! `End` what left resumes, unless the finally itself throws, branches or returns, which replaces it. A trap runs no
+//! `Finally`.
+//!
+//! Operators take their type from their operands, of one type after any widening `Cast` for numbers. Integers wrap and
+//! take signedness from their type, floats are IEEE 754, and `~x` is `Xor` with all ones. A union holds its value with
+//! the type it was cast from, which `Is`, `Match`, `BrNull` and `Eq` test.
+//!
+//! There are no static ops: what is static ([Reflection]) is the checker's rule, not a form here. A static `if` or
+//! `switch` is an `If`, an unrolled `for` an `Each`, and a subscript of an object, class or tuple by a string the
+//! field it names. Mono makes them static by value: it knows what some
+//! `Readonly` locals hold, as lower makes each switch subject and `Each` local one, and keeps only the branch an `If`
+//! it knows takes, unrolls an `Each` over a tuple or a known array, and evaluates a call whose params holding Types get
+//! known args.
+
+/// Closes a block; the last one ends the code and returns.
+export const End: u8 = 0
+/// Traps.
+export const Unreachable: u8 = 1
+/// → T at End: opens a block; None for no result.
+export const Block: u8 = 2
+/// Opens a block that Br restarts.
+export const Loop: u8 = 3
+/// bool → T at End: runs to Else if true, else from it.
+export const If: u8 = 4
+/// Splits an If, or a Match's arms.
+export const Else: u8 = 5
+/// array, fixed array or tuple →: opens a block run per element, in order, the local holding it, a new variable
+/// each time, as by Fresh.
+export const Each: u8 = 6
+/// Opens a block of a body, a Catch and a Finally.
+export const Try: u8 = 7
+/// Handles a thrown value whose carried type fits T, stored in the local; None handles every value.
+export const Catch: u8 = 8
+/// Runs whenever the body or handler is left.
+export const Finally: u8 = 9
+/// v →: throws v, carrying its static type, or its tag if a union, and the function with the type args that shows it
+/// if nothing catches it, builtin/show's instance of that type.
+export const Throw: u8 = 10
+/// [T] →: branches out of the block at the depth.
+export const Br: u8 = 11
+/// bool →: branches if true.
+export const BrIf: u8 = 12
+/// T | null → T: branches carrying null if null, else unwraps.
+export const BrNull: u8 = 13
+/// Opens a block run only when the param was left out, whose result is stored in it ([Functions]).
+export const Default: u8 = 14
+/// T →: returns from the function.
+export const Return: u8 = 15
+/// args → T: calls a function with the type args; a method takes its receiver and its class's type args first.
+export const Call: u8 = 16
+/// obj, args → T: calls a method by name with that many args: of an interface or object by its tag, or of a type
+/// param, once instantiated.
+export const CallMethod: u8 = 17
+/// fn, args → T: calls a function value with that many args.
+export const CallRef: u8 = 18
+/// v →
+export const Drop: u8 = 19
+/// → T: loads.
+export const Local: u8 = 20
+/// T →: stores.
+export const SetLocal: u8 = 21
+/// → T: loads a Var, or a Function as a value, with the type args.
+export const Global: u8 = 22
+/// T →: stores a Var.
+export const SetGlobal: u8 = 23
+/// → bool
+export const False: u8 = 24
+/// → bool
+export const True: u8 = 25
+/// → T: an integer, wrapped to T, or converted if a float, as a param of one is.
+export const Int: u8 = 26
+/// → T: an f64, by its bits, rounded to T.
+export const Float: u8 = 27
+/// → string
+export const Str: u8 = 28
+/// → null
+export const Null: u8 = 29
+/// → Optional: a left-out argument.
+export const Missing: u8 = 30
+/// → Type: the type as a value, as typeof makes ([Reflection]).
+export const Type: u8 = 31
+/// obj → T: reads a class field; an embedded one as a reference into obj. Monomorphized, also binds a method.
+export const Member: u8 = 32
+/// obj, v →: writes a class field; an embedded one by copying v in.
+export const SetMember: u8 = 33
+/// obj → T: a field of an object, tuple ("0", "1", …) or Type ([Reflection]), or a length; a method bound.
+export const Field: u8 = 34
+/// obj, v →: writes it.
+export const SetField: u8 = 35
+/// arr, k → T: an element of an array or fixed array, or a string's code unit, trapping outside; with a string k, the
+/// member of an object, class, tuple or Type it names, converted to T, unless none, which its type shall fit as exact
+/// type U does, its errors included ([Reflection]).
+export const Subscript: u8 = 36
+/// arr, k, v →: writes it.
+export const SetSubscript: u8 = 37
+/// arr → arr: an array or tuple pattern's check: traps on fewer elements than the count ([Variables]).
+export const Unpack: u8 = 38
+/// elems → T: makes an array or tuple of that many; one at a listed index is an array spread into it.
+export const Array: u8 = 39
+/// values → T: makes an object of T's fields in order; one at a listed index is spread into it.
+export const Object: u8 = 40
+/// args → T: constructs a class instance, tuple or array ([new]), or makes a zero object.
+export const New: u8 = 41
+/// → fn: the function with the type args, capturing the listed locals by reference, which follow its params.
+export const Closure: u8 = 42
+/// v → T: every conversion and narrowing, a! included; traps as [Casts] says.
+export const Cast: u8 = 43
+/// v → bool: whether the type of a union's, object's or interface's tag fits T.
+export const Is: u8 = 44
+/// bool →: traps if false.
+export const Assert: u8 = 45
+/// bool → bool
+export const Not: u8 = 46
+/// a, b → bool: numbers by value, strings by code units, refs by identity, unions by tag, then value.
+export const Eq: u8 = 47
+/// a, b → bool: !Eq.
+export const Ne: u8 = 48
+/// a, b → bool: of numbers, or of strings by code units.
+export const Lt: u8 = 49
+export const Gt: u8 = 50
+export const Le: u8 = 51
+export const Ge: u8 = 52
+/// a, b → T: of numbers, or strings concatenated.
+export const Add: u8 = 53
+/// a, b → T: of numbers ([Binary operators]).
+export const Sub: u8 = 54
+export const Mul: u8 = 55
+/// a, b → T: an integer one traps on zero.
+export const Div: u8 = 56
+/// a, b → T: an integer one traps on zero; a float's is fmod.
+export const Rem: u8 = 57
+/// a, b → T: traps on a negative integer exponent.
+export const Pow: u8 = 58
+/// a, b → T: of integers or bools.
+export const And: u8 = 59
+export const Or: u8 = 60
+export const Xor: u8 = 61
+/// a, b → T: of integers, the count modulo the width.
+export const Shl: u8 = 62
+/// a, b → T: as Shl, arithmetic for signed types.
+export const Shr: u8 = 63
+/// a → T: of a number; a float's sign flips, zero's too.
+export const Neg: u8 = 64
+/// Starts a new variable in the local where declared; closures made before keep the old one ([Variables]).
+export const Fresh: u8 = 65
+/// a, b → bool: an Eq of strings that are each a literal, by identity, as equal ones are one ([Literal types]).
+export const Same: u8 = 66
+/// a, b, ... → string: the n strings concatenated, sized once; resolve fuses chained string Adds into it.
+export const Concat: u8 = 67
+/// msg →: traps, the assert failed, with msg saying how.
+export const Fail: u8 = 68
+/// v → v: v as value b of the c of the Array or Object of T right after them, where none is spread: a native build makes
+/// the literal first and stores each value as it is made, so the values after hold only it across their calls, not
+/// those before.
+export const Init: u8 = 69
+/// union →: opens a block of an arm per type, split by Else, and runs the first arm whose type the union's tag fits;
+/// that none fits is unreachable.
+export const Match: u8 = 70
+/// args → (() => T): starts the top-level function with the type args in a new isolate, returning a closure that waits
+/// for its result, rethrows what it threw, or throws a Trap if it trapped ([Deferred computation]).
+export const Spawn: u8 = 71
+/// → T: pushes constant pool entry a (Program.consts[a]).
+export const Const: u8 = 72
+
+export type Opcode = End | Unreachable | Block | Loop | If | Else | Each | Try | Catch | Finally | Throw | Br | BrIf
+	| BrNull | Default | Return | Call | CallMethod | CallRef | Drop | Local | SetLocal | Global | SetGlobal | False
+	| True | Int | Float | Str | Null | Missing | Type | Member | SetMember | Field | SetField | Subscript
+	| SetSubscript | Unpack | Array | Object | New | Closure | Cast | Is | Assert | Not | Eq | Ne | Lt | Gt | Le | Ge
+	| Add | Sub | Mul | Div | Rem | Pow | And | Or | Xor | Shl | Shr | Neg | Fresh | Same | Concat | Fail | Init | Match
+	| Spawn | Const
+
+/// The binary operators and their ops.
+export const operators: [string, Opcode][] = [
+	["+", Add],
+	["-", Sub],
+	["*", Mul],
+	["/", Div],
+	["%", Rem],
+	["**", Pow],
+	["&", And],
+	["|", Or],
+	["^", Xor],
+	["<<", Shl],
+	[">>", Shr],
+	["==", Eq],
+	["!=", Ne],
+	["<", Lt],
+	[">", Gt],
+	["<=", Le],
+	[">=", Ge]
+]
+
+/// What an immediate is: an id of a table of the Program or of the Code, or a number.
+export const TypeId: u8 = 0
+/// An interned list of types, 0 for none.
+export const TypeList: u8 = 1
+export const DeclId: u8 = 2
+export const StrId: u8 = 3
+/// An entry of the Program's ints: an Int's value, or a Float's bits.
+export const IntId: u8 = 4
+export const LocalId: u8 = 5
+/// A list of the Code of locals.
+export const LocalList: u8 = 6
+/// A count or a depth.
+export const Num: u8 = 7
+/// A list of the Code of counts or depths.
+export const NumList: u8 = 8
+/// An entry of the Program's consts.
+export const ConstId: u8 = 9
+
+export type Imm = TypeId | TypeList | DeclId | StrId | IntId | LocalId | LocalList | Num | NumList | ConstId
+
+/// What a mark of a code (Code.forms) says of its op as written, which only prints it back: a written `as`, of the
+/// mark's type as written.
+export const As: u8 = 1
+/// An Int written as a string of one character, as `"A" as u8`.
+export const Char: u8 = 2
+/// An Int written in radix 16, 8 or 2. A number keeps no more of how it is written: `1_000` and `1e3` print as `1000`
+/// and `1000.0`, and a Char's escapes are quoted's, `"\0"` printing as `"\x00"`.
+export const Hex: u8 = 3
+export const Octal: u8 = 4
+export const Binary: u8 = 5
+/// A New's, Is's, Catch's or Type's type as written, the mark's type: without the type args the checker inferred, or an
+/// alias's name; of a declaration's store, its annotation; of a Call or Global of a function written with type args,
+/// each, in order.
+export const Spelled: u8 = 6
+/// Of a declaration's store, that it is written without a value, its local's zero.
+export const Unset: u8 = 7
+/// Of an assignment's store, that it is written `x op= v`, or `x++` or `x--`; of an If, that it is `x ??= v`.
+export const Compound: u8 = 8
+export const Step: u8 = 9
+/// An Add of a template's pieces, the Str of one of no value, or the call of a piece's toString.
+export const Template: u8 = 10
+/// A Cast that is a written `x!`.
+export const NonNull: u8 = 11
+/// The SetLocal of a switch's subject; the last op of each of its case labels, a type's of the type as written.
+export const Switch: u8 = 12
+export const Case: u8 = 13
+/// The SetLocal of the temporary a destructuring takes its parts from, or of each element of the array literal it
+/// takes them from, of the type it is declared as, if any.
+export const Pattern: u8 = 14
+/// The SetLocal of a temporary that keeps the object or index of a compound assignment's place.
+export const Kept: u8 = 15
+/// The SetLocal of the temporary an object literal of a prop after a spread is made in, and the load of it made.
+export const Spread: u8 = 16
+/// A Block that is a block statement of its own, `{ … }`.
+export const Bare: u8 = 17
+
+/// Per opcode, its name and its immediates a, b and c, those left out 0.
+const table: [string, Imm[]][] = [
+	["End", []],
+	["Unreachable", []],
+	["Block", [TypeId]],
+	["Loop", []],
+	["If", [TypeId]],
+	["Else", []],
+	["Each", [LocalId]],
+	["Try", []],
+	["Catch", [TypeId, LocalId]],
+	["Finally", []],
+	["Throw", [DeclId, TypeList]],
+	["Br", [Num]],
+	["BrIf", [Num]],
+	["BrNull", [Num]],
+	["Default", [LocalId]],
+	["Return", []],
+	["Call", [DeclId, TypeList]],
+	["CallMethod", [StrId, Num]],
+	["CallRef", [Num]],
+	["Drop", []],
+	["Local", [LocalId]],
+	["SetLocal", [LocalId]],
+	["Global", [DeclId, TypeList]],
+	["SetGlobal", [DeclId, TypeList]],
+	["False", []],
+	["True", []],
+	["Int", [TypeId, IntId]],
+	["Float", [TypeId, IntId]],
+	["Str", [StrId]],
+	["Null", []],
+	["Missing", [TypeId]],
+	["Type", [TypeId]],
+	["Member", [DeclId]],
+	["SetMember", [DeclId]],
+	["Field", [StrId]],
+	["SetField", [StrId]],
+	["Subscript", [TypeId, TypeId]],
+	["SetSubscript", []],
+	["Unpack", [Num]],
+	["Array", [TypeId, Num, NumList]],
+	["Object", [TypeId, Num, NumList]],
+	["New", [TypeId]],
+	["Closure", [DeclId, TypeList, LocalList]],
+	["Cast", [TypeId]],
+	["Is", [TypeId]],
+	["Assert", []],
+	["Not", []],
+	["Eq", []],
+	["Ne", []],
+	["Lt", []],
+	["Gt", []],
+	["Le", []],
+	["Ge", []],
+	["Add", []],
+	["Sub", []],
+	["Mul", []],
+	["Div", []],
+	["Rem", []],
+	["Pow", []],
+	["And", []],
+	["Or", []],
+	["Xor", []],
+	["Shl", []],
+	["Shr", []],
+	["Neg", []],
+	["Fresh", [LocalId]],
+	["Same", []],
+	["Concat", [Num]],
+	["Fail", []],
+	["Init", [TypeId, Num, Num]],
+	["Match", [TypeList]],
+	["Spawn", [DeclId, TypeList]],
+	["Const", [ConstId]]
+]
+
+/// Each opcode's name and immediates.
+export const names = table.map(r => r[0])
+export const shape = table.map(r => r[1])
+/// The ops that open a block, that split one, and after which the rest of the block is unreachable.
+export const opens = flags([Block, Loop, If, Match, Each, Try, Default])
+export const splits = flags([Else, Catch, Finally])
+export const jumps = flags([Unreachable, Br, Return, Throw, Fail])
+
+function flags(os: Opcode[]): bool[] {
+	const f = new bool[](table.length)
+	for (const o of os) {
+		f[o] = true
+	}
+	return f
+}
