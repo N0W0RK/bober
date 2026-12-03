@@ -1,0 +1,1 @@
+mlkem-native 2.1.0 from https://github.com/pq-code-package/mlkem-native/releases/tag/v2.1.0: mlkem/ without the native backends and their assembly, mlkem_native_asm.S.

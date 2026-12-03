@@ -1,0 +1,1 @@
+mldsa-native 2.1.0 from https://github.com/pq-code-package/mldsa-native/releases/tag/v2.1.0: mldsa/ without the native backends and their assembly, mldsa_native_asm.S, and with ML-DSA-65 for MLD_CONFIG_PARAMETER_SET in mldsa_native_config.h.
