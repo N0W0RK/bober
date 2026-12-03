@@ -1,21 +1,46 @@
-import { lowerBound } from "../std/algo"
+//! The lexer: source text into tokens, a token at a time.
+//!
+//! # Lexical elements
+//!
+//! Source is UTF-8; a leading byte order mark is skipped. Tokens are formed by longest match. Whitespace is space,
+//! tab, CR and LF.
+//!
+//! Grammar notation: `{x}` zero or more, `[x]` optional, `"x"` a token; the lexical rules of
+//! [Operators and punctuators], [Literals] and [Comments] are regular expressions.
+
+import { lowerBound, startsWith } from "../std/algo"
+import { min } from "../std/math"
 import * from "../std/ascii"
 
+/// ## Identifiers and keywords
+///
+/// ```grammar
+/// Ident = [A-Za-z_$] [A-Za-z0-9_$]*
+/// ```
+///
+/// The keywords are reserved, except as a Key and right after `.` or `?.`, where they are names: `Reserved`'s. These
+/// are keywords only where the grammar expects them, and names everywhere else: `as` right after an expression on the
+/// same line, a modifier before a member's key, `test` starting a statement (so a local `test` cannot start one):
+/// `Contextual`'s.
 export type Keyword = Reserved | Contextual
 
 /// A keyword everywhere but as a key and after . or ?.
 type Reserved = "assert" | "async" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue" | "default"
-	| "else" | "export" | "false" | "finally" | "for" | "function" | "if" | "import" | "instanceof" | "interface" | "let"
-	| "new" | "null" | "return" | "spawn" | "switch" | "test" | "this" | "throw" | "true" | "try" | "type" | "typeof"
+	| "else" | "export" | "false" | "finally" | "for" | "function" | "if" | "import" | "instanceof" | "interface"
+	| "let" | "new" | "null" | "return" | "spawn" | "switch" | "this" | "throw" | "true" | "try" | "type" | "typeof"
 	| "while"
 
 /// A keyword only where the parser asks for it; an ident elsewhere.
-export type Contextual = "as" | "extends" | "from" | "implements" | "of" | "private" | "readonly" | "static" | "throws"
+export type Contextual = "as" | "extends" | "from" | "implements" | "of" | "private" | "readonly" | "static" | "test"
+	| "throws"
 
-export type Operator = "(" | ")" | "[" | "]" | "{" | "}" | "," | "." | "..." | ";" | ":" | "?." | "??" | "=>" | "=" | "@"
-	| "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "??=" | "==" | "!=" | "<" | ">"
-	| "<=" | ">=" | "+" | "-" | "*" | "/" | "%" | "**" | "++" | "--" | "<<" | ">>" | "&" | "|" | "^" | "~" | "!" | "&&"
-	| "||"
+/// ## Operators and punctuators
+///
+/// They are `Operator`'s members.
+export type Operator = "(" | ")" | "[" | "]" | "{" | "}" | "," | "." | "..." | ";" | ":" | "?." | "??" | "=>" | "="
+	| "@" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "??=" | "==" | "!=" | "<"
+	| ">" | "<=" | ">=" | "+" | "-" | "*" | "/" | "%" | "**" | "++" | "--" | "<<" | ">>" | "&" | "|" | "^" | "~" | "!"
+	| "&&" | "||"
 
 /// A keyword or operator is its own text.
 export type Kind = Keyword | Operator | "ident" | "int" | "float" | "string" | "template" | "templateHead"
@@ -63,52 +88,76 @@ export class SyntaxError {
 		this.loc = { ...loc }
 		this.msg = msg
 	}
+
+	toString(): string { return `${this.loc.pos}: ${this.msg}` }
 }
+
+/// The length of src's leading byte order mark, 0 if none.
+export function bom(src: string): i32 { return if (startsWith(src, "\xEF\xBB\xBF")) 3 else 0 }
 
 export class Lexer {
 	private src = ""
 	private pos: i32 = 0
-	private tok: Tok
+	/// The token ahead, scanned when first needed.
+	private tok: Tok | null = null
 	private lines: i32[] = []
 	/// The last token taken other than a comment.
 	private last: Kind = ";"
 
 	constructor(src: string) {
 		this.src = src
-		this.tok = this.scan()
+		this.pos = bom(src)
 	}
 
 	/// The token ahead, retagged as keyword `want` if it spells that contextual keyword.
-	peek(want: Kind = "ident"): Tok {
-		this.is(this.tok, want)
-		return this.tok
+	peek(want: Kind = "ident"): Tok throws SyntaxError {
+		const t = this.tok ?? this.scan()
+		this.tok = t
+		this.is(t, want)
+		return t
 	}
 
 	/// Whether t is of kind `want`, retagging t first if it spells that contextual keyword.
 	is(t: Tok, want: Kind): bool {
-		if (t.kind == "ident" && this.text(t) == want && contextual(want)) {
+		if (t.kind == "ident" && want instanceof Contextual && this.text(t) == want) {
 			t.kind = want
 		}
 		return t.kind == want
 	}
 
-	next(): Tok {
-		const t = this.tok
+	next(): Tok throws SyntaxError {
+		const t = this.peek()
 		if (t.kind != "comment") {
 			this.last = t.kind
 		}
-		this.tok = this.scan()
+		this.tok = null
 		return t
 	}
 
 	/// Takes a } ahead as where a template's text resumes after ${.
-	resume(): Tok {
-		if (this.tok.kind == "}") {
-			const start = this.tok.loc.pos
-			this.pos = start
-			this.tok = new Tok(this.template("templateMid", "templateTail"), Loc.at(start, this.pos - start))
+	resume(): Tok throws SyntaxError {
+		const t = this.peek()
+		if (t.kind == "}") {
+			this.pos = t.loc.pos
+			this.tok = new Tok(this.template("templateMid", "templateTail"), Loc.at(t.loc.pos, this.pos - t.loc.pos))
 		}
 		return this.next()
+	}
+
+	/// Lexes on from i, a line's end or the source's, as a parser recovering from a syntax error does.
+	seek(i: i32) {
+		while (this.lines.length > 0 && this.lines[this.lines.length - 1] >= i) {
+			this.lines.pop()
+		}
+		while (this.pos < i) {
+			if (this.src[this.pos] == lf) {
+				this.newline()
+			}
+			this.pos++
+		}
+		this.pos = i
+		this.tok = null
+		this.last = ";"
 	}
 
 	text(t: Tok): string { return this.src.slice(t.loc.pos, t.loc.end()) }
@@ -139,6 +188,25 @@ export class Lexer {
 		}
 	}
 
+	/// ## Literals
+	///
+	/// ```grammar
+	/// Int    = "0" | [1-9] [0-9_]* | "0x" [0-9a-fA-F_]+ | "0o" [0-7_]+ | "0b" [01_]+
+	/// Float  = [0-9] [0-9_]* ("." [0-9] [0-9_]*) [Exp] | [0-9] [0-9_]* Exp
+	/// Exp    = [eE] [+-]? [0-9]+
+	/// String = '"' { char | Escape } '"' | "'" { char | Escape } "'"
+	/// Escape = \n \r \t \0 \\ \' \" \` \$ | \x HH | \u{ H..H }
+	/// ```
+	///
+	/// `_` appears only between digits. A decimal Int has no leading zero, and a `.` is surrounded by digits. A String
+	/// fits on one line. `\u{}` takes one to six hex digits up to 10FFFF.
+	///
+	/// ```
+	/// 1_000  0xF_F  0o17  0b1010  1e3  2.5E-1  1_0.2_5     // valid
+	/// 01  0x_1  1e  1.e3  .5  1..2  "\q"                   // invalid
+	/// 'a' == "a"
+	/// "\x41\u{42}" == "AB"
+	/// ```
 	private token(): Tok {
 		const start = this.pos
 		const cur = this.at(0)
@@ -160,8 +228,7 @@ export class Lexer {
 			this.pos++
 		}
 		const s = this.src.slice(start, this.pos)
-		const k = keyword(s)
-		return if (k == null || contextual(k) || this.last == "." || this.last == "?.") "ident" else k
+		return if (s instanceof Reserved && this.last != "." && this.last != "?.") s else "ident"
 	}
 
 	private number(): Kind {
@@ -207,9 +274,22 @@ export class Lexer {
 		return kind
 	}
 
+	/// ## Comments
+	///
+	/// ```grammar
+	/// //  comment, to the end of the line
+	/// /// doc comment: documents the next item, or, ending a line, the last item ending on it
+	/// //! module doc: documents the file, allowed only before the first token
+	/// ```
+	///
+	/// A doc comment shall document a File, Test, Function, Class, Interface, Var, TypeAlias, Param or Prop. Its lines
+	/// are Markdown; a heading starts a section of this spec (src/doc.bob).
 	private comment(): Kind {
 		while (this.at(0) != lf && this.at(0) != 0) {
 			this.pos++
+		}
+		if (this.at(-1) == cr) {
+			this.pos-- // of a line ending \r\n
 		}
 		return "comment"
 	}
@@ -243,6 +323,19 @@ export class Lexer {
 	}
 
 	/// Skips template text after ` or }, through ${ (returning more) or ` (returning done).
+	///
+	/// ## Template literals
+	///
+	/// ```grammar
+	/// Template = "`" { char | Escape | "${" Expr "}" } "`"
+	/// ```
+	///
+	/// A template is a string whose `${}` parts are converted as in [String conversion], also as a test name. Templates
+	/// nest.
+	///
+	/// ```
+	/// `a${b}c`   `${`<${b}>`}`   `${"}"}` == "}"   `\${x}` == "${x}"
+	/// ```
 	private template(more: Kind, done: Kind): Kind {
 		this.pos++
 		while (true) {
@@ -292,13 +385,18 @@ export class Lexer {
 		}
 	}
 
+	/// The longest operator ahead.
 	private punct(): Kind {
-		const op = operator([this.at(0), this.at(1), this.at(2)])
-		if (op == null) {
-			throw this.error("unexpected character")
+		let n = min(3, this.src.length - this.pos)
+		while (n > 0) {
+			const op = this.src.slice(this.pos, this.pos + n)
+			if (op instanceof Operator) {
+				this.pos += n
+				return op
+			}
+			n--
 		}
-		this.pos += op.length
-		return op
+		throw this.error("unexpected character")
 	}
 
 	private at(i: i32): u8 {
@@ -307,58 +405,10 @@ export class Lexer {
 	}
 
 	private newline() { this.lines.push(this.pos) }
-	private error(msg: string): SyntaxError { return new SyntaxError(Loc.at(this.pos, 1), msg) }
-}
 
-export function keyword(s: string): Keyword | null {
-	for (const k of Keyword.members) {
-		if (s == k.value) {
-			return k.value
-		}
-	}
-	return null
-}
-
-function contextual(s: string): bool {
-	for (const k of Contextual.members) {
-		if (s == k.value) {
-			return true
-		}
-	}
-	return false
-}
-
-/// The longest operator that ahead starts with.
-function operator(ahead: u8[3]): Operator | null {
-	let op: Operator | null = null
-	for (const o of Operator.members) {
-		const s = o.value
-		let i = 0
-		while (i < s.length && s[i] == ahead[i]) {
-			i++
-		}
-		if (i == s.length && s.length > (op?.length ?? 0)) {
-			op = s
-		}
-	}
-	return op
-}
-
-/// The binding level of a binary operator, or 0.
-export function prec(k: string): i32 {
-	return switch (k) {
-		case "??": 1
-		case "||": 2
-		case "&&": 3
-		case "==", "!=", "<", ">", "<=", ">=", "instanceof": 4
-		case "|": 5
-		case "^": 6
-		case "&": 7
-		case "<<", ">>": 8
-		case "+", "-": 9
-		case "*", "/", "%": 10
-		case "**": 11
-		default: 0
+	/// An error at the byte the lexer is at, none at the end of the source.
+	private error(msg: string): SyntaxError {
+		return new SyntaxError(Loc.at(this.pos, min(1, this.src.length - this.pos)), msg)
 	}
 }
 
@@ -376,4 +426,4 @@ function isEscape(c: u8): bool {
 	}
 }
 
-function isIdentChar(c: u8): bool { return isAlphanumeric(c) || c == underscore || c == dollar }
+export function isIdentChar(c: u8): bool { return isAlphanumeric(c) || c == underscore || c == dollar }
