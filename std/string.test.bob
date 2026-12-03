@@ -1,5 +1,6 @@
-import { ParseError, codePoint, formatInt, lastCodePoint, parseInt, quoted, replace, scanInt, split, strip, trim,
-	unquoted, utf8 } from "./string"
+import { codePoint, formatInt, lastCodePoint, parseInt, quoted, replace, scanInt, split, strip, trim, unquoted,
+	utf8 } from "./string"
+import { ParseError } from "./types"
 
 test "split" {
 	assert split("a,b,,c", ",") == ["a", "b", "", "c"] && split("", ",") == [""]

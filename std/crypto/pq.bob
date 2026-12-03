@@ -1,0 +1,88 @@
+//! Post-quantum signatures with ML-DSA-65 (FIPS 204) and key encapsulation with ML-KEM-768 (FIPS 203), by mldsa-native
+//! and mlkem-native. A private key is its seed, as FIPS 203 and 204 allow: 32 bytes for ML-DSA, 64 for ML-KEM, as from
+//! random.bytes. An ML-DSA public key has 1952 bytes and a signature 3309; an ML-KEM public key 1184 and a ciphertext
+//! 1088.
+
+import { CryptoError, sized } from "./error"
+import * as random from "./random"
+import { crypto_wipe } from "../../vendor/monocypher/monocypher.h" @Deterministic
+import { MLDSA65_BYTES, MLDSA65_PUBLICKEYBYTES, MLDSA65_SECRETKEYBYTES, PQCP_MLDSA_NATIVE_MLDSA65_keypair_internal,
+	PQCP_MLDSA_NATIVE_MLDSA65_signature_internal,
+	PQCP_MLDSA_NATIVE_MLDSA65_verify } from "../../vendor/mldsa-native/mldsa_native.h" @Deterministic
+import { MLKEM768_CIPHERTEXTBYTES, MLKEM768_PUBLICKEYBYTES, MLKEM768_SECRETKEYBYTES, PQCP_MLKEM_NATIVE_MLKEM768_dec,
+	PQCP_MLKEM_NATIVE_MLKEM768_enc_derand,
+	PQCP_MLKEM_NATIVE_MLKEM768_keypair_derand } from "../../vendor/mlkem-native/mlkem_native.h" @Deterministic
+
+export function mldsaPublicKey(seed: string): string throws CryptoError {
+	const pub = new u8[](MLDSA65_PUBLICKEYBYTES)
+	wipe(mldsaSecret(seed, pub))
+	return String.fromBytes(pub)
+}
+
+/// The signature of msg by the key of seed for context, of at most 255 bytes, hedged by random bytes, as ML-DSA.Sign.
+export function mldsaSign(seed: string, msg: string, context = ""): string throws CryptoError | IoError {
+	if (context.length > 255) {
+		throw new CryptoError("context has over 255 bytes")
+	}
+	const secret = mldsaSecret(seed, new u8[](MLDSA65_PUBLICKEYBYTES))
+	const sig = new u8[](MLDSA65_BYTES)
+	const pre = "\0" + chr(context.length as u8) + context
+	PQCP_MLDSA_NATIVE_MLDSA65_signature_internal(sig, msg, msg.length as u64, pre, pre.length as u64, random.bytes(32),
+		secret, 0)
+	wipe(secret)
+	return String.fromBytes(sig)
+}
+
+/// Whether sig is msg's for context by the key whose public key is pub.
+export function mldsaVerify(pub: string, msg: string, sig: string, context = ""): bool throws CryptoError {
+	sized(pub, MLDSA65_PUBLICKEYBYTES, "public key")
+	return sig.length == MLDSA65_BYTES
+		&& PQCP_MLDSA_NATIVE_MLDSA65_verify(sig, msg, msg.length as u64, context, context.length as u64, pub) == 0
+}
+
+/// The encapsulation key of seed.
+export function mlkemPublicKey(seed: string): string throws CryptoError {
+	const pub = new u8[](MLKEM768_PUBLICKEYBYTES)
+	wipe(mlkemSecret(seed, pub))
+	return String.fromBytes(pub)
+}
+
+/// A ciphertext for the holder of pub, an encapsulation key, and the 32 bytes it shares with them, for a KDF to make
+/// keys of; throws for a pub with coefficients out of range.
+export function mlkemEncapsulate(pub: string): [string, string] throws CryptoError | IoError {
+	sized(pub, MLKEM768_PUBLICKEYBYTES, "public key")
+	const ct = new u8[](MLKEM768_CIPHERTEXTBYTES)
+	const shared = new u8[](32)
+	if (PQCP_MLKEM_NATIVE_MLKEM768_enc_derand(ct, shared, pub, random.bytes(32)) != 0) {
+		throw new CryptoError("public key is not ML-KEM-768's")
+	}
+	return [String.fromBytes(ct), String.fromBytes(shared)]
+}
+
+/// The 32 bytes the ciphertext ct for seed's key shares; for a ct forged or broken, bytes no one else can derive.
+export function mlkemDecapsulate(seed: string, ct: string): string throws CryptoError {
+	sized(ct, MLKEM768_CIPHERTEXTBYTES, "ciphertext")
+	const secret = mlkemSecret(seed, new u8[](MLKEM768_PUBLICKEYBYTES))
+	const shared = new u8[](32)
+	PQCP_MLKEM_NATIVE_MLKEM768_dec(shared, ct, secret)
+	wipe(secret)
+	return String.fromBytes(shared)
+}
+
+/// The secret key of seed, its public key written to pub. No call here into mldsa-native or mlkem-native fails, as
+/// std/bober.pkg configures them.
+function mldsaSecret(seed: string, pub: u8[]): u8[] throws CryptoError {
+	sized(seed, 32, "seed")
+	const secret = new u8[](MLDSA65_SECRETKEYBYTES)
+	PQCP_MLDSA_NATIVE_MLDSA65_keypair_internal(pub, secret, seed)
+	return secret
+}
+
+function mlkemSecret(seed: string, pub: u8[]): u8[] throws CryptoError {
+	sized(seed, 64, "seed")
+	const secret = new u8[](MLKEM768_SECRETKEYBYTES)
+	PQCP_MLKEM_NATIVE_MLKEM768_keypair_derand(pub, secret, seed)
+	return secret
+}
+
+function wipe(secret: u8[]) { crypto_wipe(secret, secret.length as u64) }

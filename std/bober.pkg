@@ -1,0 +1,35 @@
+{
+	"name": "@bober-lang/std",
+	"c": {
+		"tls": { "src": "tls", "include": ["."] },
+		"monocypher": {
+			"src": "../vendor/monocypher",
+			"sources": ["*.c"],
+			"include": ["."]
+		},
+		"mbedtls": {
+			"src": "../vendor/mbedtls",
+			"sources": ["library/*.c", "tf-psa-crypto/core/*.c", "tf-psa-crypto/drivers/builtin/src/*.c",
+				"tf-psa-crypto/drivers/pqcp/src/*.c", "tf-psa-crypto/platform/*.c", "tf-psa-crypto/utilities/*.c",
+				"tf-psa-crypto/extras/*.c"],
+			"exclude": ["library/net_sockets.c"],
+			"include": ["include", "tf-psa-crypto/include", "tf-psa-crypto/drivers/builtin/include"],
+			"private": ["library", "tf-psa-crypto/core", "tf-psa-crypto/dispatch", "tf-psa-crypto/drivers/builtin/src",
+				"tf-psa-crypto/drivers/pqcp/include", "tf-psa-crypto/platform", "tf-psa-crypto/utilities",
+				"tf-psa-crypto/extras"]
+		},
+		"mlkem": {
+			"src": "../vendor/mlkem-native",
+			"sources": ["mlkem_native.c"],
+			"include": ["."],
+			"defines": { "MLK_CONFIG_NO_RANDOMIZED_API": "", "MLK_CONFIG_INTERNAL_API_QUALIFIER": "static" }
+		},
+		"mldsa": {
+			"src": "../vendor/mldsa-native",
+			"sources": ["mldsa_native.c"],
+			"include": ["."],
+			"defines": { "MLD_CONFIG_NO_RANDOMIZED_API": "", "MLD_CONFIG_INTERNAL_API_QUALIFIER": "static" }
+		},
+		"sqlite": { "src": "../vendor/sqlite", "sources": ["sqlite3.c"], "include": ["."] }
+	}
+}

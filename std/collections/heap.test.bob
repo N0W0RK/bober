@@ -1,0 +1,119 @@
+import { sort } from "../algo"
+import { Version } from "../semver"
+import * as heap from "./heap"
+import { Heap, Max } from "./heap"
+
+/// The items of h as pop takes them.
+function drain[T, O extends heap.Order[T]](h: Heap[T, O]): T[] {
+	const out: T[] = []
+	while (h.items.length > 0) {
+		out.push(h.pop()!)
+	}
+	return out
+}
+
+test "min and max" {
+	assert drain(new Heap[i64]([5, 1, 4, 1, 3])) == [1, 1, 3, 4, 5]
+	assert drain(new Heap[i64, Max[i64]]([5, 1, 4, 1, 3])) == [5, 4, 3, 1, 1]
+	const h = new Heap[string]()
+	assert h.peek() == null
+	assert h.pop() == null
+	h.push("b")
+	h.push("c")
+	h.push("a")
+	assert h.peek() == "a"
+	assert drain(h) == ["a", "b", "c"]
+}
+
+test "pops in sorted order" {
+	let seed: u64 = 1
+	const h = new Heap[i32]()
+	const xs: i32[] = []
+	for (const i of 0 ... 999) {
+		seed = seed * 6364136223846793005 + 1442695040888963407
+		const x = ((seed >> 40) % 100) as i32
+		h.push(x)
+		xs.push(x)
+	}
+	const built = new Heap[i32]([...xs])
+	sort(xs)
+	assert drain(h) == xs
+	assert drain(built) == xs
+}
+
+class Task { name = "" }
+
+/// Pairs by their first element only, so that the task needs no order.
+class First {
+	static before(a: [i64, Task], b: [i64, Task]): bool { return a[0] < b[0] }
+	static moved(x: [i64, Task], i: i32) {}
+}
+
+test "a class by compare, a tuple by an order of its own" {
+	const h = new Heap[[i64, Task], First]()
+	for (const p of [2, 3, 1]) {
+		h.push([p, new Task()])
+	}
+	assert h.pop()![0] == 1
+	const versions = new Heap[Version]([Version.parse("1.10.0"), Version.parse("1.2.0"), Version.parse("1.9.1")])
+	assert versions.pop()!.minor == 2
+	assert versions.pop()!.minor == 9
+}
+
+class Timer {
+	deadline: i64 = 0
+	at = -1
+
+	constructor(deadline: i64) { this.deadline = deadline }
+}
+
+/// Timers soonest first, each knowing where it sits.
+class Soonest {
+	static before(a: Timer, b: Timer): bool { return a.deadline < b.deadline }
+	static moved(t: Timer, i: i32) { t.at = i }
+}
+
+/// Whether every timer of h sits where it says.
+function placed(h: Heap[Timer, Soonest]): bool {
+	for (const i of 0 ... h.items.length - 1) {
+		if (h.items[i].at != i) {
+			return false
+		}
+	}
+	return true
+}
+
+test "intrusive: fix and remove by the position the item keeps" {
+	const ts = [new Timer(30), new Timer(10), new Timer(20), new Timer(40)]
+	const h = new Heap[Timer, Soonest]([...ts])
+	assert placed(h)
+	ts[3].deadline = 5
+	h.fix(ts[3].at)
+	assert h.peek() == ts[3] && placed(h)
+	h.remove(ts[1].at)
+	assert ts[1].at == -1 && placed(h)
+	assert h.pop() == ts[3]
+	assert ts[3].at == -1 && placed(h)
+	const last = h.items[h.items.length - 1]
+	h.remove(last.at)
+	assert last.at == -1 && h.items.length == 1 && placed(h)
+	assert h.pop()!.deadline == 20
+	assert h.pop() == null
+}
+
+test "remove moves the last item up" {
+	const h = new Heap[Timer, Soonest]([1, 10, 2, 11, 12, 3, 4].map(d => new Timer(d)))
+	h.remove(4)
+	assert h.items[1].deadline == 4 && placed(h)
+}
+
+test "the operations on an array of one's own" {
+	const xs: i64[] = [5, 1, 4]
+	heap.heapify(xs)
+	heap.push(xs, 2)
+	assert heap.pop(xs) == 1
+	assert heap.pop(xs) == 2
+	const ys: i64[] = [5, 1, 4]
+	heap.heapify[i64, Max[i64]](ys)
+	assert heap.pop[i64, Max[i64]](ys) == 5
+}

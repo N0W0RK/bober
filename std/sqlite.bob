@@ -1,0 +1,127 @@
+//! SQLite databases: statements run one at a time, their parameters bound, never spliced in, and their rows read at
+//! once. A call blocks its isolate, the other fibers too, while SQLite reads or writes the file or waits for a lock.
+
+import { fromCString } from "./c"
+import { trim } from "./string"
+import { SQLITE_DONE, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_TRANSIENT,
+	sqlite3_bind_double, sqlite3_bind_int64, sqlite3_bind_null, sqlite3_bind_text, sqlite3_busy_timeout,
+	sqlite3_changes64, sqlite3_close, sqlite3_column_blob, sqlite3_column_bytes, sqlite3_column_count,
+	sqlite3_column_double, sqlite3_column_int64, sqlite3_column_type, sqlite3_errmsg, sqlite3_finalize, sqlite3_open,
+	sqlite3_prepare_v2, sqlite3_sql, sqlite3_step } from "../vendor/sqlite/sqlite3.h"
+
+/// A column's or a parameter's value. TEXT and BLOB are strings of their bytes; a string is bound as TEXT.
+export type Value = string | i64 | f64 | null
+
+/// What a failed call throws: SQLite's message.
+export class SqliteError {
+	what: string
+
+	constructor(what: string) { this.what = what }
+
+	toString(): string { return this.what }
+}
+
+/// The database of the file at path, made if missing, or a new one in memory of ":memory:". Its statements wait up to
+/// five seconds for another connection's lock.
+export function open(path: string): Database throws SqliteError { return new Database(path) }
+
+/// A connection to a database.
+export class Database {
+	private db: u64
+
+	/// Of the database of the file at path, as open.
+	constructor(path: string) throws SqliteError {
+		const p = new u64[](1)
+		const rc = sqlite3_open(path, p)
+		this.db = p[0]
+		if (rc != SQLITE_OK) {
+			const e = this.error()
+			this.close()
+			throw e
+		}
+		sqlite3_busy_timeout(this.db, 5000)
+	}
+
+	/// Runs the statement sql with params bound to its parameters in order; how many rows it changed, if an INSERT,
+	/// UPDATE or DELETE, else the last one's count.
+	exec(sql: string, params: Value[] = []): i64 throws SqliteError {
+		this.run(sql, params, null)
+		return sqlite3_changes64(this.db)
+	}
+
+	/// The rows of the statement sql with params bound, each its columns' values.
+	query(sql: string, params: Value[] = []): Value[][] throws SqliteError {
+		const rows: Value[][] = []
+		this.run(sql, params, rows)
+		return rows
+	}
+
+	/// Closes the connection; nothing once closed.
+	close() {
+		sqlite3_close(this.db)
+		this.db = 0
+	}
+
+	/// Runs sql's one statement with params bound, pushing its rows to rows if given.
+	private run(sql: string, params: Value[], rows: Value[][] | null) throws SqliteError {
+		if (this.db == 0) {
+			throw new SqliteError("closed")
+		}
+		const p = new u64[](1)
+		this.check(sqlite3_prepare_v2(this.db, sql, sql.length, p, 0))
+		const s = p[0]
+		try {
+			if (s != 0 && trim(sql.slice(fromCString(sqlite3_sql(s)).length, sql.length)) != "") {
+				throw new SqliteError("more than one statement")
+			}
+			for (const i of 0 ... params.length - 1) {
+				const v = params[i]
+				this.check(if (v == null) sqlite3_bind_null(s, i + 1)
+					else if (v instanceof string) sqlite3_bind_text(s, i + 1, v, v.length, SQLITE_TRANSIENT)
+					else if (v instanceof i64) sqlite3_bind_int64(s, i + 1, v)
+					else sqlite3_bind_double(s, i + 1, v))
+			}
+			let rc = if (s == 0) SQLITE_DONE else sqlite3_step(s)
+			while (rc == SQLITE_ROW) {
+				if (rows != null) {
+					const row: Value[] = []
+					for (const i of 0 ... sqlite3_column_count(s) - 1) {
+						row.push(column(s, i))
+					}
+					rows.push(row)
+				}
+				rc = sqlite3_step(s)
+			}
+			if (rc != SQLITE_DONE) {
+				throw this.error()
+			}
+		} finally {
+			sqlite3_finalize(s)
+		}
+	}
+
+	/// Throws this.error() unless rc, what a call returned, is SQLITE_OK.
+	private check(rc: i32) throws SqliteError {
+		if (rc != SQLITE_OK) {
+			throw this.error()
+		}
+	}
+
+	/// The error of the connection's last call, which failed.
+	private error(): SqliteError {
+		return new SqliteError(fromCString(sqlite3_errmsg(this.db)))
+	}
+}
+
+/// The value of the column i of s's row.
+function column(s: u64, i: i32): Value {
+	const t = sqlite3_column_type(s, i)
+	if (t == SQLITE_INTEGER) {
+		return sqlite3_column_int64(s, i)
+	} else if (t == SQLITE_FLOAT) {
+		return sqlite3_column_double(s, i)
+	} else if (t == SQLITE_NULL) {
+		return null
+	}
+	return String.fromBytes(sqlite3_column_blob(s, i), sqlite3_column_bytes(s, i) as u64)
+}

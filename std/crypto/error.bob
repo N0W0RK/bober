@@ -1,0 +1,16 @@
+//! What std/crypto throws for bytes of a wrong size, which C would read past, and for arguments it rejects.
+
+export class CryptoError {
+	what: string
+
+	constructor(what: string) { this.what = what }
+
+	toString(): string { return this.what }
+}
+
+/// Throws unless s, the argument what, has n bytes.
+export function sized(s: string, n: i32, what: string) throws CryptoError {
+	if (s.length != n) {
+		throw new CryptoError(`${what} has ${s.length} bytes, not ${n}`)
+	}
+}

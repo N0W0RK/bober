@@ -1,0 +1,5 @@
+//! Bytes for keys and nonces, from the system's CSPRNG; in tests the same ones in each test.
+
+import { entropy } from "../../builtin/sys"
+
+export function bytes(n: i32): string throws IoError { return entropy(n) }
