@@ -5,10 +5,13 @@
 #include <string.h>
 #include "ast.h"
 #define YYLTYPE int
+#define YYSTACK_USE_ALLOCA 1  // where the collector sees the nodes on it
 #define YYLLOC_DEFAULT(C, R, N) ((C) = (N) ? YYRHSLOC(R, 1) : YYRHSLOC(R, 0))
 %}
 
 %define parse.error detailed
+/* The throws after a nested arrow function type, as in () => () => T throws E, is the inner one's. */
+%expect 1
 %locations
 %union { Node *n; Sym *s; int i; }
 
@@ -130,7 +133,7 @@ static void hoist(int i) {
   }
 }
 
-/// Opens the frame of n, a function or a loop, whose iterations each have their own (5.1).
+/// Opens the frame of n, a function or a loop, whose iterations each have their own ([for]).
 static Node *scope(Node *n) {
   if (nctx == sizeof ctx / sizeof *ctx) yyerror("functions nested too deeply");
   ctx[nctx].fn = n, ctx[nctx++].nbinds = nbinds;
@@ -358,7 +361,7 @@ fndecl: FUNCTION IDENT { $<n>$ = open(N_FN, $2, @1); } tparams '(' params ')' op
 
 arrow: IDENT ARROW { Node *fn = open(N_FN, 0, @1); $<n>$ = push(fn, node(N_PARAM, @1, 0, 0, pid($1, @1))); } body {
     $$ = close($<n>3, 0, 0, $4); }
-  | LPA { $<n>$ = open(N_FN, 0, @1); } params ')' ARROW body { $$ = close($<n>2, $3, 0, $6); }
+  | LPA { $<n>$ = open(N_FN, 0, @1); } params ')' ARROW body throws { $$ = close($<n>2, $3, 0, $6); }
   ;
 
 body: LBLOCK { hoist(@1 + 1); } stmts '}' { $$ = $3; } | expr ;
@@ -367,7 +370,7 @@ classdecl: CLASS IDENT { $<n>$ = open(N_CLASS, $2, @1); } tparams supers tags '{
     $$ = close($<n>3, $8, 0, 0); $$->d = $6; }
   ;
 
-/// Tags (spec 5.3) are types for reflection, kept in a class's or field's d.
+/// Tags ([Classes and interfaces]) are types for reflection, kept in a class's or field's d.
 tags: %empty { $$ = 0; } | tags '@' expr { $$ = push($1 ? $1 : mk(N_ARRAY, @2), $3); } ;
 
 props: %empty { $$ = mk(N_OBJECT, @$); }
