@@ -1,5 +1,5 @@
 import { CError, File, Kind, Lexer, Tok } from "./lex"
-import { Double, Float, Int, Long, Type, UInt, ULong } from "./type"
+import { Double, Float, Int, Long, LongDouble, Type, UInt, ULong } from "./type"
 
 /// All the tokens of f, through its "eof".
 function lex(f: File): Tok[] {
@@ -33,15 +33,34 @@ test "pp-numbers" {
 }
 
 test "integers take the first type their value fits" {
-	assert values("42 0x7fffffff 0xffffffff 4294967295 10u 10UL 0x1fLL 0xffffffffffffffff 017 0b101 0")
-		== [[Int, 42, 0.0], [Int, 2147483647, 0.0], [UInt, 4294967295, 0.0], [Long, 4294967295, 0.0], [UInt, 10, 0.0],
-		[ULong, 10, 0.0], [Long, 31, 0.0], [ULong, -1, 0.0], [Int, 15, 0.0], [Int, 5, 0.0], [Int, 0, 0.0]]
+	assert values("42 0x7fffffff 0xffffffff 4294967295 10u 10UL 0x1fLL 0xffffffffffffffff 017 0b101 0") == [
+		[Int, 42, 0.0],
+		[Int, 2147483647, 0.0],
+		[UInt, 4294967295, 0.0],
+		[Long, 4294967295, 0.0],
+		[UInt, 10, 0.0],
+		[ULong, 10, 0.0],
+		[Long, 31, 0.0],
+		[ULong, -1, 0.0],
+		[Int, 15, 0.0],
+		[Int, 5, 0.0],
+		[Int, 0, 0.0]
+	]
 }
 
 test "floats" {
-	assert values("1.5 1.5f 1e20 0x1p-3 .5L 0.1f 0x.8p1 0x1.8p+1f 1. 1.e2")
-		== [[Double, 0, 1.5], [Float, 0, 1.5], [Double, 0, 1e20], [Double, 0, 0.125], [Double, 0, 0.5], [Float, 0, 0.1],
-		[Double, 0, 1.0], [Float, 0, 3.0], [Double, 0, 1.0], [Double, 0, 100.0]]
+	assert values("1.5 1.5f 1e20 0x1p-3 .5L 0.1f 0x.8p1 0x1.8p+1f 1. 1.e2") == [
+		[Double, 0, 1.5],
+		[Float, 0, 1.5],
+		[Double, 0, 1e20],
+		[Double, 0, 0.125],
+		[LongDouble, 0, 0.5],
+		[Float, 0, 0.1],
+		[Double, 0, 1.0],
+		[Float, 0, 3.0],
+		[Double, 0, 1.0],
+		[Double, 0, 100.0]
+	]
 }
 
 test "a pp-number need not be a constant" {
@@ -107,7 +126,7 @@ function error(src: string): string {
 	try {
 		toks(src)
 	} catch (e: CError) {
-		return e.where()
+		return e.toString()
 	}
 	return ""
 }

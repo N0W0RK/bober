@@ -31,7 +31,7 @@ function error(src: string): string {
 	try {
 		pp(src)
 	} catch (e: CError) {
-		return e.where()
+		return e.toString()
 	}
 	return ""
 }
@@ -58,8 +58,8 @@ p() i[q()] = { q(1), r(2,3), r(4,), r(,5), r(,) };
 char c[2][6] = { str(hello), str() };`
 	assert pp(src).join(" ")
 		== "f ( 2 * ( y + 1 ) ) + f ( 2 * ( f ( 2 * ( z [ 0 ] ) ) ) ) % f ( 2 * ( 0 ) ) + t ( 1 ) ; "
-		+ "f ( 2 * ( 2 + ( 3 , 4 ) - 0 , 1 ) ) | f ( 2 * ( ~ 5 ) ) & f ( 2 * ( 0 , 1 ) ) ^ m ( 0 , 1 ) ; "
-		+ "int i [ ] = { 1 , 23 , 4 , 5 , } ; char c [ 2 ] [ 6 ] = { \"hello\" , \"\" } ;"
+			+ "f ( 2 * ( 2 + ( 3 , 4 ) - 0 , 1 ) ) | f ( 2 * ( ~ 5 ) ) & f ( 2 * ( 0 , 1 ) ) ^ m ( 0 , 1 ) ; "
+			+ "int i [ ] = { 1 , 23 , 4 , 5 , } ; char c [ 2 ] [ 6 ] = { \"hello\" , \"\" } ;"
 }
 
 test "C11 6.10.3.5 example 4" {
@@ -80,7 +80,7 @@ glue(HIGH, LOW);
 xglue(HIGH, LOW)`
 	assert pp(src, { path: "vers2.h", content: "v2" }).join(" ")
 		== `printf ( "x" "1" "= %d, x" "2" "= %s" , x1 , x2 ) ; `
-		+ `fputs ( "strncmp(\\"abc\\\\0d\\", \\"abc\\", '\\\\4') == 0" ": @\\n" , s ) ; v2 "hello" ; "hello" ", world"`
+			+ `fputs ( "strncmp(\\"abc\\\\0d\\", \\"abc\\", '\\\\4') == 0" ": @\\n" , s ) ; v2 "hello" ; "hello" ", world"`
 }
 
 test "C11 6.10.3.5 examples 5 and 7, placemarkers and variadics" {
@@ -94,7 +94,7 @@ showlist(The first, second, and third items.);
 report(x>y, "x is %d but y is %d", x, y);`
 	assert pp(src).join(" ")
 		== `fprintf ( stderr , "Flag" ) ; puts ( "The first, second, and third items." ) ; `
-		+ `( ( x > y ) ? puts ( "x>y" ) : printf ( "x is %d but y is %d" , x , y ) ) ;`
+			+ `( ( x > y ) ? puts ( "x>y" ) : printf ( "x is %d but y is %d" , x , y ) ) ;`
 }
 
 test "pasting # and ## makes plain tokens" {
@@ -201,6 +201,15 @@ test "#include_next continues the search after the includer's directory" {
 	assert pp("#include <a.h>", { path: "s1/a.h", content: "s1\n#include_next <a.h>" },
 		{ path: "s2/a.h", content: "s2" }) == ["s1", "s2"]
 	assert pp("#include <a.h>", { path: "s1/a.h", content: "__has_include_next(<a.h>)" }) == ["0"]
+}
+
+test "the headers C leaves to the compiler are its own, where no directory has them" {
+	assert pp("#include <stdbool.h>\nbool true") == ["_Bool", "1"]
+	assert pp("#include \"stdbool.h\"\nbool", { path: "s2/stdbool.h", content: "" }) == ["bool"]
+	assert pp("#include <stdarg.h>\nva_end(ap)").join(" ")
+		== "typedef __builtin_va_list va_list ; __builtin_va_end ( ap )"
+	assert pp("#include <stdalign.h>\nalignas alignof") == ["_Alignas", "_Alignof"]
+	assert pp("#include <stdnoreturn.h>\nnoreturn") == ["_Noreturn"]
 }
 
 test "#pragma once and include guards" {

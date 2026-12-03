@@ -5,9 +5,9 @@ import { apostrophe, backslash, digit, dot, isDigit, plus, quote, toLower, zero 
 import * as ascii from "../../std/ascii"
 import { compose, parseFloat } from "../../std/float"
 import { max, min } from "../../std/math"
-import { ParseError, parseInt, scanInt } from "../../std/parse"
-import { codePoint, utf8 } from "../../std/string"
-import { Char, Double, Float, Int, Long, Type, UInt, ULong, UShort, isUnsigned, wrap } from "./type"
+import { codePoint, parseInt, scanInt, utf8 } from "../../std/string"
+import { ParseError } from "../../std/types"
+import { Char, Double, Float, Int, Long, LongDouble, Type, UInt, ULong, UShort, isUnsigned, wrap } from "./type"
 
 /// The type and value of a pp-number, or null if it is no constant: an integer, n, typed by its suffix
 /// and magnitude, or a float, x.
@@ -54,16 +54,16 @@ function isFloating(s: string, radix: i32): bool {
 	return false
 }
 
-/// A floating constant, double unless suffixed f, for float, or l, for long double, which is double;
-/// null if more follows it, as in 1..2.
+/// A floating constant, double unless suffixed f, for float, or l, for long double, which x holds only as
+/// a double, or infinity past one's range; null if more follows it, as in 1..2.
 function floating(s: string, radix: i32): [Type, i64, f64] | null {
 	const last = toLower(s[s.length - 1])
 	const body = if (last == ascii.f || last == ascii.l) s.slice(0, s.length - 1) else s
+	const t = if (last == ascii.f) Float else if (last == ascii.l) LongDouble else Double
 	try {
-		const x = if (radix == 16) hexFloat(body) else parseFloat(decimal(body))
-		return [if (last == ascii.f) Float else Double, 0, x]
+		return [t, 0, if (radix == 16) hexFloat(body) else parseFloat(decimal(body))]
 	} catch (e: ParseError) {
-		return null
+		return if (e.kind == "range" && t.size > 8) [t, 0, 1.0 / 0.0] else null
 	}
 }
 
@@ -76,10 +76,10 @@ function decimal(s: string): string {
 /// A hex float: after 0x, at most 16 hex digits, perhaps with a dot, then p and a decimal exponent of 2.
 function hexFloat(s: string): f64 throws ParseError {
 	const p = max(indexOf(s, "p"), indexOf(s, "P"))
-	if (p < 0) {
+	const dot = indexOf(s, ".")
+	if (p < 0 || dot > p) {
 		throw new ParseError("syntax", s.length)
 	}
-	const dot = indexOf(s, ".")
 	const frac = if (dot < 0) 0 else p - dot - 1
 	const mant = parseInt[u64](s.slice(2, if (dot < 0) p else dot) + s.slice(p - frac, p), 16)
 	const exp = parseInt[i32](s.slice(if (s.at(p + 1) == plus) p + 2 else p + 1, s.length))
@@ -262,4 +262,3 @@ function escape(s: string, i: i32): [i64, bool, i32] {
 	}
 	return [n, false, i + 1]
 }
-

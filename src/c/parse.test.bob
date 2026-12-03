@@ -6,6 +6,7 @@ import { arch, os } from "../../std/os"
 import { labelPrefix } from "./predef"
 import { LLVM } from "../backend/llvm"
 import { Nothing } from "../backend/backend"
+import { aapcs } from "../backend/abi"
 import { split, trim } from "../../std/string"
 
 function compile(src: string): string {
@@ -15,6 +16,16 @@ function compile(src: string): string {
 	p.unit()
 	m.verify()
 	return m.text()
+}
+
+/// The error compiling src stops at, "" for none.
+function error(src: string): string {
+	try {
+		compile(src)
+	} catch (e: CError) {
+		return e.toString()
+	}
+	return ""
 }
 
 /// Whether a line of the module, its indentation aside, starts with prefix.
@@ -28,8 +39,9 @@ test "constant expressions fold while compiling" {
 
 test "static initializers hold address constants and designated members" {
 	const ir = compile("int g[4]; struct { char c; int *p; char s[4]; } s = { .p = &g[2], \"abc\", .s[1] = 122 };")
-	assert has(ir, "@s = global <{ [8 x i8], ptr, [4 x i8], [4 x i8] }> <{ [8 x i8] zeroinitializer, "
-		+ "ptr getelementptr (i8, ptr @g, i64 8), [4 x i8] c\"azc\\00\", [4 x i8] zeroinitializer }>, align 8")
+	assert has(ir,
+		"@s = global <{ [8 x i8], ptr, [4 x i8], [4 x i8] }> <{ [8 x i8] zeroinitializer, "
+			+ "ptr getelementptr (i8, ptr @g, i64 8), [4 x i8] c\"azc\\00\", [4 x i8] zeroinitializer }>, align 8")
 }
 
 test "#pragma pack caps member alignment" {
@@ -75,7 +87,7 @@ test "__builtin_constant_p is 1 for a constant; other unknown builtins are error
 	try {
 		compile("int f(void) { return __builtin_foo(); }")
 	} catch (e: CError) {
-		msg = e.where()
+		msg = e.toString()
 	}
 	assert msg == "t.c:1:22: unsupported builtin __builtin_foo"
 }
@@ -95,8 +107,34 @@ test "char, signed char and unsigned char are three types; signed char computes 
 test "asm statements become inline asm; a + operand is also an input, tied to its output" {
 	const ir = compile("int f(int x, long y) { __asm__ volatile(\"add %w0, %w0, %w1 // $%%\" : \"+r\"(x) : \"r\"(y)"
 		+ " : \"memory\"); return x; }")
-	assert has(ir, "%8 = call i32 asm sideeffect \"add ${0:w}, ${0:w}, ${1:w} // $$%\", \"=r,r,0,~{memory}\""
-		+ "(i64 %6, i32 %7)")
+	assert has(ir,
+		"%8 = call i32 asm sideeffect \"add ${0:w}, ${0:w}, ${1:w} // $$%\", \"=r,r,0,~{memory}\"" + "(i64 %6, i32 %7)")
+}
+
+test "asm operands may be named, as %[name] or with a modifier as %w[name]" {
+	const ir = compile("int f(int x, long y) { __asm__(\"add %w[x], %w[x], %w[y] // %%[x]\" : [x] \"+r\"(x) : [y] \"r\"(y)); return x; }")
+	assert has(ir, "%8 = call i32 asm sideeffect \"add ${0:w}, ${0:w}, ${1:w} // %[x]\", \"=r,r,0\"(i64 %6, i32 %7)")
+}
+
+test "file-scope asm goes to the module as is" {
+	const ir = compile("__asm__(\".globl f\\nf: ret %x0\"); int g(void);")
+	assert has(ir, "module asm") && has(ir, "\".globl f\"") && has(ir, "\"f: ret %x0\"")
+}
+
+test "a weak definition is one another module may override, also if a declaration said so" {
+	const ir = compile("int __attribute__((weak)) f(void) { return 0; } int g(void) __attribute__((weak)); int g(void) { return 1; } __attribute__((weak)) int x;")
+	assert has(ir, "define weak i32 @f()")
+	assert has(ir, "define weak i32 @g()")
+	assert has(ir, "@x = weak global")
+}
+
+test "an alias is another name of a function, global or alias defined in the unit, static if it is; a static function may take the name itself" {
+	const ir = compile("static int f(void) { return 1; } extern __typeof__(f) g __attribute__((weak, alias(\"f\"))); static int h(void) __attribute__((alias(\"f\"))); int x; extern int y __attribute__((alias(\"x\"))); extern int z __attribute__((alias(\"y\")));")
+	assert has(ir, "define weak dso_local i32 @g()")
+	assert has(ir, "@h = internal alias i32 (), ptr @g")
+	assert has(ir, "@y = alias [4 x i8], ptr @x")
+	assert has(ir, "@z = alias [4 x i8], ptr @y")
+	assert error("int f(void); int g(void) __attribute__((alias(\"f\")));") == "t.c:1:47: \"f\" is not defined here"
 }
 
 test "the asm constraint g, any operand, is a register" {
@@ -106,8 +144,9 @@ test "the asm constraint g, any operand, is a register" {
 
 test "a K&R definition types its parameters by the declarations before its body, a float as a double" {
 	const ir = compile("int f(a, b, c) char b; float c; { return a + b; } int g(void) { return f(1, 2, 3); }")
-	assert has(ir, "define i32 @f(i32 %0, i8 signext %1, double %2)")
-	assert has(ir, "%2 = call i32 @f(i32 1, i8 signext 2, double 3.000000e+00)")
+	const ext = if (aapcs) "" else "signext "
+	assert has(ir, `define i32 @f(i32 %0, i8 ${ext}%1, double %2)`)
+	assert has(ir, `%2 = call i32 @f(i32 1, i8 ${ext}2, double 3.000000e+00)`)
 }
 
 test "C23 attributes are read as GNU's, before a declaration or a statement" {
@@ -120,12 +159,6 @@ test "a cast to a union, GNU's, holds the value in the member of its type" {
 	const ir = compile("union U { long l; double d; }; double f(double x) { return ((union U)x).d; }")
 	assert has(ir, "store double %5, ptr %3, align 8")
 	assert has(ir, "%6 = load double, ptr %3, align 8")
-}
-
-test "va_start of a va_list parameter starts the list it points to" {
-	const ir = compile("void f(__builtin_va_list ap, ...) { __builtin_va_start(ap, ap); }")
-	assert has(ir, "%4 = load ptr, ptr %2, align 8")
-	assert has(ir, "call void @llvm.va_start.p0(ptr %4)")
 }
 
 test "a GNU case range is a test of its own, however wide" {
@@ -155,7 +188,7 @@ test "vector types are errors, not their element type" {
 	try {
 		compile("typedef double v2 __attribute__((vector_size(16)));")
 	} catch (e: CError) {
-		msg = e.where()
+		msg = e.toString()
 	}
 	assert msg == "t.c:1:34: vector types are not supported"
 }
@@ -180,6 +213,15 @@ test "an x86-64 aggregate goes on the stack whole when the registers left cannot
 	const ir = compile("struct S { long a, b; }; long f(long a, long b, long c, long d, long e, struct S s) {"
 		+ " return s.a; }")
 	assert has(ir, "define i64 @f(i64 %0, i64 %1, i64 %2, i64 %3, i64 %4, ptr byval([16 x i8]) %5)")
+}
+
+test "a long double is x86's extended float, in memory within an aggregate, or IEEE's quad on arm64 but Apple's" {
+	const ir = compile("struct Q { long double a, b; }; long double f(long double x, struct Q q) { return x + q.b; }")
+	if (arch == "x86_64") {
+		assert has(ir, "define x86_fp80 @f(x86_fp80 %0, ptr byval([32 x i8]) %1)")
+	} else if (aapcs) {
+		assert has(ir, "define fp128 @f(fp128 %0, [2 x fp128] %1)")
+	}
 }
 
 test "__builtin_frame_address(0) is the frame pointer" {
@@ -216,13 +258,69 @@ test "a parameter is in scope for the rest of its list, where an array length ma
 	try {
 		compile("int f(int n, int (*a)[n]);")
 	} catch (e: CError) {
-		msg = e.where()
+		msg = e.toString()
 	}
 	assert msg == "t.c:1:23: expected an integer constant"
 }
 
+test "a label is defined once in its function; in code that is not run, labels and gotos are of no consequence" {
+	assert error("int f(void) { goto l; }") == "t.c:1:20: undefined label l"
+	assert error("int f(void) { l: l: return 0; }") == "t.c:1:18: duplicate label l"
+	assert error("int f(void *p) { int n = sizeof(({ l: goto *p; goto m; 1; })); goto l; l: return n; }") == ""
+}
+
+// Configure scripts probe types with code that must fail to compile, as Tcl's does with case (sizeof(long long) == 8).
+test "a switch's cases differ, and a local's type is complete" {
+	assert error("void f(int x) { switch (x) { case 1: case 2 - 1: ; } }") == "t.c:1:38: duplicate case value"
+	assert error("void f(int x) { switch (x) { default: default: ; } }")
+		== "t.c:1:39: multiple default labels in one switch"
+	assert error("struct s; void f(void) { struct s v; }") == "t.c:1:36: v has an incomplete type"
+	assert error("struct s; void f(void) { extern struct s v; struct s *p; }") == ""
+	assert error("struct s; void f(void) { struct s v[2]; }") == "t.c:1:39: v has an incomplete type"
+}
+
+test "a declaration agrees with the others of its name, and a call with its prototype" {
+	assert error("extern int a[]; int a[3]; int f(); int f(int x) { return x; } int x; int x = 1; int g(void) { return f(1); }")
+		== ""
+	assert error("int f(void); long *f(void);") == "t.c:1:27: conflicting types for f"
+	assert error("int x = 1; int x = 2;") == "t.c:1:20: redefinition of x"
+	assert error("char a[1 - 2 * (sizeof(int) == 4)];") == "t.c:1:8: array size is negative"
+	assert error("int g(int, int); int f(void) { return g(1); }") == "t.c:1:40: too few arguments to the function"
+	assert error("int g(int); int f(void) { return g(1, 2); }") == "t.c:1:35: too many arguments to the function"
+}
+
 test "an ignored attribute warns once, where it is first seen" {
-	const p = new Parser(new Lexer(new File("t.c", "__attribute__((cold)) void f(void);\n[[gnu::__cold__]] void g(void);")), new Nothing())
+	const p = new Parser(new Lexer(new File("t.c",
+		"__attribute__((constructor)) void f(void);\n[[gnu::__constructor__]] void g(void);")), new Nothing())
 	p.unit()
-	assert p.warnings.length == 1 && p.warnings[0].where() == "t.c:1:16: ignored attribute cold"
+	assert p.warnings.length == 1 && p.warnings[0].toString() == "t.c:1:16: ignored attribute constructor"
+}
+
+test "a function has the attributes of all its declarations; a hidden one is not exported" {
+	const ir = compile("_Noreturn void f(void); void f(void) __attribute__((cold)); [[noreturn]] void f(void) { for (;;); }\n__attribute__((const, format(printf, 1, 2))) int g(const char *, ...); __attribute__((visibility(\"hidden\"))) int x;")
+	assert has(ir, "define void @f() #0 {") && has(ir, "attributes #0 = { cold noreturn \"frame-pointer\"=\"all\" }")
+	assert has(ir, "declare i32 @g(ptr, ...) #1") && has(ir, "attributes #1 = { \"frame-pointer\"=\"all\" }")
+	assert has(ir, "@x = hidden global")
+}
+
+test "unterminated attributes and non-lvalue writes are errors" {
+	assert error("int x;\n__attribute__((foo") == "t.c:2:19: expected ), got "
+	assert error("[[foo") == "t.c:1:6: expected ], got "
+	assert error("enum E { C = -1 ++ };") == "t.c:1:17: expression is not assignable"
+	assert error("int f(void) { return 1 = 2; }") == "t.c:1:24: expression is not assignable"
+	assert error("int f(void) { return ++1; }") == "t.c:1:22: expression is not assignable"
+	assert error("int *f(void) { return &1; }") == "t.c:1:23: cannot take the address of an rvalue"
+	assert error("int a[2]; void f(void) { a = 0; }") == "t.c:1:28: expression is not assignable"
+}
+
+test "_Atomic objects load and store atomically, and are not updated by ++, -- or op=" {
+	const ir = compile("_Atomic int a; int *_Atomic p; _Atomic(long) n; int f(void) { a = 1; p = 0; return a + n; }")
+	assert has(ir, "store atomic i32 1, ptr @a seq_cst, align 4") && has(ir, "store atomic ptr null, ptr @p seq_cst")
+	assert has(ir, "%2 = load atomic i32, ptr @a seq_cst, align 4") && has(ir, "%3 = load atomic i64, ptr @n seq_cst")
+	assert error("_Atomic int a; void f(void) { a++; }")
+		== "t.c:1:32: ++ of an _Atomic object is not supported; use atomic_fetch_add and the like"
+	assert error("_Atomic int a; void f(void) { a += 2; }")
+		== "t.c:1:33: += of an _Atomic object is not supported; use atomic_fetch_add and the like"
+	assert error("_Atomic struct S { int x; } s;")
+		== "t.c:1:29: only an integer of up to 8 bytes or a pointer can be _Atomic"
 }

@@ -2,20 +2,146 @@
 
 import { CError, File, Lexer, Tok, precedence } from "./lex"
 import { character } from "./literal"
-import { contains, reversed } from "../../std/algo"
 import { HashMap } from "../../std/collections/hashmap"
 import { Set } from "../../std/collections/set"
 import { backslash, quote } from "../../std/ascii"
 import { strip } from "../../std/string"
 import { base, clean, dir, isAbs, join } from "../../std/fs/path"
 import { attributes, builtins, predefined } from "./predef"
-import { arch, os } from "../../std/os"
+import { arch, os } from "../target"
 import { isUnsigned } from "./type"
 
 /// The macros whose expansion Preprocessor.dynamicToken computes rather than a body gives.
 const dynamicMacros = ["__FILE__", "__FILE_NAME__", "__LINE__", "__COUNTER__", "__DATE__", "__TIME__", "__TIMESTAMP__",
 	"__BASE_FILE__", "_Pragma", "__has_include", "__has_include_next", "__has_attribute", "__has_c_attribute",
 	"__has_cpp_attribute", "__has_builtin", "__has_feature", "__has_extension", "__has_warning", "__building_module"]
+
+/// Where the headers C leaves to the compiler are, after every directory: macOS's SDK has none of them.
+const own = "<bobcc>/"
+
+/// The header at path, if it is one of own's.
+function owned(path: string): string | null {
+	if (path == own + "stdarg.h") {
+		return `typedef __builtin_va_list va_list;
+#define va_start(ap, last) __builtin_va_start(ap, last)
+#define va_arg(ap, type) __builtin_va_arg(ap, type)
+#define va_copy(to, from) __builtin_va_copy(to, from)
+#define va_end(ap) __builtin_va_end(ap)
+`
+	}
+	if (path == own + "stdbool.h") {
+		return `#define bool _Bool
+#define true 1
+#define false 0
+#define __bool_true_false_are_defined 1
+`
+	}
+	if (path == own + "stdalign.h") {
+		return `#define alignas _Alignas
+#define alignof _Alignof
+#define __alignas_is_defined 1
+#define __alignof_is_defined 1
+`
+	}
+	if (path == own + "stdnoreturn.h") {
+		return "#define noreturn _Noreturn\n"
+	}
+	if (path == own + "stdatomic.h") {
+		return stdatomic
+	}
+	return null
+}
+
+/// C11's atomics by GCC's builtins, every order as seq_cst, and every type up to 8 bytes lock-free.
+const stdatomic = `#pragma once
+#include <stddef.h>
+#include <stdint.h>
+typedef enum memory_order { memory_order_relaxed, memory_order_consume, memory_order_acquire, memory_order_release,
+	memory_order_acq_rel, memory_order_seq_cst } memory_order;
+typedef _Atomic(_Bool) atomic_bool;
+typedef _Atomic(char) atomic_char;
+typedef _Atomic(signed char) atomic_schar;
+typedef _Atomic(unsigned char) atomic_uchar;
+typedef _Atomic(short) atomic_short;
+typedef _Atomic(unsigned short) atomic_ushort;
+typedef _Atomic(int) atomic_int;
+typedef _Atomic(unsigned int) atomic_uint;
+typedef _Atomic(long) atomic_long;
+typedef _Atomic(unsigned long) atomic_ulong;
+typedef _Atomic(long long) atomic_llong;
+typedef _Atomic(unsigned long long) atomic_ullong;
+typedef _Atomic(uint_least16_t) atomic_char16_t;
+typedef _Atomic(uint_least32_t) atomic_char32_t;
+typedef _Atomic(wchar_t) atomic_wchar_t;
+typedef _Atomic(int_least8_t) atomic_int_least8_t;
+typedef _Atomic(uint_least8_t) atomic_uint_least8_t;
+typedef _Atomic(int_least16_t) atomic_int_least16_t;
+typedef _Atomic(uint_least16_t) atomic_uint_least16_t;
+typedef _Atomic(int_least32_t) atomic_int_least32_t;
+typedef _Atomic(uint_least32_t) atomic_uint_least32_t;
+typedef _Atomic(int_least64_t) atomic_int_least64_t;
+typedef _Atomic(uint_least64_t) atomic_uint_least64_t;
+typedef _Atomic(int_fast8_t) atomic_int_fast8_t;
+typedef _Atomic(uint_fast8_t) atomic_uint_fast8_t;
+typedef _Atomic(int_fast16_t) atomic_int_fast16_t;
+typedef _Atomic(uint_fast16_t) atomic_uint_fast16_t;
+typedef _Atomic(int_fast32_t) atomic_int_fast32_t;
+typedef _Atomic(uint_fast32_t) atomic_uint_fast32_t;
+typedef _Atomic(int_fast64_t) atomic_int_fast64_t;
+typedef _Atomic(uint_fast64_t) atomic_uint_fast64_t;
+typedef _Atomic(intptr_t) atomic_intptr_t;
+typedef _Atomic(uintptr_t) atomic_uintptr_t;
+typedef _Atomic(size_t) atomic_size_t;
+typedef _Atomic(ptrdiff_t) atomic_ptrdiff_t;
+typedef _Atomic(intmax_t) atomic_intmax_t;
+typedef _Atomic(uintmax_t) atomic_uintmax_t;
+typedef struct atomic_flag { atomic_bool _Value; } atomic_flag;
+#define ATOMIC_BOOL_LOCK_FREE 2
+#define ATOMIC_CHAR_LOCK_FREE 2
+#define ATOMIC_CHAR16_T_LOCK_FREE 2
+#define ATOMIC_CHAR32_T_LOCK_FREE 2
+#define ATOMIC_WCHAR_T_LOCK_FREE 2
+#define ATOMIC_SHORT_LOCK_FREE 2
+#define ATOMIC_INT_LOCK_FREE 2
+#define ATOMIC_LONG_LOCK_FREE 2
+#define ATOMIC_LLONG_LOCK_FREE 2
+#define ATOMIC_POINTER_LOCK_FREE 2
+#define ATOMIC_FLAG_INIT { 0 }
+#define ATOMIC_VAR_INIT(value) (value)
+#define atomic_init(obj, value) ((void)(*(obj) = (value)))
+#define kill_dependency(y) (y)
+#define atomic_thread_fence(order) __atomic_thread_fence(order)
+#define atomic_signal_fence(order) __atomic_signal_fence(order)
+#define atomic_is_lock_free(obj) (sizeof(*(obj)) <= 8)
+#define atomic_store_explicit(obj, desired, order) __atomic_store_n(obj, desired, order)
+#define atomic_load_explicit(obj, order) __atomic_load_n(obj, order)
+#define atomic_exchange_explicit(obj, desired, order) __atomic_exchange_n(obj, desired, order)
+#define atomic_compare_exchange_strong_explicit(obj, expected, desired, success, failure) \\
+	__atomic_compare_exchange_n(obj, expected, desired, 0, success, failure)
+#define atomic_compare_exchange_weak_explicit(obj, expected, desired, success, failure) \\
+	__atomic_compare_exchange_n(obj, expected, desired, 1, success, failure)
+#define atomic_fetch_add_explicit(obj, arg, order) __atomic_fetch_add(obj, arg, order)
+#define atomic_fetch_sub_explicit(obj, arg, order) __atomic_fetch_sub(obj, arg, order)
+#define atomic_fetch_or_explicit(obj, arg, order) __atomic_fetch_or(obj, arg, order)
+#define atomic_fetch_xor_explicit(obj, arg, order) __atomic_fetch_xor(obj, arg, order)
+#define atomic_fetch_and_explicit(obj, arg, order) __atomic_fetch_and(obj, arg, order)
+#define atomic_flag_test_and_set_explicit(obj, order) __atomic_exchange_n(&(obj)->_Value, 1, order)
+#define atomic_flag_clear_explicit(obj, order) __atomic_store_n(&(obj)->_Value, 0, order)
+#define atomic_store(obj, desired) atomic_store_explicit(obj, desired, memory_order_seq_cst)
+#define atomic_load(obj) atomic_load_explicit(obj, memory_order_seq_cst)
+#define atomic_exchange(obj, desired) atomic_exchange_explicit(obj, desired, memory_order_seq_cst)
+#define atomic_compare_exchange_strong(obj, expected, desired) \\
+	atomic_compare_exchange_strong_explicit(obj, expected, desired, memory_order_seq_cst, memory_order_seq_cst)
+#define atomic_compare_exchange_weak(obj, expected, desired) \\
+	atomic_compare_exchange_weak_explicit(obj, expected, desired, memory_order_seq_cst, memory_order_seq_cst)
+#define atomic_fetch_add(obj, arg) atomic_fetch_add_explicit(obj, arg, memory_order_seq_cst)
+#define atomic_fetch_sub(obj, arg) atomic_fetch_sub_explicit(obj, arg, memory_order_seq_cst)
+#define atomic_fetch_or(obj, arg) atomic_fetch_or_explicit(obj, arg, memory_order_seq_cst)
+#define atomic_fetch_xor(obj, arg) atomic_fetch_xor_explicit(obj, arg, memory_order_seq_cst)
+#define atomic_fetch_and(obj, arg) atomic_fetch_and_explicit(obj, arg, memory_order_seq_cst)
+#define atomic_flag_test_and_set(obj) atomic_flag_test_and_set_explicit(obj, memory_order_seq_cst)
+#define atomic_flag_clear(obj) atomic_flag_clear_explicit(obj, memory_order_seq_cst)
+`
 
 class Macro {
 	/// Null for an object-like macro; a variadic one's last is __VA_ARGS__ or the name before its `...`.
@@ -31,7 +157,7 @@ class Source {
 	lexer: Lexer
 	/// Where the last token Preprocessor.token took is.
 	last = 0
-	/// The index in Preprocessor.dirs of the directory it was found in, -1 if not by a search.
+	/// The index in Preprocessor.dirs of the directory it was found in, their count for own, -1 if not by a search.
 	dir: i32
 	/// The conditionals open when it was entered.
 	depth: i32
@@ -53,9 +179,7 @@ class Cond {
 	taken: bool
 	inElse = false
 
-	constructor(taken: bool) {
-		this.taken = taken
-	}
+	constructor(taken: bool) { this.taken = taken }
 }
 
 /// Stands for an empty argument next to ## (C11 6.10.3.3) until the pasting is done.
@@ -88,8 +212,7 @@ export class Preprocessor {
 
 	/// Preprocesses the file at path. "" includes search the includer's directory, then quote, then angled;
 	/// <> includes search angled only. So -iquote dirs go in quote, -I then -isystem dirs in angled.
-	constructor(path: string, quote: string[], angled: string[],
-		read: (path: string) => string | null) {
+	constructor(path: string, quote: string[], angled: string[], read: (path: string) => string | null) {
 		this.dirs = [...quote, ...angled]
 		this.quoteDirs = quote.length
 		this.read = read
@@ -110,10 +233,7 @@ export class Preprocessor {
 	}
 
 	/// Defines name, which may have a parameter list, as body: -D name=body.
-	define(name: string, body: string = "1") {
-		this.directiveLine("<command line>", `#define ${name} ${body}`)
-	}
-
+	define(name: string, body: string = "1") { this.directiveLine("<command line>", `#define ${name} ${body}`) }
 	undef(name: string) { this.macros.delete(name) }
 
 	/// The tokens the object-like macro name expands to, or null if name is none.
@@ -218,7 +338,7 @@ export class Preprocessor {
 			marked[0].bol = t.bol
 			marked[0].space = t.space
 		}
-		this.pending.push(...reversed(marked))
+		this.pending.push(...marked.reverse())
 	}
 
 	/// The arguments of a call to m, unexpanded, and the ) that ends it.
@@ -263,9 +383,7 @@ export class Preprocessor {
 	}
 
 	/// body, of m, with args in place of its parameters, and # ## and __VA_OPT__ applied (C11 6.10.3.1-3).
-	private substitute(m: Macro, body: Tok[], args: Tok[][]): Tok[] {
-		return paste(this.replace(m, body, args))
-	}
+	private substitute(m: Macro, body: Tok[], args: Tok[][]): Tok[] { return paste(this.replace(m, body, args)) }
 
 	/// body with # applied, __VA_OPT__ resolved and each parameter replaced by its argument, which is
 	/// macro-expanded unless it is next to a ##, where an empty one becomes a placemarker. The ## stay,
@@ -317,7 +435,7 @@ export class Preprocessor {
 	private expand(toks: Tok[], at: Tok): Tok[] {
 		const end: Tok = { ...new Tok(), file: at.file, pos: at.pos }
 		this.pending.push(end)
-		this.pending.push(...reversed(toks))
+		this.pending.push(...toks.slice(0, toks.length).reverse())
 		const out: Tok[] = []
 		while (true) {
 			const t = this.next()
@@ -375,8 +493,8 @@ export class Preprocessor {
 		}
 		name = strip(name, "__")
 		return switch (t.text) {
-			case "__has_attribute": contains(attributes, name)
-			case "__has_builtin": contains(builtins, name)
+			case "__has_attribute": attributes.includes(name)
+			case "__has_builtin": builtins.includes(name)
 			default: false
 		}
 	}
@@ -494,7 +612,7 @@ export class Preprocessor {
 		for (const t of line) {
 			unexpanded.push({ ...t, hide: new Set([t.text]) })
 		}
-		this.pending.push(...reversed(unexpanded))
+		this.pending.push(...unexpanded.reverse())
 	}
 
 	/// #define, from the line after it; at stands for the end of the line.
@@ -585,9 +703,9 @@ export class Preprocessor {
 			if (d.bol) {
 				continue
 			}
-			if (contains(["if", "ifdef", "ifndef"], d.text)) {
+			if (["if", "ifdef", "ifndef"].includes(d.text)) {
 				depth++
-			} else if (contains(["elif", "else", "endif"], d.text)) {
+			} else if (["elif", "else", "endif"].includes(d.text)) {
 				if (depth == 0) {
 					this.directive(s, hash)
 					return
@@ -644,8 +762,8 @@ export class Preprocessor {
 		throw CError.at(t, "expected \"FILENAME\" or <FILENAME>")
 	}
 
-	/// Where the header name is: its path, and the index in dirs of its directory, -1 for the includer's
-	/// or none; null if it is nowhere.
+	/// Where the header name is: its path, and the index in dirs of its directory, their count for own, -1 for the
+	/// includer's or none; null if it is nowhere.
 	private find(name: string, angled: bool, next: bool): [string, i32] | null {
 		for (const [path, i] of this.candidates(name, angled, next)) {
 			if (this.file(path) != null) {
@@ -655,8 +773,8 @@ export class Preprocessor {
 		return null
 	}
 
-	/// The paths where the header name may be, in search order, each with the index in dirs of its
-	/// directory. #include_next in a file found in dirs goes on from the directory after that.
+	/// The paths where the header name may be, in search order, each with the index in dirs of its directory: own is
+	/// the last, after them. #include_next in a file found in dirs goes on from the directory after that.
 	private candidates(name: string, angled: bool, next: bool): [string, i32][] {
 		if (isAbs(name)) {
 			return [[clean(name), -1]]
@@ -671,6 +789,7 @@ export class Preprocessor {
 		for (const i of first ... this.dirs.length - 1) {
 			paths.push([join(this.dirs[i], name), i])
 		}
+		paths.push([own + name, this.dirs.length])
 		return paths
 	}
 
@@ -680,7 +799,7 @@ export class Preprocessor {
 		if (known != null) {
 			return known
 		}
-		const src = this.read(path)
+		const src = owned(path) ?? this.read(path)
 		if (src == null) {
 			return null
 		}
