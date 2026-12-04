@@ -5,9 +5,8 @@ import { character } from "./literal"
 import { HashMap } from "../../std/collections/hashmap"
 import { Set } from "../../std/collections/set"
 import { backslash, quote } from "../../std/ascii"
-import { strip } from "../../std/string"
 import { base, clean, dir, isAbs, join } from "../../std/fs/path"
-import { attributes, builtins, predefined } from "./predef"
+import { attributes, bare, builtins, predefined } from "./predef"
 import { arch, os } from "../target"
 import { isUnsigned } from "./type"
 
@@ -491,7 +490,7 @@ export class Preprocessor {
 		for (const u of toks) {
 			name += u.text
 		}
-		name = strip(name, "__")
+		name = bare(name)
 		return switch (t.text) {
 			case "__has_attribute": attributes.includes(name)
 			case "__has_builtin": builtins.includes(name)

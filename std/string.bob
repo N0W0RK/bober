@@ -49,10 +49,14 @@ export function trim(s: string): string {
 	return s.slice(i, j)
 }
 
-/// s without affix at both of its ends, where it is at both and s is more than the two.
-export function strip(s: string, affix: string): string {
-	const n = affix.length
-	return if (s.length > 2 * n && startsWith(s, affix) && endsWith(s, affix)) s.slice(n, s.length - n) else s
+/// s without prefix, or null where s does not start with it.
+export function stripPrefix(s: string, prefix: string): string | null {
+	return if (startsWith(s, prefix)) s.slice(prefix.length, s.length) else null
+}
+
+/// s without suffix, or null where s does not end with it.
+export function stripSuffix(s: string, suffix: string): string | null {
+	return if (endsWith(s, suffix)) s.slice(0, s.length - suffix.length) else null
 }
 
 /// The UTF-8 bytes of the code point cp.

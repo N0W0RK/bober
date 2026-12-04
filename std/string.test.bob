@@ -1,5 +1,5 @@
-import { codePoint, formatInt, lastCodePoint, parseInt, quoted, replace, scanInt, split, strip, trim, unquoted,
-	utf8 } from "./string"
+import { codePoint, formatInt, lastCodePoint, parseInt, quoted, replace, scanInt, split, stripPrefix, stripSuffix, trim,
+	unquoted, utf8 } from "./string"
 import { ParseError } from "./types"
 
 test "split" {
@@ -13,7 +13,13 @@ test "replace" {
 
 test "trim" {
 	assert trim("  a b\t\n") == "a b" && trim(" \r\n ") == "" && trim("x") == "x"
-	assert strip("__a__", "__") == "a" && strip("__a", "__") == "__a" && strip("____", "__") == "____"
+}
+
+test "strip" {
+	assert stripPrefix("__imp_f", "__imp_") == "f" && stripPrefix("f", "__imp_") == null && stripPrefix("a", "") == "a"
+	assert stripSuffix("a.bob", ".bob") == "a"
+		&& stripSuffix(".bob", ".bob") == ""
+		&& stripSuffix("bob", ".bob") == null
 }
 
 test "quoted" {
