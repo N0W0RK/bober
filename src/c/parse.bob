@@ -5,14 +5,14 @@ import { max, min } from "../../std/math"
 import { HashMap } from "../../std/collections/hashmap"
 import { ScopedMap } from "../../std/collections/scopedmap"
 import { isAlphabetic, lbracket, percent } from "../../std/ascii"
-import { split, strip } from "../../std/string"
+import { split } from "../../std/string"
 import { Backend, Block, Rmw, Unary, Value } from "../backend/backend"
 import { attrs, signature, vaList } from "../backend/abi"
 import { Gen, Val, float, global, int, mask, object } from "./gen"
 import { CError, Tok, precedence } from "./lex"
 import { character, strings } from "./literal"
 import { os } from "../target"
-import { labelPrefix } from "./predef"
+import { bare, labelPrefix } from "./predef"
 import * from "./type"
 
 export interface Tokens { next(): Tok }
@@ -626,7 +626,7 @@ export class Parser {
 	/// One attribute of an __attribute__ list: a name, maybe with arguments. Most are ignored.
 	private attr(a: Attrs) {
 		const t = this.next()
-		const name = strip(t.text, "__")
+		const name = bare(t.text)
 		switch (name) {
 			case "packed": a.packed = true
 			case "gnu_inline": a.gnuInline = true
@@ -652,7 +652,7 @@ export class Parser {
 			case "vector_size": throw CError.at(t, "vector types are not supported")
 			case "mode":
 				this.expect("(")
-				a.mode = intMode(strip(this.next().text, "__"))
+				a.mode = intMode(bare(this.next().text))
 				this.expect(")")
 			case "aligned": if (this.eat("(")) {
 				a.align = max(a.align, this.constant() as i32)

@@ -1,5 +1,6 @@
 //! The host's macros, and the builtins, attributes and features __has_builtin, __has_attribute and __has_feature answer 1 for.
 
+import { endsWith, startsWith } from "../../std/algo"
 import { Arch, Os } from "../../std/os"
 
 /// The builtins Parser.builtin implements, which __has_builtin answers 1 for. Any other __builtin_X calls
@@ -18,6 +19,12 @@ export const builtins = ["__builtin_va_start", "__builtin_va_end", "__builtin_va
 
 /// The attributes that change code, which __has_attribute answers 1 for; the others are ignored.
 export const attributes = ["aligned", "always_inline", "gnu_inline", "packed"]
+
+/// name without the __ GNU C lets wrap an attribute's name or argument: packed for __packed__.
+export function bare(name: string): string {
+	const wrapped = name.length > 4 && startsWith(name, "__") && endsWith(name, "__")
+	return if (wrapped) name.slice(2, name.length - 2) else name
+}
 
 /// What the symbols of os prefix C names with.
 export function labelPrefix(os: Os): string { return if (os == "macos") "_" else "" }
