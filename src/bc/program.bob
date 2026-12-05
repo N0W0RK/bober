@@ -220,9 +220,6 @@ export class Program {
 	/// Monomorphized as the units of a world (src/bober.bob's relink), the hash of it, which their symbols are named by;
 	/// else 0.
 	world: u64 = 0
-	/// Of those, by path, the entry of each module the world's unit holds (src/bober.bob's keep): its path, its unit's
-	/// version, its facts and its marks of what mono decides (Module.marks), each 8 bytes.
-	fold = new HashMap[string, [string, string, string, string]]()
 	/// Lowered of part of its world (src/bober.bob's ofWorld), the module at a path not lowered, linked as asked, else
 	/// -1; null if whole.
 	need: ((path: string) => i32) | null = null
