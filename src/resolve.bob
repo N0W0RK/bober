@@ -1184,7 +1184,10 @@ class Copy {
 			} else {
 				this.eq(o)
 			}
-			case op.Lt, op.Gt, op.Le, op.Ge, op.Same: this.plain(o, 2, kind.Bool)
+			case op.Lt, op.Gt, op.Le, op.Ge: if (!this.arith(o)) {
+				this.plain(o, 2, kind.Bool)
+			}
+			case op.Same: this.plain(o, 2, kind.Bool)
 			case op.And, op.Or:
 				const y = this.bool(this.top())
 				const x = this.bool(this.stack[this.stack.length - 2])
@@ -1192,7 +1195,7 @@ class Copy {
 					this.take()
 					this.take()
 					this.known(truth(if (o == op.And) x + y == 2 else x + y > 0))
-				} else {
+				} else if (!this.arith(o)) {
 					this.plain(o, 2, this.stack[this.stack.length - 2].t)
 				}
 			case op.Pow:
@@ -1206,12 +1209,15 @@ class Copy {
 				const a = this.stack[this.stack.length - 2]
 				if (held(p, a.t) == kind.String) {
 					this.concat(a)
-				} else {
+				} else if (!this.arith(o)) {
 					this.plain(o, 2, a.t)
 				}
-			case op.Sub, op.Mul, op.Div, op.Rem, op.Xor, op.Shl, op.Shr: this.plain(o, 2,
-				this.stack[this.stack.length - 2].t)
-			case op.Neg: this.plain(o, 1, this.top().t)
+			case op.Sub, op.Mul, op.Div, op.Rem, op.Xor, op.Shl, op.Shr: if (!this.arith(o)) {
+				this.plain(o, 2, this.stack[this.stack.length - 2].t)
+			}
+			case op.Neg: if (!this.arith(o)) {
+				this.plain(o, 1, this.top().t)
+			}
 		}
 	}
 
@@ -1514,6 +1520,10 @@ class Copy {
 			// Literal t's value, an i64 as reflection gives it, held as its base.
 			this.take()
 			this.known(this.ins.valueOf(t))
+		} else if (c?.op == op.Int && kind.isInt(held(this.p, c!.a)) && kind.isInt(held(this.p, t))) {
+			// An integer cast to another, wrapping as it runs.
+			this.take()
+			this.known(new Known(new Op(op.Int, t, this.p.int(wrap(held(this.p, t), this.p.ints[c!.b])))))
 		}
 		const spelled = this.spelled(t)
 		if (spelled && this.top().v?.op?.op == op.Str) {
@@ -1551,6 +1561,52 @@ class Copy {
 		if (o == op.Ne) {
 			this.plain(op.Not, 1, kind.Bool)
 		}
+	}
+
+	/// Folds op o of the known integers on top, two or a Neg's one, wrapping as they run ([Binary operators]); returns
+	/// whether it did, not of a division by 0, which traps.
+	private arith(o: Opcode): bool throws CompileError {
+		const p = this.p
+		const y = this.top().v?.op
+		const x = if (o == op.Neg) y else this.stack[this.stack.length - 2].v?.op
+		const t = if (x?.op == op.Int) held(p, x!.a) else kind.None
+		const b = if (y?.op == op.Int) p.ints[y!.b] else 0
+		if (y?.op != op.Int || !kind.isInt(t) || (o == op.Div || o == op.Rem) && b == 0) {
+			return false
+		}
+		const a = p.ints[x!.b]
+		this.take()
+		if (o != op.Neg) {
+			this.take()
+		}
+		const signed = kind.isSigned(t)
+		const less = (l: i64, r: i64) => if (signed) l < r else (l as u64) < (r as u64)
+		if (o == op.Lt || o == op.Gt || o == op.Le || o == op.Ge) {
+			this.known(truth(switch (o) {
+				case op.Lt: less(a, b)
+				case op.Gt: less(b, a)
+				case op.Le: !less(b, a)
+				default: !less(a, b)
+			}))
+			return true
+		}
+		// The count of a shift modulo the width.
+		const n = b & ((kind.width(t) - 1) as i64)
+		const r = switch (o) {
+			case op.Add: a + b
+			case op.Sub: a - b
+			case op.Mul: a * b
+			case op.Div: if (signed) a / b else ((a as u64) / (b as u64)) as i64
+			case op.Rem: if (signed) a % b else ((a as u64) % (b as u64)) as i64
+			case op.And: a & b
+			case op.Or: a | b
+			case op.Xor: a ^ b
+			case op.Shl: a << n
+			case op.Shr: if (signed) a >> n else ((a as u64) >> (n as u64)) as i64
+			default: -a
+		}
+		this.known(new Known(new Op(op.Int, x!.a, p.int(wrap(t, r)))))
+		return true
 	}
 
 	/// The string a known value is, a Str.
@@ -1809,3 +1865,9 @@ function elem(p: Program, t: i32, i: i32): i32 {
 
 /// t as a value of it is held: a distinct type as its base (src/check.bob, [Type aliases]).
 function held(p: Program, t: i32): i32 { return if (p.kind(t) == kind.Alias) p.baseOf(t) else t }
+
+/// v as an integer of kind t holds it, the bits above t's width those of its sign if t is signed, else 0.
+function wrap(t: i32, v: i64): i64 {
+	const s = (64 - kind.width(t)) as i64
+	return if (kind.isSigned(t)) (v << s) >> s else (((v as u64) << (s as u64)) >> (s as u64)) as i64
+}
