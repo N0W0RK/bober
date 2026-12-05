@@ -22,6 +22,10 @@ int bober_lldb_server(int n, const char **args);
 /// Moves function f to the front of its module's functions.
 void bober_first(LLVMValueRef f);
 
+/// A module, in m's context, of the n globals defs of m, each defined as there, of each other global of m they use a
+/// declaration, and of llvm.compiler.used those of defs it lists.
+LLVMModuleRef bober_part(LLVMModuleRef m, LLVMValueRef *defs, size_t n);
+
 #ifdef __cplusplus
 }
 #endif
