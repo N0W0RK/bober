@@ -1,6 +1,6 @@
 //! Tests of src/bober.bob's builds into the image, which keeps what it holds across them.
 
-import { endsWith, indexOf, sort, startsWith, unique } from "../std/algo"
+import { endsWith, indexOf, lastIndexOf, sort, startsWith, unique } from "../std/algo"
 import { fromCString } from "../std/c"
 import { HashMap } from "../std/collections/hashmap"
 import { exists, mkdirAll, open, remove, stat } from "../std/fs"
@@ -9,7 +9,7 @@ import { os } from "../std/os"
 import * as process from "../std/process"
 import { replace, split } from "../std/string"
 import { Build, Compile, Run, build, compileUnit, format, ignored, machine, monoKept, monoRead, onUnit, programs,
-	reconcile, toolchain, yamlOf } from "./bober"
+	reconcile, reconciling, toolchain, yamlOf } from "./bober"
 import { LLVM } from "./backend/llvm"
 import { decoding, writeUnit } from "./bc/file"
 import { checking } from "./check"
@@ -71,11 +71,13 @@ function built(files: [string, string][], level = "-O1", main = "main.bob"): str
 	}
 }
 
-/// Has reconcile compile by LLVM the modules of the units home's builds left due.
+/// Has reconcile compile by LLVM what home's last build found unchanged, if anything.
 function reconciled() {
 	dir = `${home()}/build`
 	try {
-		reconcile()
+		if (reconciling != null) {
+			reconcile(reconciling!)
+		}
 	} finally {
 		dir = "build"
 	}
@@ -182,15 +184,23 @@ ${sizes}	const b = new Box[i32](2)
 `
 }
 
-/// The specs of the modules whose unit of level, as "^G@", home's image holds.
-function specs(level: string): string[] {
-	return held().filter(o => indexOf(o, level) > 0).map(o => split(o, level)[0])
+/// Of the unit u, which apart made, its maker, O1 or O2; else "".
+function madeBy(u: string): string {
+	return if (endsWith(u, ".O1") || endsWith(u, ".O2")) u.slice(u.length - 2, u.length) else ""
 }
 
-/// Whether of each module whose glue home's image holds, LLVM's unit is held, if llvm, else of none.
-function by(llvm: bool): bool { return specs("^G@").every(s => specs("^O2@").includes(s) == llvm) }
+/// Whether home's image holds units apart, LLVM's all if llvm, else TPDE's.
+function by(llvm: bool): bool {
+	const us = held().filter(u => madeBy(u) != "")
+	return us.length > 0 && us.every(u => madeBy(u) == (if (llvm) "O2" else "O1"))
+}
 
-test "with no level a function is compiled by TPDE, a module once a build finds it unchanged by LLVM in reconcile" {
+/// Whether home's image holds a unit of home's file TPDE made, if tpde, else LLVM.
+function of(file: string, tpde: bool): bool {
+	return held().some(u => startsWith(u, `${home()}/${file}^`) && madeBy(u) == (if (tpde) "O1" else "O2"))
+}
+
+test "with no level a function is compiled by TPDE, by LLVM in reconcile once a build finds its module unchanged" {
 	const made: string[] = []
 	onUnit = x => {
 		made.push(x.name)
@@ -198,24 +208,26 @@ test "with no level a function is compiled by TPDE, a module once a build finds 
 	anew()
 	try {
 		built(files(1), "")
-		assert specs("^G@").length > 0 && by(false)
+		assert by(false)
 		built([], "")
 		assert by(false)
-		assert made.length > 0 && made.every(u => indexOf(u, "^O2@") < 0) // no LLVM in a build
+		assert made.length > 0 && made.every(u => madeBy(u) != "O2") // no LLVM in a build
 		reconciled()
 		assert by(true)
 		built([], "")
 		built([["lib.bob", replace(lib, "return f(i32)", "return f(i64)")]], "")
-		assert !specs("^O2@").some(s => startsWith(s, `${home()}/lib.bob^`))
-		reconciled() // of no unit due, as the edited one's build made it
-		assert !by(true)
+		assert of("lib.bob", true)
+		reconciled() // of no module found unchanged, as the edited one's build made its units
+		assert of("lib.bob", true)
 		built([], "")
 		reconciled()
 		assert by(true)
 		built([], "-O1")
-		assert by(false) // of units apart, not -O2's of the module
-		built([["lib.bob", lib]], "-O2")
-		assert specs("^O2@").length > 0 && held().every(o => indexOf(o, "^O1@") < 0 && indexOf(o, "^G@") < 0)
+		assert by(true) // of the same versions
+		built([["lib.bob", lib]], "-O1")
+		assert of("lib.bob", true)
+		built([], "-O2")
+		assert by(true)
 	} finally {
 		onUnit = null
 	}
@@ -227,10 +239,7 @@ function printed(files: [string, string][] = []): string {
 	return readFile(`${home()}/out`)!
 }
 
-/// Whether LLVM's unit of home's file is held.
-function llvm(file: string): bool { return specs("^O2@").some(s => startsWith(s, `${home()}/${file}^`)) }
-
-test "with no level, after reconcile an edit of a function makes its unit and its module's glue, LLVM's of another linked" {
+test "with no level, after reconcile an edit of a function makes its unit and its module's glue, LLVM's of others linked" {
 	// a let and a const, of which LLVM's unit and the units apart each have a copy, and enough garbage to collect
 	const lib = (f: i32) => `let kept: string[] = []\nconst names = ["a", "b"]\n
 export function f(): i32 { return ${f} }\n
@@ -252,23 +261,23 @@ export function g(): string {\n\tfor (const i of 0 ... 99999) {\n\t\tkept.push(\
 		onUnit = null
 	}
 	assert made.length == 2 && made.every(u => startsWith(u, `${home()}/lib.bob^`)) && indexOf(made[0], "^G@") > 0
-		&& indexOf(made[1], ":f^O1@") > 0
-	assert !llvm("lib.bob") && llvm("main.bob")
-	built([], "-O1") // its units apart linked
-	assert by(false) && asAnew()
+		&& indexOf(made[1], ":f@") > 0 && made.every(u => madeBy(u) == "O1")
+	assert of("lib.bob", false) && !of("main.bob", true) // of g
+	built([], "-O1")
+	assert asAnew()
 }
 
-test "with no level given, -O1 after reconcile unlinks LLVM's units, monomorphizing none of the modules" {
+test "with no level given, -O1 after reconcile links LLVM's units, monomorphizing none of the modules" {
 	anew()
 	built(files(1), "")
 	built([], "")
 	const all = monoKept
 	reconciled()
 	built([], "-O1")
-	assert all > 0 && monoKept == all && specs("^O2@").length == 0
+	assert all > 0 && monoKept == all && by(true)
 }
 
-test "with no level given, builds after -O2 keep the modules unchanged, but once those it compiled anew" {
+test "-O2 compiles anew by LLVM the modules of the units TPDE made, which builds with no level given keep" {
 	anew()
 	built(files(1), "")
 	built([], "")
@@ -278,13 +287,14 @@ test "with no level given, builds after -O2 keep the modules unchanged, but once
 	built([], "")
 	assert monoKept == all && by(true)
 	built([["lib.bob", replace(lib, "return f(i32)", "return f(i64)")]], "-O2")
-	built([], "") // of the modules -O2 compiled, their units apart made
-	assert monoKept < all
 	built([], "")
-	assert monoKept == all
+	assert monoKept == all && by(true)
+	built([["lib.bob", lib]], "")
+	built([], "-O2")
+	assert monoKept < all && by(true)
 }
 
-test "a reconcile of a due unit whose module LLVM's unit is linked of compiles nothing" {
+test "a reconcile of modules whose units LLVM made compiles nothing" {
 	anew()
 	built(files(1), "")
 	built([], "")
@@ -680,7 +690,9 @@ function units(): string {
 	sort(defined)
 	const marks = unique(defined)
 	const l = new Linker(machine, format, bytes)
-	const out = names.filter(n => startsWith(n, home())).map(n => `${n}: ${marks.filter(k => l.naming(k).includes(n))}`)
+	// whichever made it (apart)
+	const out = names.filter(n => startsWith(n, home()))
+		.map(n => `${if (madeBy(n) != "") n.slice(0, n.length - 3) else n}: ${marks.filter(k => l.naming(k).includes(n))}`)
 	image.close()
 	sort(out)
 	return out.join("\n")
@@ -798,10 +810,10 @@ test "a build continued with no level given monomorphizes only the modules whose
 	const main = (k: i32) => `import { k } from "./lib"\n\nfunction main() {\n\tprint(\`\${k()} ${k}\`)\n}\n`
 	anew()
 	built([["lib.bob", lib(1)], ["main.bob", main(1)]], "")
-	built([["lib.bob", lib(2)]], "") // of the units of a command before, due, of all but lib
+	built([["lib.bob", lib(2)]], "") // of all but lib, found unchanged
 	assert monoKept > 0
 	reconciled() // monomorphizing those
-	built([["main.bob", main(2)]], "") // of lib, unchanged, due; the others kept
+	built([["main.bob", main(2)]], "") // of lib, found unchanged; the others kept
 	assert monoKept > 0
 	built([["lib.bob", lib(3)]], "")
 	assert monoKept > 0
@@ -840,16 +852,16 @@ export function ones(n: i32, x: One | null): i32 { return if (x == null) n else 
 	assert remade([["main.bob", main(p, " ${three}")]]) == "lib.bob main.bob v.bob"
 }
 
-test "with no level given, LLVM's unit is unlinked as a mark it names is gone, its module's units apart linked" {
+test "with no level given, LLVM's unit of a copy is unlinked as a mark it names is gone, TPDE's made" {
 	const lib = (k: i32) => `export function k[T](): i32 { return ${k} }\n`
 	const main = "import { k } from \"./lib\"\n\nfunction main() { print(`${k[i32]()}`) }\n"
 	anew()
 	built([["lib.bob", lib(1)], ["main.bob", main]], "")
-	built([], "") // unchanged since the command before: due, then LLVM's
+	built([], "") // unchanged since the command before, then LLVM's
 	reconciled()
-	assert llvm("main.bob")
-	assert printed([["lib.bob", lib(2)]]) == "2\n" && !llvm("main.bob")
-	assert printed([["lib.bob", lib(3)]]) == "3\n" && !llvm("main.bob") && asAnew()
+	assert by(true)
+	assert printed([["lib.bob", lib(2)]]) == "2\n" && of("main.bob", true)
+	assert printed([["lib.bob", lib(3)]]) == "3\n" && of("main.bob", true) && asAnew()
 }
 
 /// The files of home a build at -O1, as built does, checked, by name.
@@ -1090,7 +1102,7 @@ test "a program of a package with a file that does not compile keeps the units o
 		["broken/b.bob", main("lib2", "two")]
 	], "-O1", "broken/a.bob")
 	built([], "-O1", "broken/b.bob")
-	const lib2 = () => held().filter(o => startsWith(o, `${home()}/broken/lib2.bob^`) && indexOf(o, "^O1@") > 0)
+	const lib2 = () => held().filter(o => startsWith(o, `${home()}/broken/lib2.bob^`) && indexOf(o, ":") > 0)
 	const units = lib2()
 	built([["broken/c.bob", "const c: i32 = nope\n"]], "-O1", "broken/a.bob")
 	const kept = lib2()
@@ -1314,9 +1326,9 @@ export function view(): { f: (x: i32) => i32 } { return new Holder[i32](x => x +
 function apart(files: [string, string][], main = "main.bob"): string {
 	const made: string[] = []
 	onUnit = x => {
-		const ps = split(replace(x.name, `${home()}/`, ""), "^")
+		const ps = split(replace(x.name.slice(0, lastIndexOf(x.name, "@")), `${home()}/`, ""), "^")
 		const at = (s: string) => indexOf(s, ":") + 1 // past the world
-		const of = ps.slice(1, ps.length - 1).filter(s => at(s) > 0).map(s => s.slice(at(s), s.length))
+		const of = ps.slice(1, ps.length).filter(s => at(s) > 0).map(s => s.slice(at(s), s.length))
 		if (startsWith(x.name, home())) {
 			made.push([ps[0], ...of].join(":"))
 		}
@@ -1810,20 +1822,20 @@ test "compile-unit compiles a unit for the target it was lowered for, or another
 	assert unit("free", "") == 0 && format.read("free.o", readFile(`${at}/free.o`)!).arch == arch
 }
 
-test "reconcile drops LLVM's units of the modules an edit replaced as it compiled them, swapping in the others'" {
+test "reconcile drops LLVM's units of those an edit replaced as it compiled them, swapping in the others'" {
 	anew()
 	built(files(1), "")
 	built([], "")
-	const due = specs("^G@")
 	const units = held()
-	let left: string[] = [] // of the modules due, those all of whose units the edit left
+	let left: string[] = [] // TPDE's units the edit left
+	let made: string[] = [] // and those it made
 	onUnit = x => {
-		if (startsWith(x.name, `${home()}/lib.bob^`) && indexOf(x.name, "^O2@") > 0) {
+		if (startsWith(x.name, `${home()}/lib.bob^`) && madeBy(x.name) == "O2") {
 			onUnit = null
 			built([["lib.bob", replace(lib, "return f(i32)", "return f(i64)")]], "")
-			const now = held()
-			const of = (s: string) => units.filter(u => startsWith(u, `${s}^`) || startsWith(u, `${s}:`))
-			left = due.filter(s => of(s).every(u => now.includes(u)))
+			const now = held().filter(u => madeBy(u) == "O1")
+			left = now.filter(u => units.includes(u))
+			made = now.filter(u => !units.includes(u))
 		}
 	}
 	try {
@@ -1831,15 +1843,16 @@ test "reconcile drops LLVM's units of the modules an edit replaced as it compile
 	} finally {
 		onUnit = null
 	}
-	// those swapped in still; not main, whose copy of lib's described the edit replaced, nor lib
-	assert left.length > 0 && left.length < due.length && left.every(s => specs("^O2@").includes(s))
-	assert !specs("^O2@").some(s => startsWith(s, `${home()}/lib.bob^`) || startsWith(s, `${home()}/main.bob^`))
+	// those swapped in; not those of main's copy of lib's described or of lib's named, which the edit replaced
+	const now = held()
+	const o2 = (u: string) => `${u.slice(0, u.length - 3)}.O2`
+	assert left.length > 0 && made.length > 0 && left.every(u => now.includes(o2(u))) && made.every(u => now.includes(u))
 	built([], "")
 	reconciled()
 	assert by(true)
 }
 
-test "reconcile swaps in LLVM's units each alone, once they do not link together, as one names a body an edit replaced" {
+test "reconcile swaps in LLVM's units but that of a copy whose body an edit replaced meanwhile" {
 	const lib = (k: i32) => `export function k[T](): i32 { return ${k} }\n`
 	const main = "import { k } from \"./lib\"\nimport { o } from \"./o\"\n\nfunction main() { print(`${k[i32]()} ${o()}`) }\n"
 	anew()
@@ -1847,7 +1860,7 @@ test "reconcile swaps in LLVM's units each alone, once they do not link together
 	built([], "")
 	const bc = held().filter(h => startsWith(h, `${home()}/main.bob^bc@`))
 	onUnit = x => {
-		if (indexOf(x.name, "^O2@") > 0) {
+		if (madeBy(x.name) == "O2") {
 			onUnit = null
 			built([["lib.bob", lib(2)]], "")
 		}
@@ -1857,9 +1870,18 @@ test "reconcile swaps in LLVM's units each alone, once they do not link together
 	} finally {
 		onUnit = null
 	}
-	// main's bytecode the same, whose LLVM's unit names k's body as it was: dropped, o's swapped in
-	assert held().filter(h => startsWith(h, `${home()}/main.bob^bc@`)) == bc && !llvm("main.bob") && llvm("o.bob")
+	// main's bytecode the same, whose copy of k LLVM made as it was: dropped, o's swapped in
+	assert held().filter(h => startsWith(h, `${home()}/main.bob^bc@`)) == bc && of("main.bob", true) && of("o.bob", false)
+		&& !of("o.bob", true)
 	assert printed() == "2 5\n"
+}
+
+test "reconcile swaps in LLVM's units of a method named a, which is no archive's" {
+	anew()
+	built([["main.bob", "export class P {\n\ta(): i32 { return 1 }\n}\n\nfunction main() { print(new P().a()) }\n"]], "")
+	built([], "")
+	reconciled()
+	assert by(true) && held().some(u => indexOf(u, ":P.a@") > 0)
 }
 
 test "reconcile swaps in nothing in an image another compiler stored, which builds continue" {
