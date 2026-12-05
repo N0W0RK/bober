@@ -39,6 +39,10 @@ class: Alias["b", "build"]
 `
 }
 
+test "a generic named without its type args, as a tag is, is no instance, so has none" {
+	assert Short.args.length == 0 && Alias.args.length == 0
+}
+
 type UserId @Distinct = i64
 type Name @Distinct = string
 type Id[T] @Distinct = i64

@@ -445,11 +445,9 @@ export class Instances {
 			case "doc": return new Known(new Op(op.Str, if (named) p.decls[d].doc else 0))
 			case "tags": return if (named) this.tags(d, p.b(t)) else array([])
 			case "args":
+				// A generic named without its args, as a tag is, is no instance.
 				const env = if (named) p.lists[p.b(t)] else []
-				const n = if (named) p.decls[d].params.length else 0
-				if (env.length < n) {
-					throw this.error(`${showType(p, t)} has fewer type args than params`)
-				}
+				const n = if (env.length > 0) p.decls[d].params.length else 0
 				return array(env.slice(env.length - n, env.length).map(typeValue))
 			case "base", "elem":
 				const r = p.type(kind.Member, t, p.intern(name))
