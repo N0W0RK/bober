@@ -1089,11 +1089,11 @@ function monomorphized(mains: string[], tests: bool, f: Compile, whole: bool): [
 	}
 }
 
-/// Marks kept (Module.kept), its facts and uses read from the world's fold unit (Program.fold), each of p's modules
-/// but those of the paths stale of which the image holds the unit as relink names it, or the bytecode alone, and the
-/// fold unit the facts of that version; but those whose unit names a mark of p's modules' decls (Program.marks) that
-/// one of another version or a module gone defined but none of p's does; none if none, or the mark of builtin/'s
-/// signatures is another. Returns whether each is kept by its unit.
+/// Marks kept (Module.kept), its facts and uses read from its record (recorded), each of p's modules but those of the
+/// paths stale of which the image holds the unit as relink names it, or the bytecode alone, and a record of that
+/// version; but those whose unit names a mark of p's modules' decls (Program.marks) that one of another version or a
+/// module gone defined but none of p's does; none if none. Returns whether each is kept by its unit; null if p is
+/// lowered of part of its world and a record is of another mark of builtin/'s signatures.
 function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool): bool[] | null {
 	const units = p.modules.map(_ => false)
 	if (decoded == null || none) {
@@ -1102,11 +1102,6 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 	const l = decoded![1]
 	const has = (name: string) => l.holds(key(name)).includes(name)
 	try {
-		const fold = folded(p.world)
-		if (fold == null || fold![0] != marker(p.marks[1])) {
-			return if (p.need != null) null else units
-		}
-		p.fold = fold![1]
 		// Of the modules of another version, the units held and the marks their decls define now.
 		const old = gone(p, l)
 		const defined = new Set()
@@ -1117,14 +1112,16 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 			const v = unitVersion(p, m, x.bc, tuned)
 			const [bc, opt] = [`${x.path}^bc@${fnv(madeOf(p, m, x.bc))}`, `${spec}^O2${v}`]
 			const alone = has(bc)
-			const e = p.fold.get(x.path)
-			if (e == null || e![1] != v) {
+			const e = recorded(l, x.path, p.world)
+			if (p.need != null && !endsWith(e[0], marker(p.marks[1]))) {
+				return null // of other signatures of builtin/'s
+			} else if (e[0] != `${v}${marker(p.marks[1])}`) {
 				old.append([...l.holds(`${spec}^O2`), ...l.holds(`${spec}^G`)].filter(h => h != opt))
 				for (const h of [...p.marks[0][m], anchor(p, m)]) {
 					defined.add(marker(h))
 				}
 			} else if (!stale.includes(x.path)) {
-				// at -O2 LLVM's unit of its version, else its glue of the version the fold unit has, and if due, LLVM's
+				// at -O2 LLVM's unit of its version, else its glue of the version its record has, and if due, LLVM's
 				units[m] = if (f.O2) has(opt)
 					else alone && l.holds(`${spec}^G`).length > 0 && (has(opt) || !f.due.has(bc))
 				x.kept = units[m] || alone
@@ -1135,7 +1132,7 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 		}
 		for (const x of if (p.need == null) p.modules.filter(x => x.kept) else []) {
 			try {
-				readFacts(p, p.fold.get(x.path)![2])
+				readFacts(p, recorded(l, x.path, p.world)[1])
 			} catch (e: ParseError) {
 				x.kept = false // its facts name a decl or module gone: made again, as a stale one is
 			}
@@ -1172,18 +1169,18 @@ function changed(p: Program): i32[] {
 	return naming(p, l, held, "~~", n => !now.has(n)).filter(m => p.modules[m].kept)
 }
 
-/// The units l holds of the modules the world's fold unit holds the facts of (Program.fold) that p lacks: gone; none if
-/// p is lowered of part of its world, which lacks those it did not link.
+/// The units l holds of the modules of p's world it holds the record of (recordedPaths) that p lacks: gone; none if p
+/// is lowered of part of its world, which lacks those it did not link.
 function gone(p: Program, l: Linker): string[] {
 	const out: string[] = []
 	if (p.need != null) {
 		return out
 	}
-	for (const e of p.fold.values().filter(e => p.module(e[0]) < 0)) {
-		for (const v of ["O2", "G"]) {
-			out.append(l.holds(`${e[0]}^${p.world}^${v}`))
+	for (const path of recordedPaths(l, p.world).filter(path => p.module(path) < 0)) {
+		for (const v of ["O2", "G", "M"]) {
+			out.append(l.holds(`${path}^${p.world}^${v}`))
 		}
-		out.append(l.holds(`${e[0]}^bc`)) // unless -O2, a program's too
+		out.append(l.holds(`${path}^bc`)) // unless -O2, a program's too
 	}
 	return out
 }
@@ -1197,7 +1194,7 @@ function naming(p: Program, l: Linker, units: string[], of: string,
 		for (const n of l.defines(u, of).filter(gone)) {
 			for (const v of l.naming(n)) {
 				const m = p.module(home(v))
-				if (m < 0 && p.need != null && p.fold.has(home(v))) {
+				if (m < 0 && p.need != null && l.holds(`${home(v)}^${p.world}^M`).length > 0) {
 					throw new CompileError(`${home(v)} names ${n}`)
 				} else if (m >= 0 && !out.includes(m)) {
 					out.push(m)
@@ -1211,14 +1208,15 @@ function naming(p: Program, l: Linker, units: string[], of: string,
 /// The marks of what mono decides that p's modules name (decided), which the world's marks unit defines.
 function derived(p: Program): string[] {
 	const hs: u64[] = []
-	for (const ms of if (p.need == null) p.modules.map(x => x.marks) else p.fold.values().map(e => unmarked(e[3]))) {
+	for (const ms of if (p.need == null) p.modules.map(x => x.marks)
+		else recordedPaths(decoded![1], p.world).map(path => unmarked(recorded(decoded![1], path, p.world)[2]))) {
 		hs.append(ms)
 	}
 	sort(hs)
 	return unique(hs).map(h => decided(p, h))
 }
 
-/// The marks of what mono decides, of each 8 bytes, as relink keeps them (Program.fold); and those marks.
+/// The marks of what mono decides, of each 8 bytes, as a record keeps them (record); and those marks.
 function marked(hs: u64[]): string {
 	const w = new Writer()
 	for (const h of hs) {
@@ -1235,23 +1233,23 @@ function unmarked(bytes: string): u64[] {
 	return hs
 }
 
-/// Of p lowered of part of its world, whether module x, monomorphized again, has the facts, uses and marks the fold
-/// unit holds of it, so that what mono decided of all, which it did not decide again, is as it was; kept, whether its
+/// Of p lowered of part of its world, whether module x, monomorphized again, has the facts, uses and marks of its
+/// record (recorded), so that what mono decided of all, which it did not decide again, is as it was; kept, whether its
 /// marks are of those.
 function same(p: Program, x: Module): bool {
-	const e = p.fold.get(x.path)
-	if (e != null && x.kept) {
-		const was = unmarked(e![3])
+	const e = recorded(decoded![1], x.path, p.world)
+	if (e[0] != "" && x.kept) {
+		const was = unmarked(e[2])
 		return x.marks.every(h => was.includes(h)) // of the methods of it spreads bind, those of modules not read lacking
 	}
-	if (e == null || marked(x.marks) != e![3]) {
+	if (e[0] == "" || marked(x.marks) != e[2]) {
 		return false
 	}
 	const [facts, uses] = [x.facts, x.uses]
 	const now = digest(p, x)
 	const n = p.modules.length
 	try {
-		readFacts(p, e![2]) // as sought read it, which linked the modules it names
+		readFacts(p, e[1]) // as sought read it, which linked the modules it names
 	} catch (e: ParseError) {
 		return false
 	}
@@ -1261,8 +1259,8 @@ function same(p: Program, x: Module): bool {
 	return now == was && p.modules.length == n
 }
 
-/// Of p lowered of part of its world, read from the fold unit's entries (Program.fold), the facts and uses of each
-/// module of the program of mains as it was, linking the modules they name (Program.need); false if one is not of it.
+/// Of p lowered of part of its world, read from their records (recorded), the facts and uses of each module of the
+/// program of mains as it was, linking the modules they name (Program.need); false if one has none.
 function sought(p: Program, mains: i32[]): bool {
 	const done = new HashMap[i32, bool]()
 	const lowered = p.modules.map(x => p.module(x.path))
@@ -1274,11 +1272,11 @@ function sought(p: Program, mains: i32[]): bool {
 			}
 			for (const m of todo) {
 				done.set(m, true)
-				const e = p.fold.get(p.modules[m].path)
-				if (e == null) {
+				const e = recorded(decoded![1], p.modules[m].path, p.world)
+				if (e[0] == "") {
 					return false
 				}
-				readFacts(p, e![2])
+				readFacts(p, e[1])
 			}
 		}
 	} catch (e: ParseError) {
@@ -1286,23 +1284,34 @@ function sought(p: Program, mains: i32[]): bool {
 	}
 }
 
-/// Of the image as lowering read it (decoded), the world's fold unit, copied, as another build may write the image in
-/// place before relink reads it: the mark of builtin/'s signatures it was made with and its entries (Program.fold);
-/// null if none.
-function folded(world: u64): [string, HashMap[string, [string, string, string, string]]] | null throws ParseError {
-	const fold = if (decoded == null) [] else decoded![1].holds(`bober.fold.${world}`)
-	if (fold.length != 1) {
-		return null
+/// What mono settles module m by, which relink keeps of it, unless -release, as <path>^<world>^M@<hash>: the version
+/// of its unit and the mark of builtin/'s signatures, its facts and uses (writeFacts), and its marks (Module.marks).
+function record(p: Program, m: i32, version: string): string {
+	const w = new Writer()
+	for (const bytes of [version, writeFacts(p, m), marked(p.modules[m].marks)]) {
+		w.uleb(bytes.length as u64)
+		w.raw(bytes)
 	}
-	const r = new Reader(decoded![1].sections("bober_fold", key(fold[0])).join("").copy())
-	const text = () => r.raw(r.uleb() as i32)
-	const mark = text()
-	const entries = new HashMap[string, [string, string, string, string]]()
-	while (r.pos < r.bytes.length) {
-		const e = [text(), text(), text(), text()]
-		entries.set(e[0], [e[0], e[1], e[2], e[3]])
+	return w.bytes
+}
+
+/// Of the module at path of the world, its record (record) l holds, copied, as another build may write the image in
+/// place; all empty if none or unreadable.
+function recorded(l: Linker, path: string, world: u64): [string, string, string] {
+	const s = l.sections("bober_record", `${path}^${world}^M`)
+	try {
+		const r = new Reader(if (s.length == 1) s[0].copy() else "")
+		const text = () => r.raw(r.uleb() as i32)
+		return [text(), text(), text()]
+	} catch (e: ParseError) {
+		return ["", "", ""]
 	}
-	return [mark, entries]
+}
+
+/// The paths of the modules of the world whose record l holds (recorded).
+function recordedPaths(l: Linker, world: u64): string[] {
+	const end = `^${world}^M`
+	return l.objects().map(n => key(n)).filter(k => endsWith(k, end)).map(k => k.slice(0, k.length - end.length))
 }
 
 /// The mark of hash h of what mono decides (Module.marks), of p's world, as another's of the same hash is of other
@@ -1459,43 +1468,36 @@ function ofWorld(mains: string[], includes: string[], partial = false): Program 
 }
 
 /// Of world w, that of hash world, what lower lowers for mains, the rest linked as asked (Program.need): mains,
-/// builtin/'s, and those of the world's fold unit (folded) of a source other than the Lift's cache holds (Lift.heads)
-/// but the bundle's, with the fold unit's entries the Program's (Program.fold); null, all, if one of w is not of the
-/// fold unit, or one of it of another source is neither.
+/// builtin/'s, and those of the world with a record (recordedPaths) of a source other than the Lift's cache holds
+/// (Lift.heads) but the bundle's, the Program's world set; null, all, if one of w has no record, or one of another
+/// source is neither.
 function partly(w: string[], mains: string[], world: u64): (lift: Lift) => string[] | null {
 	return lift => {
-		try {
-			const fold = folded(world)
-			const ws = new HashMap[string, bool]()
-			for (const x of w) {
-				ws.set(normal(x), true)
-			}
-			if (fold == null || w.some(x => !fold![1].has(normal(x)))) {
-				return null
-			}
-			const paths = fold![1].values().map(e => e[0])
-			const fresh = paths.filter(x => !lift.heads.has(x) && !lift.bundle.has(x))
-			if (fresh.some(x => endsWith(x, ".bob") && !ws.has(x) && !builtin(x))) {
-				return null
-			}
-			lift.prog.fold = fold![1]
-			return [...mains, ...fresh.filter(x => endsWith(x, ".bob")), ...paths.filter(builtin)]
-		} catch (e: ParseError) {
+		const paths = if (decoded == null) [] else recordedPaths(decoded![1], world)
+		const has = new Set(paths)
+		const ws = new Set(w.map(x => normal(x)))
+		if (ws.items.some(x => !has.has(x))) {
 			return null
 		}
+		const fresh = paths.filter(x => !lift.heads.has(x) && !lift.bundle.has(x))
+		if (fresh.some(x => endsWith(x, ".bob") && !ws.has(x) && !builtin(x))) {
+			return null
+		}
+		lift.prog.world = world
+		return [...mains, ...fresh.filter(x => endsWith(x, ".bob")), ...paths.filter(builtin)]
 	}
 }
 
 /// Of the Lift of part of a world (partly), whether each module lowered anew but builtin/'s has the classes (shapes)
-/// its fold unit's entry has, which mono marks: else one may newly fit an interface the code of others converts into,
+/// its record has (recorded), which mono marks: else one may newly fit an interface the code of others converts into,
 /// which mono of part of a world does not decide again (src/mono.bob's settle).
 function within(lift: Lift): bool {
 	const p = lift.prog
 	sigMarks(p)
 	const shape = shapes(p)
 	return p.modules.filter(x => x.bc == "" && x.source != 0 && !builtin(x.path)).every(x => {
-		const e = p.fold.get(x.path)
-		return e == null || unmarked(e![3]).includes(shape[p.module(x.path)])
+		const e = recorded(decoded![1], x.path, p.world)
+		return e[0] == "" || unmarked(e[2]).includes(shape[p.module(x.path)])
 	})
 }
 
@@ -1791,35 +1793,13 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 	}
 	// The marks of each module's decls, which its unit defines; and of the signatures of builtin/'s
 	// decls, whose functions emit calls unasked, which no bytecode names, and of what mono decides (derived), which a
-	// unit of the world's defines (marksUnit), which each program of it shares. Another, the fold unit, holds after
-	// that one each module's path, its unit's version, its facts and marks (Program.fold), and the units of modules gone
-	// are unlinked; of a world lowered in part, the others' as they were.
+	// unit of the world's defines (marksUnit), which each program of it shares; and the units of modules gone are
+	// unlinked.
 	const [defs, lang] = p.marks
 	const now = p.derived
 	if (!c.release) {
-		const w = new Writer()
-		const text = (bytes: string) => {
-			w.uleb(bytes.length as u64)
-			w.raw(bytes)
-		}
-		text(marker(lang))
-		const order = p.modules.map(x => x.path)
-		order.append(p.fold.values().map(e => e[0]).filter(path => p.need != null && p.module(path) < 0))
-		sort(order)
-		for (const path of order) {
-			const m = p.module(path)
-			const e = if (m < 0 || p.modules[m].kept) p.fold.get(path)!
-				else [path, unitVersion(p, m, p.modules[m].bc, learned), writeFacts(p, m), marked(p.modules[m].marks)]
-			for (const bytes of e) {
-				text(bytes)
-			}
-		}
-		const fold = `bober.fold.${p.world}@${fnv(w.bytes)}`
 		const marks = marksUnit(p)
-		parts.append([fold, marks])
-		if (lacks(fold)) {
-			l.add(cached(new Object(fold, machine.arch), "", "", w.bytes))
-		}
+		parts.push(marks)
 		if (lacks(marks)) {
 			const x = new Object(marks, machine.arch)
 			x.sections.push(new Section(".rodata", Const))
@@ -1868,6 +1848,16 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		if ((fine || !ms.includes(m)) && lacks(name)) {
 			l.add(cached(new Object(name, machine.arch), bc, bound.get(path)?.bytes(path) ?? "", ""))
 		}
+		// Unless -release, of one monomorphized anew, its record; if not the program's and of another version than the
+		// record held, its glue and LLVM's unit unlinked, being of what it was.
+		const spec = symbolPath(p, m)
+		const v = unitVersion(p, m, bc, learned) + marker(lang)
+		const r = if (c.release || p.modules[m].kept) "" else record(p, m, v)
+		const f = `${spec}^M@${fnv(r)}`
+		const stale = r != "" && !ms.includes(m) && recorded(l, path, p.world)[0] != v
+		if (r != "" && lacks(f, if (stale) [key(f), `${spec}^G`, `${spec}^O2`] else [key(f)])) {
+			l.add(cached(new Object(f, machine.arch), "", "", r))
+		}
 		if (!ms.includes(m)) {
 			continue
 		}
@@ -1876,7 +1866,6 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		// names.
 		const own = if (c.release) `${signatures(p, m, bodies)[0]}` else ""
 		const version = unitVersion(p, m, bc, `${own}${learned}${facts.nounwind.get(m) ?? ""}`)
-		const spec = symbolPath(p, m)
 		const opt = if (c.release) `${path}^R${version}` else `${spec}^O2${version}`
 		parts.push(name)
 		if (fine) {
@@ -1907,9 +1896,10 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		units.set(opt, [m, bc])
 	}
 	// A unit held that names a mark the units unlinked defined but none of the program's does is unlinked, as what of
-	// another it is made of changed, and at -O2 made anew if the program's. Then, with no level given, the modules found
-	// unchanged are due, for reconcile to make LLVM's of: the world's due unit, bober.due.<world>@<hash>, names their
-	// bytecode's units, kept while it names all.
+	// another it is made of changed, and at -O2 made anew if the program's; of a module not the program's, its glue
+	// too, which keep then does not take as its unit. Then, with no level given, the modules found unchanged are due,
+	// for reconcile to make LLVM's of: the world's due unit, bober.due.<world>@<hash>, names their bytecode's units,
+	// kept while it names all.
 	if (!c.release) {
 		try {
 			const unlinked = l.defined("~") // unless -O2 mostly none, and then no mark of the program's is made
@@ -1924,6 +1914,8 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 					l.remove(u)
 					if (apartOf(u) >= 0 && p.modules[apartOf(u)].kept) {
 						throw new Unkept(`the image lacks ${u}`) // which only a module not kept makes
+					} else if (p.module(home(u)) >= 0 && !ms.includes(p.module(home(u)))) {
+						lacks("", [`${symbolPath(p, p.module(home(u)))}^G`])
 					}
 					if (units.has(u)) {
 						made.push(u)
@@ -2036,7 +2028,8 @@ let reconciles = false
 /// What the world's due unit of key k, as l holds it, notes.
 function noted(l: Linker, k: string): Due[] {
 	try {
-		return l.sections("bober_fold", k).map(s => decodeJson[Due](s.copy())) // not the image's, which may be written
+		// copied, not the image's, which may be written
+		return l.sections("bober_record", k).map(s => decodeJson[Due](s.copy()))
 	} catch (e: ParseError) {
 		return []
 	}
@@ -2161,7 +2154,7 @@ function swap(xs: [string, Object][]): bool {
 }
 
 /// What swap does of xs together: by a copy, never in place, which would tear what a build reads of the image unlocked
-/// (keep, folded), with the image locked alone, lest it replace a copy a build writes meanwhile.
+/// (keep, recorded), with the image locked alone, lest it replace a copy a build writes meanwhile.
 function swapAll(xs: [string, Object][]): bool {
 	const out = `${dir}/image.so`
 	const old = open(out)
@@ -2436,10 +2429,10 @@ function reads(p: Program, m: i32, ds: i32[], bodies: Bodies): u64[] {
 /// The mark of module m of p that its glue defines and its units apart name (apart).
 function anchor(p: Program, m: i32): u64 { return fnv(`${symbolPath(p, m)}^G`) }
 
-/// x, holding a module's bytecode as lowered bc in section bober_bc, its Bound, if any, in bober_bind, the world's
-/// facts, if any, in bober_fold, and the object file made of it, if any, in bober_obj.
-function cached(x: Object, bc: string, bound: string, fold: string, made = ""): Object {
-	for (const [n, bytes] of [["bober_bc", bc], ["bober_bind", bound], ["bober_fold", fold], ["bober_obj", made]]) {
+/// x, holding a module's bytecode as lowered bc in section bober_bc, its Bound, if any, in bober_bind, its record
+/// (record) or the world's due, if any, in bober_record, and the object file made of it, if any, in bober_obj.
+function cached(x: Object, bc: string, bound: string, record: string, made = ""): Object {
+	for (const [n, bytes] of [["bober_bc", bc], ["bober_bind", bound], ["bober_record", record], ["bober_obj", made]]) {
 		if (bytes != "") {
 			const s = new Section(n, Kept)
 			s.bytes = bytes
