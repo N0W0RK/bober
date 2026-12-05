@@ -45,7 +45,6 @@ import { check, checking, deflation, loads, lowered as always, normal } from "./
 import { CompileError, Unkept } from "./error"
 import { formatFile } from "./format"
 import { located } from "./graph"
-import { Backend } from "./backend/backend"
 import { bober_lldb, bober_lldb_server } from "./backend/llvm/lld.h"
 import { LLVM, options, shutdown, triple } from "./backend/llvm"
 import { Tpde } from "./backend/tpde"
@@ -103,7 +102,7 @@ export class Compile @optarg.Cc {
 	headers: ...Headers
 	/// optimize with LLVM
 	release: bool = false
-	/// each module by TPDE, fastest to compile; by default where CI is set
+	/// each function by TPDE, fastest to compile, never then by LLVM; by default where CI is set
 	O1: bool @optarg.Verbose = process.env("CI") != null
 	/// as -O1, each module by LLVM: runs fastest but release, slow to compile; with no level given where CI is not set,
 	/// a module once a command finds it unchanged
@@ -120,9 +119,7 @@ export class Compile @optarg.Cc {
 	tune: string[] @optarg.Verbose = []
 	/// The constants -tune sets.
 	tuned: Tune @optarg.Skip = new Tune()
-	/// The units the command compiled, which it holds but does not find unchanged.
-	compiled: HashMap[string, bool] @optarg.Skip = new HashMap[string, bool]()
-	/// TPDE's units that reconcile has LLVM compile, of the modules mono then does not keep.
+	/// The units of the bytecode of the modules reconcile has LLVM compile, which mono then does not keep.
 	due: HashMap[string, bool] @optarg.Skip = new HashMap[string, bool]()
 }
 
@@ -1118,19 +1115,18 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 			const x = p.modules[m]
 			const spec = symbolPath(p, m)
 			const v = unitVersion(p, m, x.bc, tuned)
-			const [fast, opt] = [`${spec}^O1${v}`, `${spec}^O2${v}`]
-			const alone = has(`${x.path}^bc@${fnv(madeOf(p, m, x.bc))}`)
+			const [bc, opt] = [`${x.path}^bc@${fnv(madeOf(p, m, x.bc))}`, `${spec}^O2${v}`]
+			const alone = has(bc)
 			const e = p.fold.get(x.path)
 			if (e == null || e![1] != v) {
-				old.append([...l.holds(`${spec}^O1`), ...l.holds(`${spec}^O2`),
-					...l.holds(`${spec}^G`)].filter(h => h != fast && h != opt))
+				old.append([...l.holds(`${spec}^O2`), ...l.holds(`${spec}^G`)].filter(h => h != opt))
 				for (const h of [...p.marks[0][m], anchor(p, m)]) {
 					defined.add(marker(h))
 				}
 			} else if (!stale.includes(x.path)) {
-				// at -O1 its glue of the version the fold unit has
-				units[m] = if (f.O1 && !f.O2) alone && l.holds(`${spec}^G`).length > 0
-					else has(opt) || has(fast) && !f.O2 && !f.due.has(fast)
+				// at -O2 LLVM's unit of its version, else its glue of the version the fold unit has, and if due, LLVM's
+				units[m] = if (f.O2) has(opt)
+					else alone && l.holds(`${spec}^G`).length > 0 && (has(opt) || !f.due.has(bc))
 				x.kept = units[m] || alone
 			}
 		}
@@ -1184,10 +1180,10 @@ function gone(p: Program, l: Linker): string[] {
 		return out
 	}
 	for (const e of p.fold.values().filter(e => p.module(e[0]) < 0)) {
-		for (const v of ["O1", "O2", "G"]) {
+		for (const v of ["O2", "G"]) {
 			out.append(l.holds(`${e[0]}^${p.world}^${v}`))
 		}
-		out.append(l.holds(`${e[0]}^bc`)) // at -O1, a program's too
+		out.append(l.holds(`${e[0]}^bc`)) // unless -O2, a program's too
 	}
 	return out
 }
@@ -1337,7 +1333,7 @@ function marksOf(p: Program): [u64[][], u64] {
 	const defs: u64[][] = p.modules.map(_ => [] as u64[])
 	const sigs: u64[] = []
 	for (const d of 0 ... p.decls.length - 1) {
-		// Of its code too, which the unit of an instance of it names, or at -O1 the unit it is in.
+		// Of its code too, which the unit of an instance of it names, or the unit apart it is in.
 		const x = p.decls[d]
 		if (x.sig == 0) {
 			continue
@@ -1678,13 +1674,14 @@ let compiles = [0, 0]
 /// which loads the C library, on macOS the system's with those and libc++ in it, and exports the entries of p's modules
 /// mains. The image is kept (src/link/link.bob), and a build links only what it does not hold: each object is named
 /// by what it is made of, `<what>@<version>`, a module by its bytecode, which has the ABIs of the modules it imports,
-/// and its Bound, `<path>^<world>^O1@`, by its bytecode as monomorphized too, what it instances its local copies, so
+/// and its Bound, `<path>^<world>^O2@`, by its bytecode as monomorphized too, what it instances its local copies, so
 /// that programs share it, -tune specs of those per module; a file, and an archive, which is linked for good, by its
 /// size and when it was written.
-/// A module is compiled by TPDE, or by LLVM as `<path>^<world>^O2@` of the same version, which any build
-/// keeps, at -O2, and with no level given where the image holds TPDE's, a build finding it unchanged: a module's unit
-/// is swapped (Linker.add), so that a swap of it sets no call of another anew, but builtin/'s, which changes only
-/// with bober, and whose calls are the hottest. A release
+/// A module is compiled by TPDE into units apart (apart), unless -O2, and by LLVM as `<path>^<world>^O2@`, at -O2,
+/// and with no level given once a build found it unchanged (reconcile), which any build but at -O1 keeps of the same
+/// version: its definitions take over the weak ones of its units apart, which stay linked, so that an edit compiles but
+/// what it changed. LLVM's unit is swapped (Linker.add), so that a swap of it sets no call of another anew, but
+/// builtin/'s, which changes only with bober, and whose calls are the hottest. A release
 /// build's is the object LLVM makes of it, `<path>^R@`, held as it is for executable, not linked, nor any file:
 /// compiled as its program whole learns (learn), on x86-64 for x86-64-v2 unless baseline, and against builtin/ as it
 /// is, its version of those too. An image that holds all and exports the entries is left as it is. Where the image
@@ -1695,7 +1692,7 @@ let compiles = [0, 0]
 /// `<path>^bc@<version>`, that no build checks it again.
 /// Returns its path, or if pin that of a link to it of this process's, which the launcher removes, by which what the
 /// process runs loads this build's image though another build replaces it; and the version of p's program, the hash of
-/// the names of what it is linked from, TPDE's for LLVM's.
+/// the names of what it is linked from, of a module its bytecode's, whichever backend compiled it.
 function image(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool, o: Options, c = new Compile(),
 	fresh = false): [string, u64] {
 	const out = `${dir}/image.so`
@@ -1770,12 +1767,11 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 			}
 		}
 		for (const i of 0 ... others.length - c.tuned.specs) {
-			lacks("", [`${others[i]}^O1`, `${others[i]}^O2`, `${others[i]}^G`])
+			lacks("", [`${others[i]}^O2`, `${others[i]}^G`])
 		}
 	}
 	const compiler = compilerId()
-	// Of each module's unit, <path>^<world>^O1@<source>.<version>, which names LLVM's of its code too,
-	// <path>^<world>^O2@...; and the unit the program is linked from.
+	// Of each module, LLVM's unit, <path>^<world>^O2@<source>.<version>; and the modules of the program.
 	const ms = program(p, mains)
 	// It is compiled as tuned; a release build's, <path>^R@..., as its program whole learns, as LLVM is
 	// told, and against builtin/ as it is: of those too.
@@ -1785,12 +1781,13 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 			else "")
 	const parts: string[] = []
 	const bodies = new Bodies(p)
-	const fine = c.O1 && !c.O2 && !c.release
-	// At -O1, the program's module whose glue or unit apart u is, if any.
+	const fine = !c.O2 && !c.release
+	// Unless -O2, the program's module whose glue, unit apart or LLVM's unit u is, if any.
 	const apartOf = (u: string) => {
 		const m = p.module(home(u))
 		const spec = if (m >= 0) symbolPath(p, m) else ""
-		return if (fine && ms.includes(m) && (startsWith(u, `${spec}:`) || key(u) == `${spec}^G`)) m else -1
+		const of = startsWith(u, `${spec}:`) || key(u) == `${spec}^G` || key(u) == `${spec}^O2`
+		return if (fine && ms.includes(m) && of) m else -1
 	}
 	// The marks of each module's decls, which its unit defines; and of the signatures of builtin/'s
 	// decls, whose functions emit calls unasked, which no bytecode names, and of what mono decides (derived), which a
@@ -1857,14 +1854,16 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		}
 		archives.push(f)
 	}
-	// Of each unit of the program by name, its module, TPDE's name of it and LLVM's and its bytecode; and those to make.
-	const units = new HashMap[string, [i32, string, string, string]]()
+	// At -O2, of each unit of the program by name, its module and its bytecode; and those to make. With no level given,
+	// the modules found unchanged whose LLVM's unit is not linked, by the name of their bytecode's unit.
+	const units = new HashMap[string, [i32, string]]()
 	const made: string[] = []
+	const found: string[] = []
 	for (const m of 0 ... p.modules.length - 1) {
 		const path = p.modules[m].path
 		const bc = if (p.modules[m].bc != "") p.modules[m].bc else write(p, m, compiler)
-		// Not the program's, or at -O1: what a build links it from alone, <path>^bc@<version>, rather than check it
-		// again.
+		// Not the program's, or unless -O2: what a build links it from alone, <path>^bc@<version>, rather than check
+		// it again.
 		const name = `${path}^bc@${fnv(madeOf(p, m, bc))}`
 		if ((fine || !ms.includes(m)) && lacks(name)) {
 			l.add(cached(new Object(name, machine.arch), bc, bound.get(path)?.bytes(path) ?? "", ""))
@@ -1878,39 +1877,42 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		const own = if (c.release) `${signatures(p, m, bodies)[0]}` else ""
 		const version = unitVersion(p, m, bc, `${own}${learned}${facts.nounwind.get(m) ?? ""}`)
 		const spec = symbolPath(p, m)
-		const [fast, opt] = [`${spec}^O1${version}`, if (c.release) `${path}^R${version}` else `${spec}^O2${version}`]
+		const opt = if (c.release) `${path}^R${version}` else `${spec}^O2${version}`
+		parts.push(name)
 		if (fine) {
-			// At -O1, its glue and units apart (apart), not the others of its spec, which evicts another's if new to
-			// the image.
-			const keys = [`${spec}^G`, `${spec}^O1`, `${spec}^O2`]
-			if (keys.every(k => l.holds(k).length == 0)) {
+			// Its glue and units apart (apart), not the others of its spec, which evicts another's if new to the image;
+			// with no level given, LLVM's unit of its version, if held, at -O1 none.
+			const glue = `${spec}^G`
+			if (l.holds(glue).length == 0 && l.holds(`${spec}^O2`).length == 0) {
 				evict(path, spec)
 			}
-			lacks("", keys.slice(1, 3))
-			if (p.modules[m].kept && l.holds(keys[0]).length == 0) {
-				throw new Unkept(`the image lacks ${keys[0]}`) // which only a module not kept makes
+			const llvm = !lacks(if (c.O1) "" else opt, [`${spec}^O2`])
+			if (p.modules[m].kept && l.holds(glue).length == 0) {
+				throw new Unkept(`the image lacks ${glue}`) // which only a module not kept makes
 			}
-			parts.push(name)
+			if (p.modules[m].kept && !llvm && !c.O1) {
+				found.push(name)
+			}
 			continue
 		}
-		parts.push(fast)
-		const wanted = if (c.release || c.O2 || has(opt)) opt else fast
-		// The others of either backend and the glue at -O1, which define the same symbols.
-		if (lacks(wanted, if (c.release) [`${path}^R`] else [`${spec}^O1`, `${spec}^O2`, `${spec}^G`])) {
+		// The others, which define the same symbols, and once LLVM's is made anew, the glue, of the module before maybe,
+		// its units apart then unlinked with it (anchor).
+		if (lacks(opt, if (c.release) [`${path}^R`] else [`${spec}^O2`])) {
 			if (!c.release) {
+				lacks("", [`${spec}^G`])
 				evict(path, spec)
 			}
-			made.push(wanted)
+			made.push(opt)
 		}
-		units.set(wanted, [m, fast, opt, bc])
+		units.set(opt, [m, bc])
 	}
-	// A unit held that names a mark the units unlinked defined but none of the program's does is made anew, as what of
-	// another it is made of changed, if the program's, TPDE's unless -O2, as after an edit; else unlinked. Then, with no
-	// level given, TPDE's of a command before, which this one finds unchanged, are due, for reconcile to make LLVM's of:
-	// the world's due unit, bober.due.<world>@<hash>, names them, kept while it names all.
+	// A unit held that names a mark the units unlinked defined but none of the program's does is unlinked, as what of
+	// another it is made of changed, and at -O2 made anew if the program's. Then, with no level given, the modules found
+	// unchanged are due, for reconcile to make LLVM's of: the world's due unit, bober.due.<world>@<hash>, names their
+	// bytecode's units, kept while it names all.
 	if (!c.release) {
 		try {
-			const unlinked = l.defined("~") // at -O1 mostly none, and then no mark of the program's is made
+			const unlinked = l.defined("~") // unless -O2 mostly none, and then no mark of the program's is made
 			const defined = new Set(if (unlinked.length == 0) [] else [marker(lang), ...now])
 			for (const m of if (unlinked.length == 0) [] else ms) {
 				for (const h of if (fine) [...defs[m], anchor(p, m)] else defs[m]) {
@@ -1924,9 +1926,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 						throw new Unkept(`the image lacks ${u}`) // which only a module not kept makes
 					}
 					if (units.has(u)) {
-						const again = if (c.O2) u else units.get(u)![1]
-						units.set(again, units.get(u)!)
-						made.push(again)
+						made.push(u)
 					}
 				}
 			}
@@ -1934,7 +1934,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 			due.mains = mains.map(m => p.modules[m].path)
 			due.I = c.headers.I
 			due.tune = c.tune
-			due.units = parts.filter(u => units.has(u) && !c.O1 && has(u) && !c.compiled.has(u))
+			due.units = found
 			const k = `bober.due.${p.world}`
 			const known = (d: Due) => encode([d.mains, d.I, d.tune]) == encode([due.mains, due.I, due.tune])
 				&& due.units.every(u => d.units.includes(u))
@@ -1963,7 +1963,6 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 			return lacks(u)
 		})) {
 			l.add(x)
-			c.compiled.set(x.name, true)
 		}
 		// Its units held that it has no more, as of a copy it no longer makes, unlinked.
 		for (const u of l.naming(marker(anchor(p, m))).filter(u => !now.has(u))) {
@@ -1971,17 +1970,16 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		}
 	}
 	for (const u of if (fine) [] else made) {
-		const [m, _, opt, bc] = units.get(u)!
+		const [m, bc] = units.get(u)!
 		const b = bound.get(p.modules[m].path)?.bytes(p.modules[m].path) ?? ""
 		if (clear != "") {
 			stdout.write(`${clear}[${m + 1}/${p.modules.length}] compiling ${split(p.modules[m].path, ": ")[0]}`)
 		}
 		const marks = if (c.release) [[], []] as [string[], string[]] else unitMarks(p, m, bodies)
-		l.add(unit(p, m, u, o, bc, b, u == opt, c, facts, marks), false, !builtin(p.modules[m].path))
-		c.compiled.set(u, true)
+		l.add(unit(p, m, u, o, bc, b, c, facts, marks), false, !builtin(p.modules[m].path))
 	}
-	// One held that names what none defines would be unlinked: the image is linked anew; at -O1 one apart of a module
-	// kept is made anew.
+	// One held that names what none defines would be unlinked: the image is linked anew; unless -O2, one apart or LLVM's
+	// of a module kept is made anew.
 	l.supply((names, gone) => {
 		const u = gone.find(u => units.has(u))
 		if (u != null) {
@@ -2065,8 +2063,8 @@ function reconcileLater() {
 /// Has LLVM compile the modules of the units due in the image, one at a time and at once, unless
 /// another does, under build/image.reconcile, till none is left but those found stale, or the image is of another
 /// compiler, which has replaced this. Of each program they are of, lowered and monomorphized as programs does, the
-/// modules of those not kept, each is compiled of its unit alone (compileUnit) without the image locked, then all
-/// swapped in for TPDE's at once (swap).
+/// modules of those not kept, as LLVM's unit of their version is not held, each is compiled of its unit alone
+/// (compileUnit) without the image locked, then all swapped in at once (swap).
 export function reconcile() {
 	if (!exists(`${dir}/image.so`)) {
 		return
@@ -2092,20 +2090,21 @@ export function reconcile() {
 			const p = monomorphized(due!.mains, false, f, false)[0]
 			const o = { main: -1, tests: false, tune: f.tuned }
 			const bodies = new Bodies(p)
-			const xs: [string, Object, bool][] = []
+			const xs: [string, Object][] = []
 			for (const m of program(p, due!.mains.map(m => p.module(m)))) {
 				const [path, bc] = [p.modules[m].path, p.modules[m].bc]
 				const [spec, v] = [symbolPath(p, m), unitVersion(p, m, bc, encode(f.tuned))]
-				if (!f.due.has(`${spec}^O1${v}`)) {
+				const name = `${path}^bc@${fnv(madeOf(p, m, bc))}`
+				if (p.modules[m].kept || !f.due.has(name)) {
 					continue
 				}
 				if (stored() != compilerId()) {
 					return
 				}
 				const made = compileUnit(writeUnit(p, m, compilerId()), f.tuned)
-				const x = unit(p, m, `${spec}^O2${v}`, o, bc, bound.get(path)?.bytes(path) ?? "", true, f, new Facts(),
+				const x = unit(p, m, `${spec}^O2${v}`, o, bc, bound.get(path)?.bytes(path) ?? "", f, new Facts(),
 					unitMarks(p, m, bodies), made)
-				xs.push([`${spec}^O1${v}`, x, !builtin(path)])
+				xs.push([name, x])
 			}
 			if (xs.length > 0 && !swap(xs)) {
 				return
@@ -2149,10 +2148,11 @@ function stored(): u64 {
 	}
 }
 
-/// Swaps in the image each x, LLVM's unit made of u (reconcile), for u, as image would, if swapped one a swap of sets
-/// no fixup of other units; of those an edit replaced u of, none. If they do not link together, as one names what an
-/// edit since left undefined, each alone, dropped if it cannot. False, and nothing, if the image is of another compiler.
-function swap(xs: [string, Object, bool][]): bool {
+/// Links in the image each x, LLVM's unit of a module made of the bytecode of unit u (reconcile), for another version
+/// of it, its definitions taking over those of the units apart, as image would, if swapped one a later swap of sets no
+/// fixup of other units; of those an edit replaced u of, none. If they do not link together, as one names what an edit
+/// since left undefined, each alone, dropped if it cannot. False, and nothing, if the image is of another compiler.
+function swap(xs: [string, Object][]): bool {
 	try {
 		return swapAll(xs)
 	} catch (e: Stale | CompileError) {
@@ -2162,7 +2162,7 @@ function swap(xs: [string, Object, bool][]): bool {
 
 /// What swap does of xs together: by a copy, never in place, which would tear what a build reads of the image unlocked
 /// (keep, folded), with the image locked alone, lest it replace a copy a build writes meanwhile.
-function swapAll(xs: [string, Object, bool][]): bool {
+function swapAll(xs: [string, Object][]): bool {
 	const out = `${dir}/image.so`
 	const old = open(out)
 	try {
@@ -2176,9 +2176,11 @@ function swapAll(xs: [string, Object, bool][]): bool {
 		if (held.length == 0) {
 			return true
 		}
-		for (const [u, x, swapped] of held) {
-			l.remove(u)
-			l.add(x, false, swapped)
+		for (const [_, x] of held) {
+			for (const h of l.holds(key(x.name))) {
+				l.remove(h)
+			}
+			l.add(x, false, !builtin(home(x.name)))
 		}
 		libraries(l)
 		lazy(l, l.objects().map(key).filter(f => endsWith(f, ".a"))) // as the image looked in
@@ -2277,29 +2279,27 @@ function pinned(at: string, tmp: string): string {
 	return own
 }
 
-/// Module m of p, compiled by TPDE, or if llvm by LLVM, as o says, as the object name. Of marks, it defines those of
-/// its module's decls and names those of what of others its code is made of, so that a kept image unlinks it once one
-/// is gone. It holds bc, its bytecode as lowered, in section bober_bc, which a build links rather than checks the
-/// module of (lowered), and its Bound, if any (src/lift.bob), in bober_bind. A release build's, compiled as facts say,
-/// holds but those two and the object file LLVM made, in bober_obj, which executable links. If made is given, it is
-/// LLVM's object, made elsewhere (reconcile).
-function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: string, llvm: bool, f: Compile,
-	facts: Facts, marks: [string[], string[]], made = ""): Object {
+/// Module m of p, compiled by LLVM as o says, as the object name. Of marks, it defines those of its module's decls and
+/// names those of what of others its code is made of, so that a kept image unlinks it once one is gone. It holds bc,
+/// its bytecode as lowered, in section bober_bc, which a build links rather than checks the module of (lowered), and
+/// its Bound, if any (src/lift.bob), in bober_bind. A release build's, compiled as facts say, holds but those two and
+/// the object file LLVM made, in bober_obj, which executable links. If made is given, it is LLVM's object, made
+/// elsewhere (reconcile).
+function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: string, f: Compile, facts: Facts,
+	marks: [string[], string[]], made = ""): Object {
 	const path = p.modules[m].path
 	let bytes = made
 	if (bytes == "") {
-		const b: Backend = if (llvm) new LLVM(path, 2, f.release && !f.baseline) else new Tpde(path)
+		const b = new LLVM(path, 2, f.release && !f.baseline)
 		emit(p, m, b, o, facts)
-		if (llvm) {
-			b.verify() // TPDE's object does
-		}
+		b.verify()
 		bytes = b.object()
 		b.dispose()
 	}
 	if (f.release) {
 		return cached(new Object(name, machine.arch), bc, bound, "", bytes)
 	}
-	const x = if (llvm) format.read(name, bytes) else elf.read(name, bytes)
+	const x = format.read(name, bytes)
 	for (const s of x.sections) {
 		s.group = "" // LLVM's of the personality's pointer, each object's own, as a kept image cannot move it
 	}
@@ -2313,12 +2313,12 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 	return x
 }
 
-/// Module m of p at -O1, compiled by TPDE into units apart (emitUnits), but those lacks finds held: its glue,
+/// Module m of p, compiled by TPDE into units apart (emitUnits), but those lacks finds held: its glue,
 /// <path>^<world>^G@<version>, which defines defs, the marks of its decls, and its anchor; and one of each function,
 /// class or the copies of a decl, <key>^O1@<version>; each of what it holds (content, glueOf), the marks it defines or
 /// names, and the mark of builtin/'s signatures, first of names, the marks of those and of what mono decides. The glue
 /// names names, each other unit the marks of what its decls are made of (reads) and the anchor, so that it goes with
-/// the glue of another level or world.
+/// the glue of another level or world. What they define is weak, which LLVM's unit of the module takes over.
 function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: string[], bodies: Bodies,
 	lacks: (name: string) => bool): Object[] throws CompileError {
 	const b = new Tpde(p.modules[m].path)
@@ -2345,6 +2345,9 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 			continue
 		}
 		const x = elf.read(name, objects[i])
+		for (const s of x.symbols.filter(s => s.binding == Global && s.section >= 0)) {
+			s.binding = Weak
+		}
 		if (k == spec) {
 			x.sections.push(new Section(".rodata", Const))
 			x.symbols.append([...marks.map(h => marker(h)), at].map(n => new Symbol(n, Weak, x.sections.length - 1)))
@@ -2430,7 +2433,7 @@ function reads(p: Program, m: i32, ds: i32[], bodies: Bodies): u64[] {
 	return unique(out).filter(h => h != 0)
 }
 
-/// The mark of module m of p at -O1 that its glue defines and its units apart name (apart).
+/// The mark of module m of p that its glue defines and its units apart name (apart).
 function anchor(p: Program, m: i32): u64 { return fnv(`${symbolPath(p, m)}^G`) }
 
 /// x, holding a module's bytecode as lowered bc in section bober_bc, its Bound, if any, in bober_bind, the world's
@@ -2478,7 +2481,7 @@ function marker(h: u64, of = "~"): string {
 	return `${of}${base64.encode(w.bytes, "url", "raw")}`
 }
 
-/// If not null, given each unit unit makes but a release build's, which a test compares.
+/// If not null, given each unit unit or apart compiles but a release build's, which a test compares.
 export let onUnit: ((x: Object) => void) | null = null
 /// Of the last program monomorphized, how many modules it kept (Module.kept), which a test asks.
 export let monoKept = 0
