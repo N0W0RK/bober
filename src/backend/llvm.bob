@@ -9,7 +9,7 @@ import { dollar, isAlphabetic, isDigit, percent } from "../../std/ascii"
 import { max } from "../../std/math"
 import { arch, os } from "../target"
 import * as c from "../../std/c"
-import { bober_first } from "./llvm/lld.h"
+import { bober_first, bober_part } from "./llvm/lld.h"
 import { LLVMAdd, LLVMAddAttributeAtIndex, LLVMAddCallSiteAttribute, LLVMAddCase, LLVMAddClause, LLVMAddDestination,
 	LLVMAddFunction, LLVMAddGlobal, LLVMAddModuleFlag, LLVMAddrSpaceCast, LLVMAnd, LLVMAppendBasicBlockInContext,
 	LLVMAppendModuleInlineAsm, LLVMAppendingLinkage, LLVMArrayType2, LLVMArrayTypeKind, LLVMAShr,
@@ -26,7 +26,8 @@ import { LLVMAdd, LLVMAddAttributeAtIndex, LLVMAddCallSiteAttribute, LLVMAddCase
 	LLVMCreateMemoryBufferWithMemoryRangeCopy, LLVMDisposeMemoryBuffer, LLVMCountParams, LLVMCreateStringAttribute,
 	LLVMCreateTypeAttribute, LLVMDeleteFunction, LLVMDeleteGlobal, LLVMDisposeMessage, LLVMDoubleTypeInContext,
 	LLVMDoubleTypeKind, LLVMX86FP80TypeInContext, LLVMGetDataLayoutStr, LLVMGetEntryBasicBlock, LLVMGetFirstBasicBlock,
-	LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetFirstFunction, LLVMGetFirstInstruction, LLVMGetFirstUse,
+	LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetFirstFunction, LLVMGetFirstGlobal, LLVMGetFirstGlobalAlias,
+	LLVMGetFirstInstruction, LLVMGetFirstUse, LLVMGetNextGlobal, LLVMGetNextGlobalAlias,
 	LLVMGetIncomingBlock, LLVMGetMDKindIDInContext, LLVMGetInstructionOpcode, LLVMGetNextBasicBlock,
 	LLVMGetNextFunction, LLVMGetNextInstruction, LLVMGetInstructionParent, LLVMGetNextUse, LLVMGetNormalDest,
 	LLVMGetAlignment, LLVMGetCalledValue, LLVMGetIntrinsicID, LLVMGetMetadata, LLVMGetStringAttributeAtIndex,
@@ -115,6 +116,11 @@ export class LLVM implements Backend {
 	private gc = false
 	private layouts = new HashMap[Type, Value]()
 	private roots: Value[] = []
+	/// The unit what is defined from here on goes in (unit), the unit of each function and global defined, and the
+	/// layouts of each unit.
+	private part: u32 = 0
+	private homes = new HashMap[Value, u32]()
+	private layoutsOf = new HashMap[u32, HashMap[Type, Value]]()
 	/// The access tags of an array's header and of its elements, once aliasing made them.
 	private tbaa: u64[] = []
 
@@ -182,15 +188,16 @@ export class LLVM implements Backend {
 		}
 	}
 
+	/// Another unit's too, but a local one: each unit has its own.
 	function(name: string, t: Type, local: bool): Value {
-		const f = this.named(name)
-		if (f != 0) {
+		const f = LLVMGetNamedFunction(this.m, name)
+		if (f != 0 && (!local || this.homes.get(f) == this.part)) {
 			return f
 		}
 		const fn = linkage(LLVMAddFunction(this.m, name, t), local)
 		// Each keeps its frame pointer, by which the collector walks frames (src/gc.c), as debuggers and profilers do.
 		LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex as u32, this.stringAttr("frame-pointer", "all"))
-		return fn
+		return this.home(fn)
 	}
 
 	/// The attribute key="value", one LLVM has no enum for.
@@ -198,20 +205,43 @@ export class LLVM implements Backend {
 		return LLVMCreateStringAttribute(this.ctx, key, key.length as u32, value, value.length as u32)
 	}
 
+	/// Not one another unit made, as each unit names its own (unit).
 	named(name: string): Value {
+		const v = this.symbol(name)
+		return if ((this.homes.get(v) ?? this.part) != this.part) 0 else v
+	}
+
+	private symbol(name: string): Value {
 		const f = LLVMGetNamedFunction(this.m, name)
 		return if (f != 0) f else LLVMGetNamedGlobal(this.m, name)
 	}
 
+	/// In place of a global of name another unit declared.
 	global(name: string, init: Value, local: bool, align: u32): Value {
-		const g = LLVMAddGlobal(this.m, LLVMTypeOf(init), name)
+		const g = LLVMAddGlobal(this.m, LLVMTypeOf(init), "")
 		LLVMSetInitializer(g, init)
 		aligned(g, align)
-		return linkage(g, local)
+		const declared = this.symbol(name)
+		if (declared != 0 && this.declared(declared)) {
+			this.replace(declared, g)
+		} else {
+			LLVMSetValueName2(g, name, name.length as u64)
+		}
+		return this.home(linkage(g, local))
+	}
+
+	/// Has v defined in the unit being made, the last one its definition is made in.
+	private home(v: Value): Value {
+		this.homes.set(v, this.part)
+		return v
 	}
 
 	readonly(g: Value) { LLVMSetGlobalConstant(g, 1) }
-	extern(name: string, t: Type): Value { return LLVMAddGlobal(this.m, t, name) }
+	/// Another unit's too.
+	extern(name: string, t: Type): Value {
+		const have = this.symbol(name)
+		return if (have != 0) have else this.home(LLVMAddGlobal(this.m, t, name))
+	}
 
 	define(g: Value, init: Value, local: bool, align: u32): Value {
 		// A new one, as the type of an LLVM global stays.
@@ -247,7 +277,7 @@ export class LLVM implements Backend {
 		if (align > 0) {
 			LLVMSetAlignment(g, align)
 		}
-		return g
+		return this.home(g)
 	}
 
 	literal(name: string, init: Value): Value {
@@ -255,7 +285,7 @@ export class LLVM implements Backend {
 		LLVMSetInitializer(g, init)
 		LLVMSetGlobalConstant(g, 1)
 		this.weak(g)
-		return g
+		return this.home(g)
 	}
 
 	declared(g: Value): bool { return LLVMIsDeclaration(g) != 0 }
@@ -263,6 +293,7 @@ export class LLVM implements Backend {
 
 	replace(old: Value, by: Value) {
 		LLVMReplaceAllUsesWith(old, by)
+		this.homes.delete(old)
 		const n = [0 as u64]
 		const p = LLVMGetValueName2(old, n)
 		const name = String.fromBytes(p, n[0])
@@ -277,6 +308,7 @@ export class LLVM implements Backend {
 	remove(fn: Value) {
 		// The builder may be in it, and must not stay in a deleted block.
 		LLVMClearInsertionPosition(this.b)
+		this.homes.delete(fn)
 		LLVMDeleteFunction(fn)
 	}
 
@@ -296,14 +328,14 @@ export class LLVM implements Backend {
 			else LLVMAddAlias2(this.m, LLVMGlobalGetValueType(to), 0, to, "")
 		LLVMSetLinkage(a, LLVMGetLinkage(g)) // internal if static
 		this.replace(g, a)
-		return a
+		return this.home(a)
 	}
 
 	param(fn: Value, i: u32): Value { return LLVMGetParam(fn, i) }
 	typeOf(v: Value): Type { return LLVMTypeOf(v) }
 	resultOf(t: Type): Type { return LLVMGetReturnType(t) }
 	valueType(f: Value): Type { return LLVMGlobalGetValueType(f) }
-	block(fn: Value): Block { return LLVMAppendBasicBlockInContext(this.ctx, fn, "") }
+	block(fn: Value): Block { return LLVMAppendBasicBlockInContext(this.ctx, this.home(fn), "") }
 
 	at(b: Block) {
 		LLVMPositionBuilderAtEnd(this.b, b)
@@ -758,8 +790,44 @@ export class LLVM implements Backend {
 		return s
 	}
 
-	/// LLVM would need a module per unit.
-	unit(n: u32) { throw new CompileError("units are not supported by LLVM") }
+	unit(n: u32) {
+		this.part = n
+		if (!this.layoutsOf.has(n)) {
+			this.layoutsOf.set(n, new HashMap[Type, Value]())
+		}
+		this.layouts = this.layoutsOf.get(n)!
+	}
+
+	/// The objects of its n units, as many as it has: each optimized and made of a module of what the unit defines
+	/// (bober_part), the rest of the module named.
+	objects(n: u32): string[] {
+		this.finish()
+		const defs: Value[][] = []
+		for (const _ of 1 ... (n as i32)) {
+			defs.push([])
+		}
+		const add = (first: Value, next: (v: Value) => Value) => {
+			let v = first
+			while (v != 0) {
+				if (!this.declared(v) && LLVMGetLinkage(v) != (LLVMAppendingLinkage as u32)) { // not llvm.compiler.used
+					defs[(this.homes.get(v) ?? 0) as i32].push(v)
+				}
+				v = next(v)
+			}
+		}
+		add(LLVMGetFirstFunction(this.m), v => LLVMGetNextFunction(v))
+		add(LLVMGetFirstGlobal(this.m), v => LLVMGetNextGlobal(v))
+		add(LLVMGetFirstGlobalAlias(this.m), v => LLVMGetNextGlobalAlias(v))
+		const whole = this.m
+		const objects = defs.map(ds => {
+			this.m = bober_part(whole, ds, ds.length as u64)
+			const o = this.object()
+			LLVMDisposeModule(this.m)
+			return o
+		})
+		this.m = whole
+		return objects
+	}
 
 	dispose() {
 		LLVMDisposeBuilder(this.b)
