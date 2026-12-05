@@ -431,3 +431,44 @@ function sizes(tags: Type[]): string { return if (tagged(tags, Blob)) minOf(unsi
 test "a known if of Types stays known though its branch runs a call" {
 	assert sizes([Blob, Size["1"]]) == "none" && sizes([Size["2"]]) == "2"
 }
+
+function last[T](): string { return if (T.fields.length > 1) T.fields[T.fields.length - 1].name else T.name }
+function wider[T](): Type { return if (T.bits * 2 > 16) i64 else i16 }
+function wrapped[T](): Type {
+	const ts: Type[] = [string, bool]
+	return ts[(T.bits << 28) + 1]
+}
+function narrowed[T](): Type {
+	const ts: Type[] = [string, bool]
+	return ts[((T.bits * 8 + 1) as u8) as i64]
+}
+function same[T](x: T): T { return x }
+
+test "comparisons, arithmetic and casts of known integers fold, wrapping, so a static subscript, if or Type may use them" {
+	assert last[Rec]() == "n" && last[Mark]() == "Mark" && wider[u8]() == i16 && wider[i32]() == i64
+	assert wrapped[i32]() == bool && narrowed[i32]() == bool
+}
+
+test "known integers fold to what the operations give at run time" {
+	const a: u8 = 200
+	const b: u8 = 100
+	const ra = same(a)
+	const rb = same(b)
+	assert a + b == ra + rb && b - a == rb - ra && a * b == ra * rb && a / 3 == ra / 3 && a % 7 == ra % 7
+	assert a >> 3 == ra >> 3 && a << 9 == ra << 9 && -a == -ra && ~a == ~ra && (b - a > 0) == (rb - ra > 0)
+	const c: i8 = -128
+	const rc = same(c)
+	assert c / -1 == rc / -1 && c % -1 == rc % -1 && c >> 9 == rc >> 9 && -c == -rc && ~c == ~rc && c * c == rc * rc
+	assert (c < 1) == (rc < 1) && (c as u8) == (rc as u8) && (c as u64) == (rc as u64)
+	const e: u64 = 18446744073709551615
+	const re = same(e)
+	assert e / 2 == re / 2 && e % 10 == re % 10 && e >> 63 == re >> 63 && e * e == re * re && e / e == re / re
+	assert (e > 1) == (re > 1) && (e <= 1) == (re <= 1) && -e == -re && (e as i8) == (re as i8)
+	const i: i64 = -9223372036854775808
+	const ri = same(i)
+	assert i / -1 == ri / -1 && i % -1 == ri % -1 && i >> 63 == ri >> 63 && i >> 64 == ri >> 64 && -i == -ri
+	assert (i >= 0) == (ri >= 0) && (i as u32) == (ri as u32)
+	const k: i32 = -2147483648
+	const rk = same(k)
+	assert k / -1 == rk / -1 && k % -1 == rk % -1 && k >> 31 == rk >> 31 && (k as u32) >> 31 == (rk as u32) >> 31
+}
