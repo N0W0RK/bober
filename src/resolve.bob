@@ -1049,7 +1049,7 @@ class Copy {
 			case op.Local:
 				const v = this.values[a]
 				if (v != null && v.fn < 0) {
-					this.known(v)
+					this.known(v, this.type(s.locals[a].type))
 				} else {
 					const l = this.local(a)
 					const at = this.emit(o, l)
@@ -1779,11 +1779,11 @@ class Copy {
 
 	private push(t: i32, v: Known | null = null, at: i32 = -1) { this.stack.push({ t, v, at }) }
 
-	/// Pushes a known value; a constant also by its op, kept unless a fold takes it.
-	private known(v: Known) throws CompileError {
+	/// Pushes a known value: a Type as Type, a constant by its op, kept unless a fold takes it, a record or array as t.
+	private known(v: Known, t: i32 = kind.None) throws CompileError {
 		const o = v.op
 		if (o == null) {
-			this.push(if (v.t >= 0) kind.Type else kind.None, v)
+			this.push(if (v.t >= 0) kind.Type else t, v)
 		} else {
 			this.push(constantType(o), v, this.emit(o.op, o.a, o.b))
 		}
