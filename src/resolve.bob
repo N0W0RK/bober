@@ -243,7 +243,7 @@ export class Instances {
 	/// The env of decl d used with the type args, which lower gives in full, defaults filled in.
 	env(d: i32, args: i32[]): i32 throws CompileError {
 		if (args.length != this.p.identity(d).length) {
-			throw this.error(`${qualified(this.p, d)} needs ${this.p.identity(d).length} type args`)
+			throw new CompileError(`mono: ${qualified(this.p, d)} needs ${this.p.identity(d).length} type args`)
 		}
 		return this.p.list(args)
 	}
@@ -469,7 +469,7 @@ export class Instances {
 				// An integer's as an i64, as builtin/type.bob declares it.
 				return if (v.op?.op == op.Int) new Known(new Op(op.Int, kind.I64, v.op!.b)) else v
 		}
-		throw this.error(`Type has no member ${name}`)
+		throw new CompileError(`mono: Type has no member ${name}`)
 	}
 
 	/// The value of literal type t, or of null, as a value of t holds it: an integer of its base type.
@@ -918,7 +918,7 @@ class Copy {
 			} else if (v!.op?.op == op.False) {
 				left = this.block(e + 1, last)
 			} else {
-				throw this.ins.error("an if needs a bool")
+				throw new CompileError("mono: an if needs a bool")
 			}
 			// A known result stays known: one holding a Type after the Block, which runs what else the branch does;
 			// another without the Block, if nothing else in it runs.
@@ -1229,7 +1229,7 @@ class Copy {
 		}
 		const x = if (c.ops[0] == op.Global) this.untyped(c.a(0), t) else new Op(c.ops[0], t, c.b(0))
 		if (x.op != op.Int && x.op != op.Float) {
-			throw this.ins.error("an untyped const that is not a literal")
+			throw new CompileError("mono: an untyped const that is not a literal")
 		}
 		let v = this.p.ints[x.b]
 		let i = 1
@@ -1416,7 +1416,7 @@ class Copy {
 		if (f < 0 && p.strings[name] == "toString") {
 			this.call(this.p.lang("show"), p.list([slot.t]))
 		} else if (f < 0) {
-			throw this.ins.error(`no method ${p.strings[name]} to call`)
+			throw new CompileError(`mono: no method ${p.strings[name]} to call`)
 		} else if (d >= 0 && p.decls[d].kind == decl.Function) {
 			// Each param the call leaves out, defaulted, as Missing, as lower passes it to a callee it knows.
 			const ps = p.items(p.subst(p.decls[d].type, p.b(slot.t)))
@@ -1558,7 +1558,7 @@ class Copy {
 	/// The string a known value is, a Str.
 	private name(v: Known): i32 throws CompileError {
 		if (v.op?.op != op.Str) {
-			throw this.ins.error("a static string is needed")
+			throw new CompileError("mono: a static string is needed")
 		}
 		return v.op!.a
 	}
@@ -1599,13 +1599,13 @@ class Copy {
 				const held = this.values[p.a(t)]
 				const v = if (held == null || p.b(t) == 0) held else held.get(p.strings[p.b(t)], this.ins)
 				if (v == null || v.t < 0) {
-					throw this.ins.error(`${showType(p, t)} is not known`)
+					throw new CompileError(`mono: ${showType(p, t)} is not known`)
 				}
 				r = v.t
 			case kind.Member:
 				r = this.ins.reflect(this.type(p.a(t)), p.strings[p.b(t)]).t
 				if (r < 0) {
-					throw this.ins.error(`${showType(p, t)} is not a type`)
+					throw new CompileError(`mono: ${showType(p, t)} is not a type`)
 				}
 			default: r = p.map(t, x => this.type(x))
 		}
