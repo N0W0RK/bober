@@ -19,7 +19,7 @@ import { Opcode } from "./bc/op"
 import { Code, Program, TypeParam, sourceHash } from "./bc/program"
 import { Access, Binding, Checked, Node, after, arrowBody, bodyOf, check, child, compared, element, has, isDistinct,
 	isLink, isTok, isTypeValue, methodsOf, operands, optional, segment, selfOf, show as showType, sourceOf, standsFor,
-	substitute, supers, symbolOf, thisBinding, writes } from "./check"
+	supers, symbolOf, thisBinding, writes } from "./check"
 import { CompileError } from "./error"
 import { Tok } from "./lex"
 import { Lift, hashed } from "./lift"
@@ -2408,7 +2408,7 @@ class Gen {
 		if (t.kind == "function") {
 			this.taint(d!)
 		}
-		this.op(op.Global, this.ref(d!), this.typeArgs(d!, t, p))
+		this.op(op.Global, this.ref(d!), this.typeArgs(d!, p))
 		this.spellArgs(p)
 		return if (this.prog.decls[d!].kind == decl.Var) this.varType(d!, p) else this.ty(t)
 	}
@@ -2505,7 +2505,7 @@ class Gen {
 			for (const l of ps) {
 				g.op(op.Local, l)
 			}
-			g.op(op.Call, g.ref(m), g.exact([...g.u.args(methodsOf(o)!), ...g.inferred(m, f, p)]))
+			g.op(op.Call, g.ref(m), g.exact([...g.u.args(methodsOf(o)!), ...g.inferred(m, p)]))
 			g.op(if (f.base!.kind == "null") op.Drop else op.Return)
 		})
 		return this.ty(f)
@@ -2571,7 +2571,7 @@ class Gen {
 		if (d != null && this.prog.decls[d!].kind != decl.Var) {
 			this.taint(d!)
 			this.args(f, args)
-			this.op(op.Call, this.ref(d!), this.typeArgs(d!, f, callee))
+			this.op(op.Call, this.ref(d!), this.typeArgs(d!, callee))
 			this.spellArgs(callee)
 			return r
 		}
@@ -2606,7 +2606,7 @@ class Gen {
 					this.op(op.Cast, r) // of the type it has, which an operator on it goes by; emit's callMethod gives any
 				} else {
 					this.args(f, args)
-					this.op(op.Call, this.ref(m!), this.exact([...this.u.args(c!), ...this.inferred(m!, f, callee)]))
+					this.op(op.Call, this.ref(m!), this.exact([...this.u.args(c!), ...this.inferred(m!, callee)]))
 					this.spellArgs(callee)
 				}
 				return r
@@ -2737,9 +2737,9 @@ class Gen {
 		}
 	}
 
-	/// The list of the type args of generic decl d's use p, of type inst, 0 if d is not generic.
-	private typeArgs(d: i32, inst: Type, p: Node): i32 {
-		return this.exact([...this.ownerArgs(if (p.kind == "index") p.parts![0] else p), ...this.inferred(d, inst, p)])
+	/// The list of the type args of generic decl d's use p, 0 if d is not generic.
+	private typeArgs(d: i32, p: Node): i32 {
+		return this.exact([...this.ownerArgs(if (p.kind == "index") p.parts![0] else p), ...this.inferred(d, p)])
 	}
 
 	/// The type args of the generic class whose static member p names, as C[T].f or C.f within C, before f's own.
@@ -2774,30 +2774,14 @@ class Gen {
 		}
 	}
 
-	/// The type args of the generic function d that its instantiation inst at p has, given or inferred, defaults filling
-	/// in.
-	private inferred(d: i32, inst: Type, p: Node): Type[] {
+	/// The type args the checker recorded of generic function d where p, as f or f[T], names it; never of a param only
+	/// errors name, as code does not tell them apart: one instance for all.
+	private inferred(d: i32, p: Node): Type[] {
 		const g = this.u.l.lift.types.get(d)!
-		const ps = g.params
-		if (ps.length == 0 || g.kind != "function") {
-			return []
-		}
-		const given = if (p.kind == "index") p.parts!.slice(1, p.parts!.length) else []
-		const found: (Type | null)[] = []
-		for (const i of 0 ... ps.length - 1) {
-			found.push(if (i < given.length) given[i].type else null)
-		}
-		g.unify(inst, ps, found)
+		const ts = (if (p.kind == "index") p.parts![0] else p).targs ?? []
 		const args: Type[] = []
-		for (const i of 0 ... ps.length - 1) {
-			const fb = ps[i].fallback
-			// a param only errors name is never, as code does not tell them apart: one instance for all
-			const a = if (g.mentions([ps[i]]) && !valued(g, ps[i])) Empty
-				else found[i] ?? (if (fb == null) null else substitute(fb!, ps.slice(0, i), args))
-			if (a == null) {
-				throw this.fail(p, `type args of ${showType(g)} not given by its params`)
-			}
-			args.push(a!)
+		for (const i of 0 ... ts.length - 1) {
+			args.push(if (g.mentions([g.params[i]]) && !valued(g, g.params[i])) Empty else ts[i])
 		}
 		return args
 	}
@@ -2910,7 +2894,7 @@ class Gen {
 				const d = this.global(named)!
 				this.taint(d)
 				this.args(f, args)
-				this.op(op.Spawn, this.ref(d), this.typeArgs(d, f, callee))
+				this.op(op.Spawn, this.ref(d), this.typeArgs(d, callee))
 				this.callBuiltin("start", this.u.list([x.type!], false, this))
 			case "await":
 				if (x.t.kind == "...") {

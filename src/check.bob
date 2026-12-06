@@ -374,6 +374,8 @@ export class Node {
 	/// or namespace, its module's; of a member's declaration or name, or the string of a subscript by one, the member,
 	/// and of a new its constructor if the next stage is told (tellsNames); else null.
 	ref: Binding | Access | null = null
+	/// Of the name of a generic given type args or called, its type args: given, by default or inferred.
+	targs: Type[] | null = null
 
 	constructor(kind: Syntax | "token", t: Tok) {
 		this.kind = kind
@@ -5006,7 +5008,8 @@ class Checker {
 			return Null
 		}
 		const known: (Type | null)[] = []
-		const g = if (f.params.length > 0) this.infer(f, args, at, known, want) else f
+		callee.targs = if (f.params.length > 0) this.infer(f, args, at, known, want) else null
+		const g = if (callee.targs == null) f else f.instantiate(callee.targs!)
 		this.naming(() => this.args(g, args, at, known), true) // which type the result only through inference
 		callee.type = g
 		return g.base!
@@ -5220,9 +5223,9 @@ class Checker {
 			return null
 		}
 		const c = g.member("constructor")
-		const f = this.infer(returning(if (c?.kind == "function") c! else Type.function([], Null), g, ps), args, n.t,
+		p.targs = this.infer(returning(if (c?.kind == "function") c! else Type.function([], Null), g, ps), args, n.t,
 			known, want)
-		p.type = g.instantiate(f.base!.params)
+		p.type = g.instantiate(p.targs!)
 		return p.type
 	}
 
@@ -5689,8 +5692,8 @@ class Checker {
 		return [known, []]
 	}
 
-	/// Generic g of params ps, named by at, with type args, the ones left out by their defaults, or g if it has no params
-	/// ([Generics]).
+	/// Generic g of params ps, named by at, with type args, the ones left out by their defaults, which at records, or g
+	/// if it has no params ([Generics]).
 	private applied(g: Type, ps: Type[], args: Type[], at: Node): Type {
 		const declared = ps.filter(p => readonlyOf(p) == null).length
 		if (args.length > declared) {
@@ -5713,13 +5716,14 @@ class Checker {
 			}
 			targs.push(this.satisfying(a!, ps, targs, start(at)))
 		}
+		at.targs = targs
 		return if (g.params != ps) substitute(g, ps, targs) else g.instantiate(targs)
 	}
 
-	/// Generic function f instantiated with the type args that args give, else their defaults ([Generics]). Each arg is
-	/// checked once, its type kept in known: plain ones first, then those their context shapes, with what want and the
-	/// others give, then arrows, whose params the others type, then empty literals, which give nothing.
-	private infer(f: Type, args: Node[], at: Tok, known: (Type | null)[], want: Type | null): Type {
+	/// The type args of generic function f that args give, else their defaults ([Generics]). Each arg is checked once,
+	/// its type kept in known: plain ones first, then those their context shapes, with what want and the others give,
+	/// then arrows, whose params the others type, then empty literals, which give nothing.
+	private infer(f: Type, args: Node[], at: Tok, known: (Type | null)[], want: Type | null): Type[] {
 		const ps = f.params
 		const found: (Type | null)[] = []
 		for (const p of ps) {
@@ -5776,7 +5780,7 @@ class Checker {
 			}
 			targs.push(this.satisfying(a, ps, targs, at.loc, true))
 		}
-		return f.instantiate(targs)
+		return targs
 	}
 
 	/// p with the type args found so far, but where open, not those found with untyped constants, so the arg may widen
@@ -6334,7 +6338,7 @@ function constraint(t: Type): Type {
 export function compared(a: Type, b: Type): Type | null { return a.join(b) ?? opened(a).join(opened(b)) }
 
 /// t with each of params in it replaced by the arg at its index.
-export function substitute(t: Type, params: Type[], args: Type[]): Type {
+function substitute(t: Type, params: Type[], args: Type[]): Type {
 	return t.in({ ...new Type("class"), params: params }, args)
 }
 
