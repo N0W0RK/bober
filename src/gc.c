@@ -376,11 +376,14 @@ static void dirty(bool all) {
   }
 }
 
-// The stack maps (llvm.org/docs/StackMaps.html), version 3, each a header, functions, constants
-// and records; a record is a call's return address, as an offset into its function, and where the refs live across
-// it are. Those of a statepoint are its calling convention, flags and deopts, then a base and derived ref in pairs,
-// then, uncounted, the frame's addresses among them, which do not move. Section bober_stackmaps lists them by address,
-// as ELF has no bounds of section .llvm_stackmaps: each object's of LLVM, each function's of TPDE.
+// The stack maps, by which a call's return address, as an offset into its function, tells where the refs live across
+// it are. LLVM's are of its format (llvm.org/docs/StackMaps.html), version 3, each a header, functions, constants and
+// records, a record a call's; those of a statepoint are its calling convention, flags and deopts, then a base and
+// derived ref in pairs, then, uncounted, the frame's addresses among them, which do not move. TPDE's are of words, a
+// function's each (src/backend/tpde/compiler.hpp): 0, as LLVM's start 3; the function's address from that of this
+// word; its calls; then of each its return address, its refs, and the offset of each from the frame pointer. Section
+// bober_stackmaps lists them by address, as ELF has no bounds of section .llvm_stackmaps: each object's of LLVM, each
+// function's of TPDE.
 
 typedef struct { uint8_t type, reserved; uint16_t size, reg, reserved2; int32_t offset; } Location;
 typedef struct { uint64_t id; uint32_t offset; uint16_t reserved, locations; Location at[]; } Record;
@@ -389,8 +392,8 @@ BOBER_SECTION(const uint8_t *const, bober_stackmaps);
 #if defined(__APPLE__) || defined(_WIN32)
 #define IMAGE 0
 #else
-/// The image's first byte, which src/link writes the stack maps' addresses as offsets from (Format.maps); 0 where lld
-/// links, as it rebases them.
+/// The image's first byte, which src/link writes LLVM's stack maps' addresses as offsets from (Format.maps); 0 where
+/// lld links, as it rebases them.
 extern const char bober_image[] __attribute__((weak));
 #define IMAGE ((uintptr_t)bober_image)
 #endif
@@ -399,50 +402,64 @@ extern const char bober_image[] __attribute__((weak));
 /// collection, or, if all, every one (src/fiber.c).
 void bober_parked(void (*visit)(void **), int all);
 
-/// A call's record and its frame's size, and how far below its frame pointer its stack pointer is, 0 until known, as
-/// never so for a frame with refs spilled; by return address, open addressed, half full.
-static struct Call { uintptr_t ret; const Record *r; int32_t size, below; } *calls;
-static uint64_t mask;
+/// A function of the stack maps: its address, its calls' records, of LLVM's or TPDE's, and how many, its frame's size,
+/// and how far below its frame pointer its stack pointer is at a call, 0 until known, as never so for a frame with refs
+/// spilled; by address.
+static struct Fn { uintptr_t start; const void *calls; uint32_t n; bool llvm; int32_t size, below; } *fns;
+static uint64_t nfns;
 static pthread_once_t indexed = PTHREAD_ONCE_INIT;
-
-/// The entry of return address ret, or where it goes.
-static struct Call *call(uintptr_t ret) {
-  uint64_t i = ret * 0x9e3779b97f4a7c15 >> 20;
-  while (calls[i & mask].ret && calls[i & mask].ret != ret) i++;
-  return &calls[i & mask];
-}
 
 static const uint8_t *align8(const uint8_t *p) { return (const uint8_t *)(((uintptr_t)p + 7) & ~7); }
 
-/// Indexes the records of the stack maps, in two passes, the first counting them.
-static void records(void) {
-  uint64_t n = 0;
-  for (int pass = 0; pass < 2; pass++) {
-    for (const uint8_t *const *m = bober_stackmaps; m < bober_stackmaps_end; m++) {
-      const uint8_t *p = *m;
-      if (!p) continue;
-      uint32_t fns = *(uint32_t *)(p + 4), consts = *(uint32_t *)(p + 8);
-      const uint64_t *fn = (const uint64_t *)(p + 16);
-      n += *(uint32_t *)(p + 12);
-      p += 16 + 24 * fns + 8 * consts;
-      for (uint32_t f = 0; f < fns; f++)
-        for (uint64_t k = 0; k < fn[3 * f + 2]; k++) {
-          const Record *r = (const Record *)p;
-          uintptr_t ret = IMAGE + fn[3 * f] + r->offset;
-          if (pass) *call(ret) = (struct Call){ret, r, fn[3 * f + 1]};
-          p = align8((const uint8_t *)&r->at[r->locations]);
-          p = align8(p + 4 + 4 * *(uint16_t *)(p + 2));
-        }
-    }
-    if (!pass) {
-      for (mask = 1; mask < 2 * n; mask *= 2) {}
-      calls = calloc(mask--, sizeof *calls);
-    }
-  }
+/// The record after r, of LLVM's.
+static const Record *after(const Record *r) {
+  const uint8_t *p = align8((const uint8_t *)&r->at[r->locations]);
+  return (const Record *)align8(p + 4 + 4 * *(uint16_t *)(p + 2));
 }
 
-/// The DWARF numbers of the frame and the stack pointer, by which the stack maps place the refs of a frame: TPDE's by
-/// the frame pointer, which every function keeps (src/backend/llvm.bob), LLVM's by the stack pointer.
+static int earlier(const void *a, const void *b) {
+  uintptr_t x = ((const struct Fn *)a)->start, y = ((const struct Fn *)b)->start;
+  return (x > y) - (x < y);
+}
+
+/// Indexes the functions of the stack maps, in two passes, the first counting them.
+static void records(void) {
+  for (int pass = 0; pass < 2; pass++) {
+    nfns = 0;
+    for (const uint8_t *const *m = bober_stackmaps; m < bober_stackmaps_end; m++) {
+      const uint32_t *w = (const uint32_t *)*m;
+      if (!w) continue;
+      if (*w != 3) {
+        if (pass) fns[nfns] = (struct Fn){(uintptr_t)&w[1] + (int32_t)w[1], &w[3], w[2]};
+        nfns++;
+        continue;
+      }
+      const uint64_t *fn = (const uint64_t *)&w[4];
+      const Record *r = (const Record *)&fn[3 * w[1] + w[2]];
+      for (uint32_t f = 0; pass && f < w[1]; f++) {
+        fns[nfns + f] = (struct Fn){IMAGE + fn[3 * f], r, fn[3 * f + 2], true, fn[3 * f + 1]};
+        for (uint64_t k = 0; k < fn[3 * f + 2]; k++) r = after(r);
+      }
+      nfns += w[1];
+    }
+    if (!pass && !(fns = malloc(nfns * sizeof *fns + 1))) fputs("out of memory\n", stderr), exit(1);
+  }
+  qsort(fns, nfns, sizeof *fns, earlier);
+}
+
+/// The function of the stack maps return address ret is into, the last before it, or null.
+static struct Fn *function(uintptr_t ret) {
+  uint64_t lo = 0, hi = nfns;
+  while (lo < hi) {
+    uint64_t mid = (lo + hi) / 2;
+    if (fns[mid].start < ret) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo ? &fns[lo - 1] : 0;
+}
+
+/// The DWARF numbers of the frame and the stack pointer, by which LLVM's stack maps place the refs of a frame; TPDE's
+/// are all from the frame pointer, which every function keeps (src/backend/llvm.bob).
 #if defined(__aarch64__)
 #define FP 29
 #define SP 31
@@ -451,37 +468,38 @@ static void records(void) {
 #define SP 7
 #endif
 
-/// The stack pointer at call c, whose callee's frame pointer is fp: on x86 just past the return address; on arm64 the
-/// frame's size below its top, which libunwind finds once for each call.
-static char *sp(struct Call *c, void **fp) {
+/// The stack pointer at a call of f, whose callee's frame pointer is fp: on x86 just past the return address; on arm64
+/// the frame's size below its top, which libunwind finds once for each function.
+static char *sp(struct Fn *f, void **fp) {
 #if defined(__aarch64__)
-  if (!c->below) {
+  if (!f->below) {
     unw_context_t ctx;
     unw_cursor_t u;
     unw_word_t top;
     unw_proc_info_t info;
     unw_getcontext(&ctx), unw_init_local(&u, &ctx);
-    unw_set_reg(&u, FP, (uintptr_t)*fp), unw_set_reg(&u, UNW_REG_IP, c->ret - 1);  // in the call, which may end it
+    // The return address less 1, in the call, which may end f.
+    unw_set_reg(&u, FP, (uintptr_t)*fp), unw_set_reg(&u, UNW_REG_IP, (uintptr_t)fp[1] - 1);
     // The step to a caller libunwind does not know, as main's in the C library, ends the stack (0) but is taken; this
     // frame it must know.
     if (unw_get_proc_info(&u, &info) || unw_step(&u) < 0)
       fputs("collect: a frame libunwind does not know\n", stderr), abort();
     unw_get_reg(&u, UNW_REG_SP, &top);
-    c->below = (char *)*fp - ((char *)top - c->size);
+    f->below = (char *)*fp - ((char *)top - f->size);
   }
-  return (char *)*fp - c->below;
+  return (char *)*fp - f->below;
 #else
   return (char *)(fp + 2);
 #endif
 }
 
-/// The address of a ref spilled in the frame at call c, whose callee's frame pointer is fp, or null for a constant or a
-/// frame's address, which do not move.
-static void **spilled(struct Call *c, void **fp, const Location *l) {
+/// The address of a ref spilled in the frame at a call of f, whose callee's frame pointer is fp, or null for a constant
+/// or a frame's address, which do not move.
+static void **spilled(struct Fn *f, void **fp, const Location *l) {
   if (l->type == 1 || (l->type == 3 && l->reg != FP && l->reg != SP))
     fputs("collect: a ref in a register\n", stderr), abort();
   if (l->type != 3) return 0;
-  return (void **)((l->reg == FP ? (char *)*fp : sp(c, fp)) + l->offset);
+  return (void **)((l->reg == FP ? (char *)*fp : sp(f, fp)) + l->offset);
 }
 
 /// Traces the refs each frame of a stack holds across its call, each derived one moved with its base, a vector of them,
@@ -491,14 +509,27 @@ static void **spilled(struct Call *c, void **fp, const Location *l) {
 static void frames(void **fp) {
   pthread_once(&indexed, records);
   for (; fp && fp != h_.bottom; fp = *fp) {
-    struct Call *c = call((uintptr_t)fp[1]);
-    const Record *r = c->r;
-    if (!r) continue;
+    struct Fn *f = function((uintptr_t)fp[1]);
+    if (!f) continue;
+    uintptr_t at = (uintptr_t)fp[1] - f->start;
+    uint32_t c = 0;
+    if (!f->llvm) {
+      const int32_t *w = f->calls;
+      for (; c < f->n && (uint32_t)w[0] != at; c++) w += 2 + w[1];
+      for (int i = 0; c < f->n && i < w[1]; i++) {
+        void **r = (void **)((char *)*fp + w[2 + i]);
+        *r = traced(*r);
+      }
+      continue;
+    }
+    const Record *r = f->calls;
+    for (; c < f->n && r->offset != at; c++) r = after(r);
+    if (c == f->n) continue;
     int from = 3 + r->at[2].offset, n = 0, m = 0;
     for (int i = from; i < r->locations; i++) n += r->at[i].size / 8;
     void **slots[n], *moved[n];
     for (int i = from; i + 1 < r->locations; i += 2) {
-      void **base = spilled(c, fp, &r->at[i]), **derived = base ? spilled(c, fp, &r->at[i + 1]) : 0;
+      void **base = spilled(f, fp, &r->at[i]), **derived = base ? spilled(f, fp, &r->at[i + 1]) : 0;
       for (int k = 0; base && k < r->at[i].size / 8; k++) {
         slots[m] = &base[k], moved[m] = traced(base[k]), m++;
         if (derived) slots[m] = &derived[k], moved[m] = (char *)moved[m - 1] + ((char *)derived[k] - (char *)base[k]), m++;

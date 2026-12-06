@@ -44,7 +44,7 @@ struct A64 : tpde::a64::CompilerA64<Adaptor, A64, bober::Base, ConfigA64>,
 	void finish_func(u32 func_idx) {
 		u32 start = func_start_off;
 		Arch::finish_func(func_idx);
-		this->stackmap(func_idx, start, tpde::dwarf::a64::DW_reg_fp);
+		this->stackmap(func_idx, start);
 	}
 
 	/// As CompilerA64's; a call that passed arguments on the stack is followed by an add to the stack pointer.

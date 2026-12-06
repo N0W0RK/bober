@@ -528,41 +528,25 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 	}
 
 	/// Writes the stack map of the function just compiled, which starts at start, into section .llvm_stackmaps, listed
-	/// by its address in section bober_stackmaps, in
-	/// LLVM's format, version 3 (llvm.org/docs/StackMaps.html): a record per call in sites, each a statepoint's three
-	/// constants, the last no deopts, and then its refs as pairs of a base, at an offset from the frame pointer, the
-	/// DWARF register fp, and a constant in place of a derived ref.
-	void stackmap(u32 func_idx, u32 start, u16 fp) {
+	/// by its address in section bober_stackmaps, in words (src/gc.c): 0, as LLVM's start 3; the function's address from
+	/// that of this word; the calls in sites; then of each its return address as an offset from start, its refs, and the
+	/// offset of each from the frame pointer.
+	void stackmap(u32 func_idx, u32 start) {
 		if (sites.empty()) {
 			return;
 		}
-		std::vector<u8> d;
-		auto put = [&](auto x) { d.insert(d.end(), (const u8 *)&x, (const u8 *)&x + sizeof x); };
-		auto loc = [&](u8 kind, u16 reg, i32 off) {
-			put(u16(kind)), put(u16(8)), put(reg), put(u16(0)), put(off);
-		};
-		auto align8 = [&] { d.resize((d.size() + 7) & ~size_t(7)); };
-		put(u32(3)), put(u32(1)), put(u32(0)), put(u32(sites.size()));
-		put(u64(0)), put(u64(0)), put(u64(sites.size()));
+		std::vector<u32> d{0, 0, u32(sites.size())};
 		for (auto &[ret, at] : sites) {
-			put(u64(0)), put(u32(this->text_writer.label_offset(ret) - start)), put(u16(0)), put(u16(3 + 2 * at.size()));
-			for (int k = 0; k < 3; k++) {
-				loc(4, 0, 0);
-			}
-			for (i32 off : at) {
-				loc(3, fp, off);
-				loc(4, 0, 0);
-			}
-			align8();
-			put(u32(0));
-			align8();
+			d.push_back(this->text_writer.label_offset(ret) - start), d.push_back(u32(at.size()));
+			d.insert(d.end(), at.begin(), at.end());
 		}
 		sites.clear();
 		u32 off, at;
 		u8 word[8] = {};
-		auto sec = section(".llvm_stackmaps", tpde::SectionKind::DataRelRO);
-		auto map = this->assembler.sym_def_data(sec, {}, d, 8, tpde::Assembler::SymBinding::LOCAL, &off);
-		this->assembler.reloc_abs(sec, this->func_syms[func_idx], off + 16, 0);
+		auto sec = section(".llvm_stackmaps", tpde::SectionKind::LSDA); // TPDE's kind of constants with relocations
+		auto map = this->assembler.sym_def_data(sec, {}, {(const u8 *)d.data(), 4 * d.size()}, 4,
+			tpde::Assembler::SymBinding::LOCAL, &off);
+		this->assembler.reloc_pc32(sec, this->func_syms[func_idx], off + 4, 0);
 		auto list = section("bober_stackmaps", tpde::SectionKind::DataRelRO);
 		(void)this->assembler.sym_def_data(list, {}, word, 8, tpde::Assembler::SymBinding::LOCAL, &at);
 		this->assembler.reloc_abs(list, map, at, 0);

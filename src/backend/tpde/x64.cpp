@@ -62,7 +62,7 @@ struct X64 : tpde::x64::CompilerX64<Adaptor, X64, bober::Base, ConfigX64>,
 	void finish_func(u32 func_idx) {
 		u32 start = func_start_off;
 		Arch::finish_func(func_idx);
-		this->stackmap(func_idx, start, tpde::dwarf::x64::DW_reg_rbp);
+		this->stackmap(func_idx, start);
 	}
 
 	/// As CompilerX64's, through Assigner.
