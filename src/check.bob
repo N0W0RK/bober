@@ -211,7 +211,8 @@ export class Member {
 	c = ""
 	/// Where it is declared, as Binding.declared.
 	declared: Origin | null = null
-	/// Of a class's, its decl in the program being lowered (src/lower.bob); -1 until then.
+	/// Of a class's, its decl in the program being lowered (src/lower.bob), which declares it before it lowers a node
+	/// naming it; -1 if none ever did, and of a kept module, another program's until then.
 	entry = -1
 }
 
@@ -343,14 +344,14 @@ export interface Checked {
 	/// whole, so that the next stage knows it ahead of its decl.
 	declare(n: Node, path: string, src: string)
 	/// The module at path checked, after the modules it imports: each of its declarations handed on, or failed; p parsed
-	/// it, with its comments; and each of names it declares or uses names the declaration at the same index of at.
-	done(path: string, p: Parser, names: Tok[], at: Origin[])
+	/// it, with its comments.
+	done(path: string, p: Parser)
 }
 
 class Ignore implements Checked {
 	decl(n: Node, path: string, src: string) {}
 	declare(n: Node, path: string, src: string) {}
-	done(path: string, p: Parser, names: Tok[], at: Origin[]) {}
+	done(path: string, p: Parser) {}
 }
 
 /// Where a name is declared: its module's path and its token there, or its decl in the bundle (src/lift.bob), which
@@ -369,8 +370,9 @@ export class Node {
 	type: Type | null = null
 	/// A declaration's or member's tags ([Classes and interfaces]), once typed.
 	tags: Type[] | null = null
-	/// What it names once checked: of a name, declared or used, or `this`, its binding; of an import, its module's; of
-	/// a member's declaration or name, or the string of a subscript by one, the member; else null.
+	/// What it names once checked: of a name, declared, imported or used, or `this`, its binding; of an import's spec
+	/// or namespace, its module's; of a member's declaration or name, or the string of a subscript by one, the member,
+	/// and of a new its constructor if the next stage is told (tellsNames); else null.
 	ref: Binding | Access | null = null
 
 	constructor(kind: Syntax | "token", t: Tok) {
@@ -722,7 +724,7 @@ class Modules {
 		const c = new Checker(m, src, p, this)
 		c.check()
 		m.done = true
-		this.handOn(path, n => n.done(path, p, m.uses ?? [], m.places ?? []))
+		this.handOn(path, n => n.done(path, p))
 		stableSort(c.errors, (a, b) => a.loc.pos < b.loc.pos)
 		for (const e of c.errors) {
 			const [line, col] = p.lineCol(e.loc.pos)
@@ -770,9 +772,6 @@ class Module {
 	info: [i32, HashMap[string, Member]][] = []
 	handed: ((next: Checked) => void)[] = []
 	warnings: TypeError[] = []
-	/// The names it declares and uses, and where each is declared, by the same index; null unless told (tellsNames).
-	uses: Tok[] | null = null
-	places: Origin[] | null = null
 	/// Of one linked, how its names are bound, until they are.
 	link: (() => void) | null = null
 
@@ -834,6 +833,7 @@ class Linked {
 		const readonly = (x.mods & decl.Readonly) != 0
 		const b = new Binding(t, x.kind == decl.Var && !readonly, isType)
 		b.declared = d
+		b.entry = d
 		b.c = this.c(d)
 		b.decl = this.decl(d)
 		b.decl!.errors = this.errors(d)
@@ -1154,6 +1154,8 @@ export class Binding {
 	/// Whether a function it is captured by assigns it, so that it is not narrowed.
 	shared = false
 	symbol = ""
+	/// Of a top-level declaration, its decl in the program being lowered, as Member.entry.
+	entry = -1
 	/// For the binding of a member path, that path, as this.a.b, and the local it starts at, null at this.
 	path = ""
 	from: Binding | null = null
@@ -1581,7 +1583,8 @@ class Checker {
 	/// Declares the names import n names ([Modules]).
 	private imports(n: Node) {
 		const ts = tags(n)
-		const s = n.parts![n.parts!.length - 1 - 2 * ts.length].t
+		const from = n.parts![n.parts!.length - 1 - 2 * ts.length]
+		const s = from.t
 		const spec = this.key(s)
 		const c = endsWith(spec, ".h") || endsWith(spec, ".c")
 		const allowed = if (c) ["Deterministic"] else ["TypeScript", "Embed", "Embed[\"deflate\"]"]
@@ -1624,7 +1627,7 @@ class Checker {
 		space.symbol = m.path + ":"
 		space.declared = m.path
 		space.exports = m.exports
-		n.ref = space
+		from.ref = space
 		if (listed) {
 			const tests = endsWith(this.m.path, ".test.bob")
 			const visible = if (tests) m.tops else m.exports
@@ -1635,22 +1638,23 @@ class Checker {
 				if (b == null) {
 					this.report(names[i].loc, `${spec} does not ${if (tests) "declare" else "export"} ${texts[i]}`)
 				} else {
-					this.used(names[i], b.declared)
-					this.used(alias, b.declared)
+					for (const q of if (p.kind == "token") [p] else p.parts!) {
+						q.ref = b
+					}
 					this.declareTop(this.text(alias), alias, b)
 				}
 			}
 		} else if (embed) {
-			this.declareTop(this.text(what.t), what.t, m.exports.get("value")!)
+			what.ref = m.exports.get("value")!
+			this.declareTop(this.text(what.t), what.t, what.ref as Binding)
 		} else if (isTok(what, "*")) {
 			for (const name of m.names) {
 				this.declareTop(name, what.t, m.exports.get(name)!)
 			}
 		} else {
-			const at = if (what.kind == "binary") what.parts![1].t else s
-			const name = if (what.kind == "binary") this.text(at) else segment(spec)
-			this.used(at, space.declared)
-			this.declareTop(name, at, space)
+			const at = if (what.kind == "binary") what.parts![1] else from
+			at.ref = space
+			this.declareTop(if (what.kind == "binary") this.text(at.t) else segment(spec), at.t, space)
 		}
 	}
 
@@ -2054,6 +2058,7 @@ class Checker {
 		b.c = this.c // of what it is bound in
 		if (this.locals.level == 0) {
 			b.type = t
+			name.ref = b // after the member of a pattern it names
 		} else {
 			b.depth = this.depth
 			this.insert(name, b)
@@ -4038,7 +4043,6 @@ class Checker {
 		if (b == null) {
 			throw this.error(t.loc, `${name} is not ${if (exports == null) "declared" else "exported"}`)
 		}
-		this.used(t, b.declared)
 		const d = b.decl
 		if (d == null && !b.isType && b.depth <= this.wall && this.locals.get(name) == b) {
 			throw this.error(t.loc, `a local class cannot capture ${name}`)
@@ -4079,21 +4083,15 @@ class Checker {
 		}
 	}
 
-	/// The place of name t declared here, noted as named there; null unless the next stage is told (tellsNames).
-	private declares(t: Tok): Origin | null {
-		const at: Origin | null = if (tellsNames) [this.m.path, t] else null
-		this.used(t, at)
-		return at
-	}
+	/// The place of name t declared here; null unless the next stage is told (tellsNames).
+	private declares(t: Tok): Origin | null { return if (tellsNames) [this.m.path, t] else null }
 
-	/// Notes that name t names the declaration at, if known and the next stage is told.
-	private used(t: Tok, at: Origin | null) {
-		if (at != null && tellsNames) {
-			const m = this.m
-			m.uses = m.uses ?? []
-			m.places = m.places ?? []
-			m.uses!.push(t)
-			m.places!.push(at!)
+	/// Has n, the name of a member of an object type or literal, name the member it declares, if the next stage is told.
+	private declaresMember(n: Node) {
+		if (tellsNames) {
+			const m = new Member()
+			m.declared = this.declares(n.t)
+			n.ref = new Access(m, none, null)
 		}
 	}
 
@@ -4829,7 +4827,6 @@ class Checker {
 		const name = n.parts![1].t
 		n.parts![0].ref = space
 		n.parts![0].type = space.type
-		this.used(n.parts![0].t, space.declared)
 		const b = this.lookup(name, true, space.exports)
 		if (assigned && !b.mutable) {
 			throw this.error(name.loc, `${this.text(name)} is not assignable`)
@@ -4886,7 +4883,6 @@ class Checker {
 		const c = s ?? methodsOf(o) ?? o
 		const w = declarer(c, k, s != null) ?? c
 		const a = about(w, k, s != null)
-		this.used(name, a.declared)
 		n.ref = new Access(a, if (s == null) promotion(o, k) else none, if (s == null) null else w)
 		const g = w.generic ?? w
 		if (a.hidden && g != this.host && !this.testing) {
@@ -5175,7 +5171,7 @@ class Checker {
 				}
 				const c = t.member("constructor")
 				if (c != null && tellsNames) {
-					this.used(n.t, about(t, "constructor").declared)
+					n.ref = new Access(about(t, "constructor"), none, null)
 				}
 				this.args(if (c?.kind == "function") c! else Type.function([], Null), args, n.t, known)
 				this.newed(n.t.loc, t)
@@ -5329,9 +5325,9 @@ class Checker {
 			const v = after(q, ":")
 			// a key names the field of a class, else is declared, a shorthand's names the variable
 			if (cls != null && tellsNames) {
-				this.used(q.t, about(declarer(cls!, name, false) ?? cls!, name).declared)
+				q.ref = new Access(about(declarer(cls!, name, false) ?? cls!, name), none, null)
 			} else if (v != null || q.kind == "method") {
-				this.declares(q.t)
+				this.declaresMember(q)
 			}
 			const t = if (q.kind == "method") this.function(q, null, true)
 				else if (v == null) this.name(q)
@@ -5616,7 +5612,7 @@ class Checker {
 					}
 					const mt = if (m.kind == "method") this.function(m, null, true) else this.typeExpr(ann!)
 					m.type = mt
-					this.declares(m.t)
+					this.declaresMember(m)
 					fs.push({ ...new Field(this.key(m.t), mt), readonly: has(m, "readonly") })
 				}
 				return Type.object(fs)

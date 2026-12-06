@@ -17,16 +17,16 @@ import * as kind from "./bc/kind"
 import * as op from "./bc/op"
 import { Opcode } from "./bc/op"
 import { Code, Program, TypeParam, sourceHash } from "./bc/program"
-import { Access, Binding, Checked, Node, Origin, after, arrowBody, bodyOf, check, child, compared, element, has,
-	isDistinct, isLink, isTok, isTypeValue, methodsOf, operands, optional, segment, selfOf, show as showType,
-	sourceOf, standsFor, substitute, supers, symbolOf, thisBinding, writes } from "./check"
+import { Access, Binding, Checked, Node, after, arrowBody, bodyOf, check, child, compared, element, has, isDistinct,
+	isLink, isTok, isTypeValue, methodsOf, operands, optional, segment, selfOf, show as showType, sourceOf, standsFor,
+	substitute, supers, symbolOf, thisBinding, writes } from "./check"
 import { CompileError } from "./error"
 import { Tok } from "./lex"
 import { Lift, hashed } from "./lift"
 import { Parser, leads } from "./parse"
 import { holdsType } from "./resolve"
 import { builtinPath, runtime } from "./root"
-import { Bool, Empty, Field, Null, String, Type, elementOf, erased, members, spells } from "./type"
+import { Bool, Empty, Null, String, Type, elementOf, erased, members, spells } from "./type"
 
 /// The bytes of the file at path, or null if it cannot be read: lower's reading, unless given another.
 export function readSource(path: string): string | null { return readFile(path) }
@@ -93,7 +93,7 @@ export class Lower implements Checked {
 		})
 	}
 
-	done(path: string, p: Parser, names: Tok[], at: Origin[]) {
+	done(path: string, p: Parser) {
 		const u = this.unit(path)
 		u.src = p.src // which decl sets, unless the module declares nothing
 		this.trying(() => u.finish(p))
@@ -213,19 +213,19 @@ class Unit {
 		const p = this.prog
 		const what = n.parts![0]
 		const bare = isTok(what, "string") // import "p", of namespace p
-		const spec = unquoted(this.text((if (bare) what else n.parts![1]).t))
+		const from = if (bare) what else n.parts![1]
+		const spec = unquoted(this.text(from.t))
 		const ns = if (what.kind == "binary") this.text(what.parts![1].t) else if (bare) segment(spec) else ""
-		const s = symbolOf(n)
-		const m = p.module(s.slice(0, s.length - 1))
+		const m = p.module((from.ref as Binding).declared as string)
 		const names: [i32, i32][] = []
 		for (const q of if (what.kind == "object") what.parts! else []) {
 			const renamed = q.kind != "token"
-			const d = p.find(m, -1, this.text((if (renamed) q.parts![0] else q).t))
-			names.push([d, if (renamed) p.intern(this.text(q.parts![1].t)) else 0])
+			names.push([entryOf(if (renamed) q.parts![0] else q) ?? -1,
+				if (renamed) p.intern(this.text(q.parts![1].t)) else 0])
 		}
 		if (isTok(what, "ident")) {
 			// import x from "p" @Embed, of its value as x
-			names.push([p.find(m, -1, "value"), p.intern(this.text(what.t))])
+			names.push([entryOf(what) ?? -1, p.intern(this.text(what.t))])
 		}
 		p.modules[this.m].imports.push({ pos: n.t.loc.pos, spec: p.intern(spec), module: m, ns: p.intern(ns), names })
 	}
@@ -456,7 +456,7 @@ class Unit {
 	/// only spelling), or of a class or interface whose args are not r's, as those left to their defaults; else r.
 	private spelledName(n: Node, args: Node[], r: i32): i32 {
 		const p = this.prog
-		const d = this.l.top(symbolOf(if (n.kind == "member") n.parts![1] else n))
+		const d = entryOf(if (n.kind == "member") n.parts![1] else n)
 		if (d == null) {
 			return r
 		}
@@ -685,6 +685,9 @@ class Unit {
 			this.l.lift.types.set(d, t)
 		} else if (owner < 0) {
 			this.l.lift.entries.set(symbol, d)
+		}
+		if (owner < 0 && n != null) {
+			(operands(n!)[0].ref as Binding).entry = d
 		}
 		if (n != null) {
 			this.prog.decls[d].pos = n.t.loc.pos
@@ -2380,7 +2383,7 @@ class Gen {
 		if (r instanceof Access) {
 			return if (r.owner != null && r.member.entry >= 0) r.member.entry else null
 		}
-		return if (r instanceof Binding && r.symbol != "") this.u.l.lift.entries.get(r.symbol) else null
+		return if (r instanceof Binding && r.entry >= 0) r.entry else null
 	}
 
 	/// Pushes the value of decl d, or where it is none or a type, of the type p names, else of the type param it names.
@@ -3174,6 +3177,12 @@ function retarget(p: Program, t: i32, f: (l: i32) => i32): i32 {
 		return t
 	}
 	return if (p.kind(t) == kind.Of) p.type(kind.Of, f(p.a(t)), p.b(t)) else p.map(t, x => retarget(p, x, f))
+}
+
+/// The decl of the top-level declaration name p names, if lowered or linked.
+function entryOf(p: Node): i32 | null {
+	const r = p.ref
+	return if (r instanceof Binding && r.entry >= 0) r.entry else null
 }
 
 /// The member k names, as the checker recorded it, if it names one.

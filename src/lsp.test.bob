@@ -330,4 +330,6 @@ test "an import added goes where organizing the imports sorts it" {
 	assert fixes(imports + "const m = new HashMap[string, i32]()", 3, 15)
 		== `"Import HashMap from \\"std/collections/hashmap\\"" 0:36 `
 			+ `"\\nimport { HashMap } from \\"std/collections/hashmap\\""`
+	assert fixes("import \"std/ascii\"\nconst k = endsWith(\"a\", \"b\")", 1, 11)
+		== `"Import endsWith from \\"std/algo\\"" 0:0 "import { endsWith } from \\"std/algo\\"\\n"`
 }
