@@ -163,13 +163,12 @@ export class Handle {
 	}
 
 	/// Writes s at offset at of the file.
-	writeAt(at: u64, s: string) throws IoError {
+	writeAt(at: u64, s: string | u8[]) throws IoError {
 		this.alive("write")
-		let done = 0
-		while (done < s.length) {
-			const rest = s.slice(done, s.length)
-			done += this.checked(bober_io_write_at(this.fd, rest, rest.length as u64, at + (done as u64)),
-				"write") as i32
+		const n = s.length
+		const done = this.checked(bober_io_write_at(this.fd, s, n as u64, at), "write") as i32
+		if (done < n) {
+			this.writeAt(at + (done as u64), if (s instanceof string) s.slice(done, n) else s.slice(done, n))
 		}
 	}
 
