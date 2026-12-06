@@ -6,10 +6,9 @@ import { bits } from "../builtin/math"
 import { endsWith, indexOf, sortBy, startsWith, unique } from "../std/algo"
 import { digit, isAlphabetic, lf, minus, o, underscore, x, zero } from "../std/ascii"
 import { HashMap } from "../std/collections/hashmap"
-import { ScopedMap } from "../std/collections/scopedmap"
 import { Writer } from "../std/encoding/binary"
 import { parseFloat } from "../std/float"
-import { fnv } from "../std/hash"
+import { Identity, fnv } from "../std/hash"
 import { inf, max, min } from "../std/math"
 import { codePoint, unquoted } from "../std/string"
 import { ParseError } from "../std/types"
@@ -18,16 +17,16 @@ import * as kind from "./bc/kind"
 import * as op from "./bc/op"
 import { Opcode } from "./bc/op"
 import { Code, Program, TypeParam, sourceHash } from "./bc/program"
-import { Checked, Node, Origin, after, arrowBody, bodyOf, check, child, compared, declarer, element, has, isDistinct,
-	isLink, isTok, isTypeValue, operands, optional, segment, selfOf, show as showType, sourceOf, standsFor, substitute,
-	supers, writes } from "./check"
+import { Access, Binding, Checked, Node, Origin, after, arrowBody, bodyOf, check, child, compared, element, has,
+	isDistinct, isLink, isTok, isTypeValue, methodsOf, operands, optional, segment, selfOf, show as showType,
+	sourceOf, standsFor, substitute, supers, symbolOf, thisBinding, writes } from "./check"
 import { CompileError } from "./error"
 import { Tok } from "./lex"
 import { Lift, hashed } from "./lift"
 import { Parser, leads } from "./parse"
 import { holdsType } from "./resolve"
 import { builtinPath, runtime } from "./root"
-import { Bool, Empty, Field, Null, String, Type, basics, elementOf, erased, members, spells } from "./type"
+import { Bool, Empty, Field, Null, String, Type, elementOf, erased, members, spells } from "./type"
 
 /// The bytes of the file at path, or null if it cannot be read: lower's reading, unless given another.
 export function readSource(path: string): string | null { return readFile(path) }
@@ -216,7 +215,8 @@ class Unit {
 		const bare = isTok(what, "string") // import "p", of namespace p
 		const spec = unquoted(this.text((if (bare) what else n.parts![1]).t))
 		const ns = if (what.kind == "binary") this.text(what.parts![1].t) else if (bare) segment(spec) else ""
-		const m = p.module(n.symbol.slice(0, n.symbol.length - 1))
+		const s = symbolOf(n)
+		const m = p.module(s.slice(0, s.length - 1))
 		const names: [i32, i32][] = []
 		for (const q of if (what.kind == "object") what.parts! else []) {
 			const renamed = q.kind != "token"
@@ -264,8 +264,8 @@ class Unit {
 			case "function":
 				const body = bodyOf(n)
 				const extern = body == null && indexOf(this.path(), ": ") >= 0 // a C header's, not an intrinsic's
-				const d = this.entry(name.symbol, -1, text, decl.Function, mods | (if (extern) decl.Extern else 0), t,
-					n, null)
+				const d = this.entry(symbolOf(name), -1, text, decl.Function,
+					mods | (if (extern) decl.Extern else 0), t, n, null)
 				this.generic(ps, d)
 				this.later(() => {
 					this.prog.decls[d].params = this.typeParams(ps)
@@ -275,14 +275,14 @@ class Unit {
 						this.body(d, t, null, child(n, "params"), body, t.params))
 				})
 			case "var":
-				const d = this.entry(name.symbol, -1, text, decl.Var, mods, t, n, this.vars)
+				const d = this.entry(symbolOf(name), -1, text, decl.Var, mods, t, n, this.vars)
 				this.later(() => {
 					this.prog.decls[d].tags = this.tags(n)
 					this.define(d, this.ty(t, true), this.initializer(d, n, t, null, []))
 				})
-			case "class": this.klass(n, name.symbol, text, mods, -1)
+			case "class": this.klass(n, symbolOf(name), text, mods, -1)
 			case "type":
-				const d = this.entry(name.symbol, -1, text, decl.Alias, mods, t, n, null)
+				const d = this.entry(symbolOf(name), -1, text, decl.Alias, mods, t, n, null)
 				this.generic(ps, d)
 				if (isDistinct(n)) {
 					this.l.lift.nominals.set(t.alias!.id, d)
@@ -345,6 +345,9 @@ class Unit {
 		const self = if (has(p, "static")) null else selfOf(t)
 		const pt = p.type!
 		const md = this.entry("", d, key, k, pm, pt, p, if (k == decl.Var && self == null) this.vars else null)
+		if (t.kind == "class") {
+			(p.ref as Access).member.entry = md
+		}
 		if (self != null && (k == decl.Var || key == "constructor")) {
 			this.depend(d, md) // what new runs ([Modules])
 		}
@@ -453,8 +456,7 @@ class Unit {
 	/// only spelling), or of a class or interface whose args are not r's, as those left to their defaults; else r.
 	private spelledName(n: Node, args: Node[], r: i32): i32 {
 		const p = this.prog
-		const ns = n.parts?.at(0)?.symbol ?? ""
-		const d = this.l.top(if (n.kind == "member" && endsWith(ns, ":")) ns + this.text(n.parts![1].t) else n.symbol)
+		const d = this.l.top(symbolOf(if (n.kind == "member") n.parts![1] else n))
 		if (d == null) {
 			return r
 		}
@@ -719,7 +721,7 @@ class Unit {
 		const g = new Gen(this, d, t.base!, null, tps)
 		g.code.at = body.t.loc.pos
 		if (self != null) {
-			g.local("this", this.ty(self), decl.Readonly)
+			g.local("this", this.ty(self), decl.Readonly, thisBinding)
 		}
 		if (params != null) {
 			g.params(params, t)
@@ -741,7 +743,7 @@ class Unit {
 		const g = new Gen(this, d, Null, null, tps)
 		g.code.at = (init ?? n).t.loc.pos
 		if (self != null) {
-			g.local("this", this.ty(self), decl.Readonly)
+			g.local("this", this.ty(self), decl.Readonly, thisBinding)
 		}
 		if (init == null) {
 			g.make(t)
@@ -855,7 +857,8 @@ class Gen {
 	private paramLocals: i32[] = []
 	/// The Of of each type param a local holds, by its checker id.
 	private holds = new HashMap[i32, i32]()
-	private scopes = new ScopedMap[i32]()
+	/// The local of each name declared here, by its checker binding.
+	private slots = new HashMap[Binding, i32, Identity[Binding]]()
 	/// How many blocks are open, and how deep in the innermost one the code is unreachable, 0 if it is not.
 	private depth = 0
 	private dead = 0
@@ -944,10 +947,10 @@ class Gen {
 	private int(t: i32, v: i64) { this.op(op.Int, t, this.prog.int(v)) }
 	private real(t: i32, f: f64) { this.op(op.Float, t, this.prog.int(bits(f) as i64)) }
 
-	local(name: string, t: i32, mods: i32 = 0): i32 {
+	local(name: string, t: i32, mods: i32 = 0, b: Binding | null = null): i32 {
 		const l = this.code.local(this.prog.intern(name), t, mods)
-		if (name != "") {
-			this.scopes.insert(name, l)
+		if (b != null) {
+			this.slots.set(b!, l)
 		}
 		return l
 	}
@@ -955,8 +958,8 @@ class Gen {
 	private temp(t: i32): i32 { return this.code.local(0, t) }
 
 	/// A local declared here: each time the declaration runs it is a new variable, which closures made then capture.
-	private declare(name: string, t: i32, mods: i32 = 0): i32 {
-		const l = this.local(name, t, mods)
+	private declare(n: Node, t: i32, mods: i32 = 0): i32 {
+		const l = this.local(this.text(n), t, mods, n.ref as Binding)
 		this.op(op.Fresh, l)
 		return l
 	}
@@ -1018,7 +1021,7 @@ class Gen {
 			// A param holding Types takes them when compiling ([Reflection]).
 			const types = holdsTypes(p.type!)
 			const l = this.local(if (pattern.kind == "token") this.text(pattern) else "", kind.None,
-				if (types) decl.Readonly else 0)
+				if (types) decl.Readonly else 0, if (pattern.kind == "token") pattern.ref as Binding else null)
 			this.paramLocals.push(l)
 		}
 		// Typed once each is a local, so that the locals typing them captures follow them.
@@ -1040,13 +1043,11 @@ class Gen {
 	}
 
 	block(n: Node) {
-		this.scopes.enter()
 		if (n.parts!.length < long) {
 			this.stmts(n.parts!)
 		} else {
 			this.chunks(n.parts!)
 		}
-		this.scopes.leave()
 	}
 
 	private stmts(ps: Node[]) {
@@ -1169,8 +1170,7 @@ class Gen {
 				const name = operands(p)[0]
 				const ro = p.t.kind == "const"
 				// Declared from its start, for a function in its initializer to capture ([Modules]).
-				const l = if (name.kind == "token") this.declare(this.text(name), this.ty(p.type!),
-					if (ro) decl.Readonly else 0)
+				const l = if (name.kind == "token") this.declare(name, this.ty(p.type!), if (ro) decl.Readonly else 0)
 					else -1
 				const ann = after(p, ":")
 				const s = if (ann == null || l >= 0) 0 else this.written(ann!) // a pattern's
@@ -1199,7 +1199,7 @@ class Gen {
 				}
 			case "function":
 				const name = operands(p)[0]
-				const l = this.declare(this.text(name), this.ty(name.type!))
+				const l = this.declare(name, this.ty(name.type!))
 				this.closure(this.text(name), name.type!, child(p, "params")!, bodyOf(p)!, p)
 				this.op(op.SetLocal, l)
 			case "class": this.u.klass(p, "", this.text(operands(p)[0]), 0, this.owner, this.typeParams)
@@ -1248,7 +1248,6 @@ class Gen {
 	private whileStmt(p: Node) {
 		const c = p.parts!.length == 4
 		const cond = p.parts![if (c) 1 else 0]
-		this.scopes.enter()
 		const from = this.code.locals.length
 		if (c) {
 			this.stmt(p.parts![0])
@@ -1277,7 +1276,6 @@ class Gen {
 		this.br(op.Br, loop)
 		this.op(op.End)
 		this.op(op.End)
-		this.scopes.leave()
 	}
 
 	/// for over a range, its increment tested against one past its last value, which wraps to the least past the
@@ -1287,7 +1285,6 @@ class Gen {
 		const pattern = p.parts![1]
 		const over = p.parts![2]
 		const ro = isTok(p.parts![0], "const")
-		this.scopes.enter()
 		const exit = this.open(op.Block, kind.None)
 		if (over.kind == "binary" && over.t.kind == "...") {
 			const t = this.ty(over.type!)
@@ -1315,7 +1312,7 @@ class Gen {
 				throw this.fail(pattern, "a pattern in a for over a tuple")
 			}
 			this.expr(over)
-			const l = this.local(this.text(pattern), this.ty(pattern.type!), decl.Readonly)
+			const l = this.local(this.text(pattern), this.ty(pattern.type!), decl.Readonly, pattern.ref as Binding)
 			// The param a Type the local holds stands for, or a field of it, is that Type: Of the local.
 			for (const key of ["", "type"]) {
 				const held = standsFor((if (key == "") pattern.type else pattern.type!.member(key)) ?? Null)
@@ -1349,7 +1346,6 @@ class Gen {
 		}
 		this.op(op.End)
 		this.op(op.End)
-		this.scopes.leave()
 	}
 
 	private compareLocals(a: i32, b: i32, o: Opcode) {
@@ -1480,7 +1476,7 @@ class Gen {
 	/// there, so that p narrowed to t holds the program's one value of it ([Literal types]); a local so stored to is
 	/// not Readonly, lest mono take the last for what it holds.
 	private spelled(p: Node, t: Type): i32 {
-		const local = p.kind == "token" && p.symbol == "" && this.find(this.text(p)) != null
+		const local = p.kind == "token" && this.localOf(p) != null
 		const at = if (local || p.kind == "member") this.place(p, true) else null
 		if (local) {
 			this.code.locals[at!.a].mods &= ~decl.Readonly
@@ -1589,19 +1585,7 @@ class Gen {
 		if (p.kind == "paren" || p.kind == "index" || p.kind == "binary" && p.t.kind == "|") {
 			return this.isType(p.parts![0])
 		}
-		if (!isTok(p, "ident") || p.symbol == "" && this.find(this.text(p)) != null) {
-			return false
-		}
-		const d = this.global(p)
-		if (d != null) {
-			return this.names(d!)
-		}
-		for (const t of basics) {
-			if (showType(t) == this.text(p)) {
-				return true
-			}
-		}
-		return false
+		return p.ref instanceof Binding && p.ref.isType
 	}
 
 	/// Whether top-level or static decl d names a type.
@@ -1615,7 +1599,6 @@ class Gen {
 		this.block(p.parts![0])
 		const c = child(p, "catch")
 		if (c != null) {
-			this.scopes.enter()
 			const ann = after(c!, ":")
 			const t = if (ann == null) kind.None else this.ty(ann.type!)
 			const l = this.temp(t)
@@ -1626,7 +1609,6 @@ class Gen {
 				this.bind(c!.parts![0])
 			}
 			this.block(c!.parts![c!.parts!.length - 1])
-			this.scopes.leave()
 		}
 		const f = after(p, "finally")
 		if (f != null) {
@@ -1758,7 +1740,7 @@ class Gen {
 	private bind(p: Node, ro: bool = false, temps: i32[] = [], spelled = 0) {
 		const t = this.ty(p.type!)
 		if (p.kind == "token" || p.kind == "prop") {
-			return this.op(op.SetLocal, this.declare(this.text(p), t, if (ro) decl.Readonly else 0))
+			return this.op(op.SetLocal, this.declare(p, t, if (ro) decl.Readonly else 0))
 		}
 		const tmp = if (temps.length > 0) -1 else this.temp(t)
 		const pt = p.type!
@@ -1964,7 +1946,7 @@ class Gen {
 	/// Where assignment target p is, with its object and index pushed, or if saved kept in temps for parts to push,
 	/// each marked Kept.
 	private place(p: Node, saved: bool): Place {
-		const l = if (p.kind == "token" && p.symbol == "") this.find(this.text(p)) else null
+		const l = if (p.kind == "token") this.localOf(p) else null
 		if (l != null) {
 			const at = new Place(op.Local, op.SetLocal, l!)
 			at.type = this.code.locals[l!].type
@@ -1993,15 +1975,14 @@ class Gen {
 		}
 		// A local's member's object is the local, loaded again before the value, not kept in a temp; unless narrowed, as
 		// loaded it is cast.
-		const loc = if (saved && p.kind == "member" && r.kind == "token" && r.symbol == "") this.find(this.text(r))
-			else null
+		const loc = if (saved && p.kind == "member" && r.kind == "token") this.localOf(r) else null
 		const i = if (p.kind == "index") p.parts![1] else null
 		const key = if (i == null) this.text(p.parts![1]) else this.fieldKey(i!, r.type!)
 		const own = if (loc != null
-			&& (key == null || through(r.type!, key!) == null)
+			&& (access(i ?? p.parts![1])?.path.length ?? 0) == 0
 			&& this.code.locals[loc!].type == this.ty(r.type!)) loc
 			else null
-		const o = if (own != null) r.type! else this.promote(this.receiver(p, -1), key)
+		const o = if (own != null) r.type! else this.promote(this.receiver(p, -1), i ?? p.parts![1])
 		const at = if (key != null) this.slot(o, key!) else new Place(op.Subscript, op.SetSubscript)
 		at.type = this.ty(p.type!)
 		if (key == null) {
@@ -2370,7 +2351,7 @@ class Gen {
 
 	/// Pushes the local, top-level declaration, type or builtin name p is.
 	private named(p: Node): i32 {
-		const l = if (p.symbol == "") this.find(this.text(p)) else null
+		const l = this.localOf(p)
 		if (l != null) {
 			this.op(op.Local, l!)
 			return this.code.locals[l!].type
@@ -2378,33 +2359,28 @@ class Gen {
 		return this.loadDecl(this.global(p), p)
 	}
 
-	/// The local of the name, captured from the code around if it is one of its locals, or null.
-	private find(name: string): i32 | null {
-		const l = this.scopes.get(name)
+	/// The local name p names, captured from the code around if it is one of its locals, or null.
+	private localOf(p: Node): i32 | null { return if (p.ref instanceof Binding) this.find(p.ref) else null }
+
+	/// The local of binding b, captured from the code around if it is one of its locals, or null.
+	private find(b: Binding): i32 | null {
+		const l = this.slots.get(b)
 		if (l != null || this.outer == null) {
 			return l
 		}
-		const at = this.outer!.find(name)
+		const at = this.outer!.find(b)
 		return if (at == null) null else this.capture(at!)
 	}
 
 	/// The decl of the top-level declaration or static member p names, if it names one.
 	private global(p: Node): i32 | null {
-		const l = this.u.l
-		if (p.kind == "token" || p.kind == "prop") {
-			return if (p.symbol == "") null else l.lift.entries.get(p.symbol)
+		const r = if (p.kind == "member") p.parts![1].ref
+			else if (p.kind == "token" || p.kind == "prop") p.ref
+			else null
+		if (r instanceof Access) {
+			return if (r.owner != null && r.member.entry >= 0) r.member.entry else null
 		}
-		if (p.kind != "member") {
-			return null
-		}
-		const a = p.parts![0]
-		const name = this.text(p.parts![1])
-		if (isTok(a, "ident") && endsWith(a.symbol, ":")) {
-			return l.lift.entries.get(a.symbol + name)
-		}
-		const c = this.staticOwner(p)
-		const d = if (c != null && c.kind == "class") l.member(c!, name) else null
-		return if (d != null && (this.prog.decls[d!].mods & decl.Static) != 0) d else null
+		return if (r instanceof Binding && r.symbol != "") this.u.l.lift.entries.get(r.symbol) else null
 	}
 
 	/// Pushes the value of decl d, or where it is none or a type, of the type p names, else of the type param it names.
@@ -2418,9 +2394,8 @@ class Gen {
 			return this.typeOf(p, if (generic) this.prog.type(kind.Named, this.u.l.nominal(c!)) else this.ty(c!))
 		}
 		if (d == null) {
-			// Its Type's ([Generics]), the innermost of the name.
-			const ps = this.typeParams.filter(q => showType(q) == this.text(p))
-			this.op(op.Type, this.ty(ps[ps.length - 1]))
+			// Its Type's ([Generics]).
+			this.op(op.Type, this.ty((p.ref as Binding).type!))
 			this.op(op.Field, this.prog.intern("value"))
 			const v = if (t.kind == "int") kind.I64 else kind.String // an integer's an i64, as builtin/type.bob's
 			this.op(op.Cast, v)
@@ -2452,9 +2427,9 @@ class Gen {
 					return if (d != null) this.loadDecl(d, p) else this.reflect(p)
 				}
 				const name = this.text(p.parts![1])
-				const o = this.promote(this.receiver(p, chain), name)
+				const o = this.promote(this.receiver(p, chain), p.parts![1])
 				// A builtin's or generic method, bound here; a class's other methods emit binds.
-				const m = this.methodOf(o, name)
+				const m = this.methodOf(p.parts![1])
 				if (m != null && (o.kind != "class" || this.u.l.lift.types.get(m!)!.params.length > 0)) {
 					return this.bound(o, m!, p)
 				}
@@ -2471,8 +2446,8 @@ class Gen {
 					const d = this.global(a)
 					if (d == null && a.kind == "member") {
 						const name = this.text(a.parts![1])
-						const o = this.promote(this.receiver(a, chain), name)
-						const m = this.methodOf(o, name)
+						const o = this.promote(this.receiver(a, chain), a.parts![1])
+						const m = this.methodOf(a.parts![1])
 						if (m == null) {
 							throw this.fail(p, `${name} of ${showType(o)} instantiated, not called`)
 						}
@@ -2481,7 +2456,7 @@ class Gen {
 					return this.loadDecl(d, p)
 				}
 				const key = this.fieldKey(i, a.type!)
-				const o = this.promote(this.receiver(p, chain), key)
+				const o = this.promote(this.receiver(p, chain), i)
 				if (key != null) {
 					return this.read(o, key!, p.type!)
 				}
@@ -2504,11 +2479,10 @@ class Gen {
 		return this.ty(p.type!)
 	}
 
-	/// The decl of method name of a value of type o, if its class, string or array has one.
-	private methodOf(o: Type, name: string): i32 | null {
-		const c = methods(o)
-		const m = if (c == null) null else this.u.l.member(c!, name)
-		return if (m != null && this.prog.decls[m!].kind == decl.Function) m else null
+	/// The decl of the method k names, if a class, string or array has it.
+	private methodOf(k: Node): i32 | null {
+		const m = access(k)?.member.entry ?? -1
+		return if (m >= 0 && this.prog.decls[m].kind == decl.Function) m else null
 	}
 
 	/// Pushes method m of the value of type o on the stack, as p reads it, maybe instantiated: a closure calling m with
@@ -2528,7 +2502,7 @@ class Gen {
 			for (const l of ps) {
 				g.op(op.Local, l)
 			}
-			g.op(op.Call, g.ref(m), g.exact([...g.u.args(methods(o)!), ...g.inferred(m, f, p)]))
+			g.op(op.Call, g.ref(m), g.exact([...g.u.args(methodsOf(o)!), ...g.inferred(m, f, p)]))
 			g.op(if (f.base!.kind == "null") op.Drop else op.Return)
 		})
 		return this.ty(f)
@@ -2552,15 +2526,13 @@ class Gen {
 		return if (o.kind == "tuple") i.type!.text else null
 	}
 
-	/// Pushes, of the object of type o on the stack, each embedded field down to the one member name is promoted from
-	/// ([Classes and interfaces]), and returns the type that has it as its own.
-	private promote(o: Type, name: string | null): Type {
+	/// Pushes, of the object of type o on the stack, each embedded field down to the one member k names is promoted
+	/// from ([Classes and interfaces]), and returns the type that has it as its own.
+	private promote(o: Type, k: Node | null): Type {
 		let t = o
-		let f = if (name == null) null else through(t, name!)
-		while (f != null) {
-			this.read(t, f!.name, f!.type)
-			t = f!.type
-			f = through(t, name!)
+		for (const f of access(k)?.path ?? []) {
+			this.read(t, f.name, f.type)
+			t = f.type
 		}
 		return t
 	}
@@ -2592,7 +2564,7 @@ class Gen {
 		const named = if (callee.kind == "index" && callee.parts![0].type?.kind == "function") callee.parts![0]
 			else callee
 		const d = this.global(named)
-		const l = if (isTok(named, "ident") && named.symbol == "") this.find(this.text(named)) else null
+		const l = if (isTok(named, "ident")) this.localOf(named) else null
 		if (d != null && this.prog.decls[d!].kind != decl.Var) {
 			this.taint(d!)
 			this.args(f, args)
@@ -2609,9 +2581,10 @@ class Gen {
 		}
 		if (named.kind == "member" && p.t.kind != "?.") {
 			const name = this.text(named.parts![1])
-			const o = this.promote(this.receiver(named, chain), name)
-			const c = methods(o)
-			const m = if (c == null) null else this.u.l.member(c!, name)
+			const o = this.promote(this.receiver(named, chain), named.parts![1])
+			const c = methodsOf(o)
+			const e = access(named.parts![1])?.member.entry ?? -1
+			const m = if (e < 0) null else e
 			if (m == null || this.prog.decls[m!].kind == decl.Function) {
 				// xs.push(...ys) appends ys whole, or a string's bytes, else [...ys] of xs's element type.
 				if (o.kind == "array" && name == "push" && args[0].kind == "unary" && args[0].t.kind == "...") {
@@ -2773,14 +2746,11 @@ class Gen {
 	}
 
 	/// The class that declares the static member p names, as C.f: C, or a class C embeds ([Classes and interfaces]).
-	private staticOwner(p: Node): Type | null {
-		const c = if (p.kind == "member") standsFor(p.parts![0].type!) else null
-		return if (c == null) null else declarer(c!, this.text(p.parts![1]), true) ?? c
-	}
+	private staticOwner(p: Node): Type | null { return if (p.kind == "member") access(p.parts![1])?.owner else null }
 
 	/// A call of method name of the string or array o, with it and the args on the stack.
 	private method(o: Type, name: string) {
-		const c = methods(o)!
+		const c = methodsOf(o)!
 		this.op(op.Call, this.ref(this.u.l.member(c, name)!), this.u.list(c.params, false, this))
 	}
 
@@ -3109,7 +3079,7 @@ class Gen {
 		if (t.each(textual)) {
 			return
 		}
-		const c = methods(t)
+		const c = methodsOf(t)
 		const m = if (c == null) null else this.u.l.member(c!, "toString")
 		if (m != null && this.prog.decls[m!].kind == decl.Function) {
 			this.method(t, "toString")
@@ -3206,18 +3176,10 @@ function retarget(p: Program, t: i32, f: (l: i32) => i32): i32 {
 	return if (p.kind(t) == kind.Of) p.type(kind.Of, f(p.a(t)), p.b(t)) else p.map(t, x => retarget(p, x, f))
 }
 
-/// The class whose methods o has, a union of strings a string's.
-function methods(o: Type): Type | null { return (if (o.kind == "union" && o.isString()) String else o).methods() }
-
-/// Whether a value of type t is a Type or an array of them, which exists only when compiling ([Reflection]).
-/// The embedded field of class or object t member name is promoted through ([Classes and interfaces]), null if t has it
-/// as its own.
-function through(t: Type, name: string): Field | null {
-	const fs = if (t.kind == "class" || t.kind == "object") members(t) else []
-	if (fs.length == 0 || fs.some(f => f.name == name)) {
-		return null
-	}
-	return fs.find(f => f.mixin && !f.static && f.type.member(name) != null) ?? null
+/// The member k names, as the checker recorded it, if it names one.
+function access(k: Node | null): Access | null {
+	const r = k?.ref
+	return if (r instanceof Access) r else null
 }
 
 /// Whether a for over t is an Each: of an array, or of a param only ever an array or fixed array, which a fixed array
