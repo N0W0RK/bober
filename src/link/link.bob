@@ -128,21 +128,17 @@ export class Stale {
 }
 
 /// The bytes of a name's entry in a kept image, after the table of names: where its name is, and how long; its
-/// library, unit and section, each plus 1; its value, address, slot, stub and chain; and whether weak, and routed.
+/// library, unit and section, each plus 1; its value, address, slot, stub and chain; and whether weak.
 const entry: u64 = 72
 /// Those of a unit's, after the table of units: of its blocks, then of its two of rebases, where each is and how big,
 /// in 12 bytes; none of a unit unlinked or frozen but the first. The size of its record has, past the 2 GiB the file
-/// stays below, whether it was supplied, and past 1 GiB and 512 MiB, which no unit's record nears, whether it has Kept
-/// sections, and whether it is swapped (Linker.add).
+/// stays below, whether it was supplied, and past 1 GiB, which no unit's record nears, whether it has Kept sections.
 const unitEntry: u64 = 72
 const supplying: u64 = 1 << 31
 const keeping: u64 = 1 << 30
-const swapping: u64 = 1 << 29
-/// Of a link of a chain (Linker.links), whether its symbol defines the name, whether it does not weakly, and whether
-/// its unit's fixups of the symbol are all calls or through its slot, which a name routed reaches wherever it is.
+/// Of a link of a chain (Linker.links), whether its symbol defines the name, and whether it does not weakly.
 const defining: u64 = 1 << 63
 const strong: u64 = 1 << 62
-const indirect: u64 = 1 << 61
 /// The address of a section of a group whose sections another object's are taken of.
 const dropped: u64 = 0xffffffff_ffffffff
 /// The address of a slot or stub the linker's own unit makes, until it is laid out.
@@ -194,8 +190,6 @@ class Name {
 	/// The address of its slot, and of its stub; 0 if it has none.
 	slot: u64 = 0
 	stub: u64 = 0
-	/// Whether a swapped unit defines it, in a kept image, so that the calls of other units reach it through its stub.
-	routed = false
 	address: u64 = 0
 	/// In a kept image, the first link of the chain of the units' symbols of it (Linker.chained), 0 if none; and it as
 	/// the continued image has it, null if new.
@@ -230,9 +224,8 @@ class Unit {
 	relr: [u64, u64][] = []
 	links = new Bytes()
 	from: u64 = 0
-	/// Whether it was supplied, and whether it is swapped (Linker.add).
+	/// Whether it was supplied (Linker.add).
 	supplied = false
-	swapped = false
 
 	constructor(o: Object, frozen = false) {
 		this.object = o
@@ -345,16 +338,13 @@ export class Linker {
 	}
 
 	/// Links o, in a continued image after the objects it holds; if supplied, made for names wanted (supply), so that a
-	/// continued image unlinks it once the units it holds name none of the names it defines (orphans); if swapped, one a
-	/// later link may swap for another of the same names: other units call what it defines through stubs (routed), so
-	/// that a swap sets anew only their fixups of its data.
-	add(o: Object, supplied = false, swapped = false) {
+	/// continued image unlinks it once the units it holds name none of the names it defines (orphans).
+	add(o: Object, supplied = false) {
 		if (o.arch != this.machine.arch) {
 			this.errors.push(`${o.name} is of ${o.arch}, not ${this.machine.arch}`)
 		}
 		const u = new Unit(o)
 		u.supplied = supplied
-		u.swapped = swapped
 		this.units.push(u)
 	}
 
@@ -543,12 +533,8 @@ export class Linker {
 			}
 		}
 		this.resolve()
-		for (const n of this.touched.map(g => this.names[g]!).filter(n => n.was == null || moved(n, n.was!, false))) {
-			n.routed = this.keep && n.unit > 0 && this.swapped(n.unit)
-		}
 		// The units this link sets the fixups of: those it links anew, and of those the continued image holds, those
-		// naming a name defined anew of no unit, or routed anew or no more, which plan may give a stub, and once laid
-		// out, a name moved, but of one routed as it was, those but its old unit that reach it only by slot and stub.
+		// naming a name defined anew of no unit, which plan may give a stub, and once laid out, a name moved.
 		const fixed = new HashMap[i32, bool]()
 		const ks: i32[] = []
 		const dirty = (address: bool) => {
@@ -564,11 +550,9 @@ export class Linker {
 			for (const g of this.touched) {
 				const n = this.names[g]!
 				const was = n.was
-				if (was != null && (moved(n, was!, address) && (address || n.unit < 0) || n.routed != was!.routed)) {
+				if (was != null && moved(n, was!, address) && (address || n.unit < 0)) {
 					for (const l of this.links(n)) {
-						if (!(n.routed && was!.routed && l & indirect != 0 && this.unit(l) != was!.unit)) {
-							fix(this.unit(l))
-						}
+						fix(this.unit(l))
 					}
 				}
 			}
@@ -766,12 +750,6 @@ export class Linker {
 		return if (u != null) u.supplied else this.field(k, 8, 4) & supplying != 0
 	}
 
-	/// Whether unit k is swapped, of one held not read as its entry says.
-	private swapped(k: i32): bool {
-		const u = this.units[k]
-		return if (u != null) u.swapped else this.field(k, 8, 4) & swapping != 0
-	}
-
 	/// Whether unit k has Kept sections, of one held not read as its entry says.
 	private keeps(k: i32): bool {
 		const u = this.units[k]
@@ -942,8 +920,8 @@ export class Linker {
 	}
 
 	/// The linker's own unit: a slot for each name a fixup reaches through one, and a stub, and its slot, for each
-	/// import or name routed a call reaches, but those the image has. Their fixups reach a name by a weak symbol, so
-	/// that the slot of one a continued image no longer has is 0.
+	/// import a call reaches, but those the image has. Their fixups reach a name by a weak symbol, so that the slot of
+	/// one a continued image no longer has is 0.
 	private plan(ks: i32[]): Unit {
 		const stubs = new Section("stubs", Code)
 		const slots = new Section("slots", Data)
@@ -980,7 +958,7 @@ export class Linker {
 						continue
 					}
 					const n = this.entry(g)
-					const call = this.stubbed(f.kind, n, u)
+					const call = this.stubbed(f.kind, n)
 					if (!((slot || call) && n.slot == 0 || call && n.stub == 0)) {
 						continue
 					}
@@ -1025,12 +1003,10 @@ export class Linker {
 		this.names.push(n)
 	}
 
-	/// Whether a fixup of kind of unit u reaches n through its stub: a call to an import, or to a name routed another
-	/// unit defines, and if the loader sets only slots, any reference to an import but through its slot, the stub being
-	/// the import's address as far as the image can tell.
-	private stubbed(kind: u8, n: Name, u: Unit): bool {
+	/// Whether a fixup of kind reaches n through its stub: a call to an import, and if the loader sets only slots, any
+	/// reference to an import but through its slot, the stub being the import's address as far as the image can tell.
+	private stubbed(kind: u8, n: Name): bool {
 		return n.unit < 0 && (kind == Call || !this.format.bindsAnywhere && n.library >= 0 && !slotted(kind))
-			|| kind == Call && n.routed && this.units[n.unit] != u
 	}
 
 	/// The kind sec is laid out as: Data for a Const one of a name of which one holds a pointer, which who loads the
@@ -1392,7 +1368,7 @@ export class Linker {
 						const n = this.entry(g)
 						if (slotted(f.kind)) {
 							s = n.slot
-						} else if (this.stubbed(f.kind, n, u) && p != n.slot) {
+						} else if (this.stubbed(f.kind, n) && p != n.slot) {
 							// a slot holds the import itself
 							s = n.stub
 						} else if (n.unit >= 0) {
@@ -1479,7 +1455,7 @@ export class Linker {
 		}
 		const n = this.entry(g)
 		return slotted(f.kind)
-			|| this.stubbed(f.kind, n, u) && p != n.slot
+			|| this.stubbed(f.kind, n) && p != n.slot
 			|| n.unit >= 0 && n.section >= 0 && this.frozen(n.unit)
 			|| g >= this.shared
 	}
@@ -1594,7 +1570,7 @@ export class Linker {
 					s.grouped.push(k)
 				}
 			}
-			const flags = (if (u.supplied) supplying else 0) | (if (u.swapped) swapping else 0)
+			const flags = (if (u.supplied) supplying else 0)
 				| (if (u.object.sections.some(x => x.kind == Kept)) keeping else 0)
 			for (const i of 0 ... 5) {
 				const [from, size] = (if (i < 4) u.blocks.at(i) else u.relr.at(i - 4)) ?? [0, 0]
@@ -1635,7 +1611,7 @@ export class Linker {
 			this.bytes.put(p + 40, n.slot, 8)
 			this.bytes.put(p + 48, n.stub, 8)
 			this.bytes.put(p + 56, n.chain, 8)
-			this.bytes.put(p + 64, (if (n.weak) 1 else 0) | (if (n.routed) 2 else 0), 1)
+			this.bytes.put(p + 64, if (n.weak) 1 else 0, 1)
 		}
 		s.names = [this.at, this.cap, this.shared as u64]
 		s.libraries = this.libraries
@@ -1825,19 +1801,13 @@ export class Linker {
 		u.links = this.chains
 		u.from = this.chains.length
 		this.chains.length += 24 * (leading(o) as u64)
-		const direct = new bool[](o.symbols.length)
-		for (const sec of o.sections) {
-			for (const f of sec.fixups.filter(f => f.kind != Call && !slotted(f.kind))) {
-				direct[f.symbol] = true
-			}
-		}
 		for (const j of 0 ... o.symbols.length - 1) {
 			const s = o.symbols[j]
 			if (u.names[j] >= 0) {
 				const defines = s.section >= 0 && u.at[s.section] != dropped
 				const n = this.entry(u.names[j])
 				const l = ((k + 1) as u64) << 32 | (j as u64) | (if (defines) defining else 0)
-					| (if (s.binding == Global) strong else 0) | (if (direct[j]) 0 else indirect)
+					| (if (s.binding == Global) strong else 0)
 				u.links.put(u.from + 24 * (j as u64), n.chain, 8)
 				u.links.put(u.from + 24 * (j as u64) + 16, if (defines) (s.section as u64) << 32 | s.value else 0, 8)
 				if (n.chain != 0) {
@@ -1897,7 +1867,7 @@ export class Linker {
 		const [b, at] = this.linked(me)
 		const [next, prev] = [b.get(at, 8), b.get(at + 8, 8)]
 		const before = if (prev != 0) this.linked(prev) else null // where the link to it is, if not n.chain
-		if ((if (before != null) before[0].get(before[1], 8) else n.chain) & ~(defining | strong | indirect) != me) {
+		if ((if (before != null) before[0].get(before[1], 8) else n.chain) & ~(defining | strong) != me) {
 			throw new CompileError("a chain of names is broken")
 		}
 		if (before == null) {
@@ -1946,12 +1916,11 @@ export class Linker {
 		for (const i of 0 ... 5) {
 			const at = 12 * (i as u64)
 			blocks.push([this.field(k, at, 8),
-				this.field(k, at + 8, 4) & ~(if (i == 0) supplying | keeping | swapping else 0)])
+				this.field(k, at + 8, 4) & ~(if (i == 0) supplying | keeping else 0)])
 		}
 		u.blocks = blocks.slice(0, 4).filter(x => x[0] != 0)
 		u.relr = blocks.slice(4, 6)
 		u.supplied = this.supplied(k)
-		u.swapped = this.swapped(k)
 		if (u.blocks.length > 0) {
 			const [from, size] = u.blocks[0]
 			u.encoded = if (from > b.length || size > b.length - from) "" else b.slice(from, from + size)
@@ -2028,7 +1997,6 @@ export class Linker {
 		n.stub = b.get(p + 48, 8)
 		n.chain = b.get(p + 56, 8)
 		n.weak = b.get(p + 64, 1) & 1 != 0
-		n.routed = b.get(p + 64, 1) & 2 != 0
 		return n
 	}
 
