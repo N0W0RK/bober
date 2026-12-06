@@ -1,4 +1,4 @@
-# Builds bober by the latest edge, the package dev last published (bootstrap.yml makes one anew), runs the tests and
+# Builds bober by the latest edge, the package dev last published (bootstrap.yml makes one anew), checks every file of it, runs the tests and
 # packages it; on dev, once the tests pass everywhere, publishes the packages as the new edge.
 name: ci
 on: push
@@ -32,6 +32,7 @@ jobs:
             !build/@bober-lang/*/*/src.tar
             !build/@bober-lang/*/*/build
           key: ${{ steps.build.outcome == 'success' && env.INPUTS || format('c-{0}-{1}-', runner.os, runner.arch) }}${{ github.run_id }}
+      - run: build/bober check
       - run: build/bober test
       - run: ./dist.sh
       - run: e2e/run.sh build/dist/bober/bin/bober
