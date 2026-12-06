@@ -75,6 +75,14 @@ function size2(v: "ab" | "c" | i32): i32 {
 	}
 }
 
+/// A type param as a label.
+function which[T](v: T | string): string {
+	return switch (v) {
+		case T: "T"
+		case string: "string"
+	}
+}
+
 function weight(e: Ev): i32 {
 	return switch (e.kind) {
 		case "key": e.code
@@ -150,6 +158,7 @@ test "switch on type labels" {
 	assert size("abc") == 3
 	assert size(7) == 7
 	assert size2("ab") == 2 && size2(5) == 5
+	assert which[i32](3) == "T" && which[i32]("a") == "string"
 }
 
 test "switch on a discriminating field" {

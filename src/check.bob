@@ -191,7 +191,7 @@ class ById {
 }
 
 /// What is known of a member beyond its type.
-class Member {
+export class Member {
 	hidden = false
 	/// Whether it is readonly, so assigned only by its initializer or, on this, by its class's constructor.
 	readonly = false
@@ -211,6 +211,8 @@ class Member {
 	c = ""
 	/// Where it is declared, as Binding.declared.
 	declared: Origin | null = null
+	/// Of a class's, its decl in the program being lowered (src/lower.bob); -1 until then.
+	entry = -1
 }
 
 /// What a function or method may throw ([try, throw]): the types it lists, else those inferred from its body's sites.
@@ -299,6 +301,9 @@ function inherit(t: Type, st: Type) {
 /// A direct write, as a method that writes its receiver.
 const written: Member = { ...new Member(), writes: true }
 
+/// What `this` names: the receiver of the method it is in.
+export const thisBinding = new Binding(null, false, false)
+
 /// The symbol of builtin/mem.bob's set, which writes its first argument.
 let memSet = `${builtinPath("mem")}:set`
 
@@ -364,15 +369,35 @@ export class Node {
 	type: Type | null = null
 	/// A declaration's or member's tags ([Classes and interfaces]), once typed.
 	tags: Type[] | null = null
-	/// For the name of a top-level declaration, or a use of one, its module's path and its name, unique in the
-	/// program. A namespace's is its module's path and the colon.
-	symbol = ""
+	/// What it names once checked: of a name, declared or used, or `this`, its binding; of an import, its module's; of
+	/// a member's declaration or name, or the string of a subscript by one, the member; else null.
+	ref: Binding | Access | null = null
 
 	constructor(kind: Syntax | "token", t: Tok) {
 		this.kind = kind
 		this.t = t
 	}
 }
+
+/// The member a member's name names.
+export class Access {
+	member: Member
+	/// Of an instance's, the embedded fields it is promoted through from the object ([Classes and interfaces]),
+	/// outermost first.
+	path: Field[]
+	/// Of one reached through a Type, as C.k, the type that declares it, as named, with its args; else null.
+	owner: Type | null
+
+	constructor(member: Member, path: Field[], owner: Type | null) {
+		this.member = member
+		this.path = path
+		this.owner = owner
+	}
+}
+
+/// The program's unique name of the top-level declaration name p names, as its module's path and its name; a
+/// namespace's or import's, its module's path and the colon; else "".
+export function symbolOf(p: Node): string { return if (p.ref instanceof Binding) p.ref.symbol else "" }
 
 /// An edit to a module's source: what it does, and the text that replaces what the location spans.
 export type Fix = [string, Loc, string]
@@ -934,6 +959,7 @@ class Linked {
 				(y.mods & decl.Mixin) != 0)
 			const a = about(t, f.name, f.static)
 			a.declared = m
+			a.entry = if (t.kind == "class") m else -1
 			a.hidden = (y.mods & decl.Private) != 0
 			a.readonly = (y.mods & decl.Readonly) != 0
 			a.method = y.kind == decl.Function
@@ -1109,7 +1135,7 @@ class Decl {
 type Init = { fns: Node[], b: Binding | null, user: Decl | null }
 
 /// What a name stands for: a value, or a type where isType. A top-level one is typed when first needed.
-class Binding {
+export class Binding {
 	type: Type | null
 	/// What a condition, jump or assignment narrowed it to ([Narrowing]).
 	narrowed: Type | null = null
@@ -1540,7 +1566,7 @@ class Checker {
 			b.declared = this.declares(t.t)
 			const name = this.text(t.t)
 			b.symbol = `${this.m.path}:${name}`
-			t.symbol = b.symbol
+			t.ref = b
 			this.declareTop(name, t.t, b)
 			const own = name.copy() // as it outlives the source
 			this.m.tops.set(own, b)
@@ -1594,7 +1620,11 @@ class Checker {
 			return this.report(s.loc, m)
 		}
 		this.m.imports.push(m.bound())
-		n.symbol = m.path + ":"
+		const space = new Binding(Empty, false, false)
+		space.symbol = m.path + ":"
+		space.declared = m.path
+		space.exports = m.exports
+		n.ref = space
 		if (listed) {
 			const tests = endsWith(this.m.path, ".test.bob")
 			const visible = if (tests) m.tops else m.exports
@@ -1619,12 +1649,8 @@ class Checker {
 		} else {
 			const at = if (what.kind == "binary") what.parts![1].t else s
 			const name = if (what.kind == "binary") this.text(at) else segment(spec)
-			const b = new Binding(Empty, false, false)
-			b.symbol = m.path + ":"
-			b.declared = m.path
-			b.exports = m.exports
-			this.used(at, b.declared)
-			this.declareTop(name, at, b)
+			this.used(at, space.declared)
+			this.declareTop(name, at, space)
 		}
 	}
 
@@ -2011,19 +2037,20 @@ class Checker {
 		}
 		const b = new Binding(t, false, isType)
 		b.depth = this.depth
-		this.insert(name.t, b)
+		this.insert(name, b)
 		return b
 	}
 
-	private insert(name: Tok, b: Binding) {
-		b.declared = this.declares(name)
-		if (!this.locals.insert(this.text(name), b)) {
-			this.report(name.loc, `${this.text(name)} is declared twice`)
+	private insert(name: Node, b: Binding) {
+		name.ref = b
+		b.declared = this.declares(name.t)
+		if (!this.locals.insert(this.text(name.t), b)) {
+			this.report(name.t.loc, `${this.text(name.t)} is declared twice`)
 		}
 	}
 
-	private define(name: Tok, t: Type, mutable: bool) {
-		const b = if (this.locals.level == 0) this.top.get(this.text(name))! else new Binding(t, mutable, false)
+	private define(name: Node, t: Type, mutable: bool) {
+		const b = if (this.locals.level == 0) this.top.get(this.text(name.t))! else new Binding(t, mutable, false)
 		b.c = this.c // of what it is bound in
 		if (this.locals.level == 0) {
 			b.type = t
@@ -2170,7 +2197,7 @@ class Checker {
 	private bind(p: Node, t: Type, mutable: bool) {
 		p.type = t
 		if (p.kind == "token" || p.kind == "prop") {
-			return this.define(p.t, t, mutable)
+			return this.define(p, t, mutable)
 		}
 		for (const i of 0 ... p.parts!.length - 1) {
 			const q = p.parts![i]
@@ -2191,7 +2218,7 @@ class Checker {
 			} else if (q.kind == "unary") {
 				this.bind(q.parts![0], this.rest(t, p), mutable)
 			} else {
-				const m = this.member(t, q.t)
+				const m = this.member(t, q)
 				q.type = m
 				this.bindPart(after(q, ":") ?? q, m, after(q, "="), mutable)
 			}
@@ -2426,7 +2453,7 @@ class Checker {
 			const p = tp!.parts![i]
 			const t = ps[i]
 			p.type = t
-			this.insert(p.t, new Binding(t, false, true))
+			this.insert(p, new Binding(t, false, true))
 			const c = after(p, "extends")
 			const d = after(p, "=")
 			if (bounds && c != null) {
@@ -2631,6 +2658,7 @@ class Checker {
 			}), true)[1]
 			const a = about(t, f.name, f.static)
 			a.declared = this.declares(m.t)
+			m.ref = new Access(a, none, null)
 			const own = cDecl(this.m.path, f.name, false)
 			a.c = if (own != "") own else c
 			a.hidden = has(m, "private")
@@ -3414,7 +3442,8 @@ class Checker {
 	/// Whether callee f names a function declared outside builtin/, whose result holding a Type its body decides
 	/// whatever the args ([Reflection]).
 	private checked(f: Node): bool {
-		return isTok(f, "ident") && !builtin(f.symbol) && this.find(this.text(f.t))?.decl?.kind == "function"
+		const b = f.ref
+		return isTok(f, "ident") && b instanceof Binding && !builtin(b.symbol) && b.decl?.kind == "function"
 	}
 
 	/// Whether name p, checked, is known when compiling ([Reflection]); unless scoped, only by its type.
@@ -3984,6 +4013,7 @@ class Checker {
 				if (this.self == null) {
 					throw this.error(t.loc, "this outside a method")
 				}
+				p.ref = thisBinding
 				return this.self!
 		}
 		throw this.error(t.loc, `expected an expression, got ${t.kind}`)
@@ -3995,7 +4025,7 @@ class Checker {
 		if (b.exports != null) {
 			throw this.error(n.loc, `${this.text(n)} is a namespace, not a value`)
 		}
-		p.symbol = b.symbol
+		p.ref = b
 		const t = this.typeOf(b, n)
 		return if (b.isType) valueType(t) ?? meta(t) else this.place(p)?.narrowed ?? t
 	}
@@ -4702,7 +4732,7 @@ class Checker {
 			this.thrown(n.t.loc, this.errorsOf(a), a.type!.errors)
 		}
 		const f = if (a.kind == "index") a.parts![0] else a
-		if (assigned || n.kind == "call" && f.symbol == memSet) {
+		if (assigned || n.kind == "call" && symbolOf(f) == memSet) {
 			this.wrote(if (assigned) a else n.parts![1], start(n))
 		} else if (n.kind == "call" && a.kind == "member") {
 			this.wrote(a.parts![0], a.parts![1].t.loc, this.text(a.parts![1].t))
@@ -4797,7 +4827,7 @@ class Checker {
 	/// The type of n, the member of namespace import space that is an export of its module, as one imported by name.
 	private exported(n: Node, space: Binding, assigned: bool): Type {
 		const name = n.parts![1].t
-		n.parts![0].symbol = space.symbol
+		n.parts![0].ref = space
 		n.parts![0].type = space.type
 		this.used(n.parts![0].t, space.declared)
 		const b = this.lookup(name, true, space.exports)
@@ -4806,6 +4836,7 @@ class Checker {
 		}
 		const t = this.typeOf(b, name)
 		n.parts![1].type = t
+		n.parts![1].ref = b
 		n.type = if (b.isType) meta(t, b.params) else if (assigned) t else this.place(n, t)?.narrowed ?? t
 		return n.type!
 	}
@@ -4814,7 +4845,7 @@ class Checker {
 	/// ([Classes and interfaces]); own: whether o is this.
 	private field(o: Type, name: Node, assigned: bool, own: bool): Type {
 		const f = if (assigned) fieldOf(o, this.text(name.t)) else null
-		const m = this.member(o, name.t, assigned, own)
+		const m = this.member(o, name, assigned, own)
 		const t = if (f != null && f.embedded) embedding(f.type) else m
 		name.type = t
 		return t
@@ -4837,7 +4868,8 @@ class Checker {
 		return null
 	}
 
-	private member(o: Type, name: Tok, assigned = false, own = false): Type {
+	private member(o: Type, n: Node, assigned = false, own = false): Type {
+		const name = n.t
 		const k = this.key(name)
 		if (assigned && readonlyOf(o) != null) {
 			throw this.error(name.loc, `${k} of ${show(o)} is not assignable`)
@@ -4851,10 +4883,11 @@ class Checker {
 		if (s != null && s.generic == null && s.params.length > 0 && s != this.host && s.member(k, true) != null) {
 			throw this.error(name.loc, `${show(s)} needs type arguments for its static ${k}`)
 		}
-		const c = s ?? o.methods() ?? o
+		const c = s ?? methodsOf(o) ?? o
 		const w = declarer(c, k, s != null) ?? c
 		const a = about(w, k, s != null)
 		this.used(name, a.declared)
+		n.ref = new Access(a, if (s == null) promotion(o, k) else none, if (s == null) null else w)
 		const g = w.generic ?? w
 		if (a.hidden && g != this.host && !this.testing) {
 			throw this.error(name.loc, `${k} is private to ${show(g)}`)
@@ -4906,7 +4939,7 @@ class Checker {
 		}
 		const i = args[0]
 		if (isTok(i, "string")) {
-			const m = this.member(o, i.t, assigned, isTok(n.parts![0], "this"))
+			const m = this.member(o, i, assigned, isTok(n.parts![0], "this"))
 			i.type = m
 			return m
 		}
@@ -5647,7 +5680,7 @@ class Checker {
 			return [m, []] // a static readonly field's literal type ([Literal types])
 		}
 		const b = this.lookup(p.t, !this.annotating)
-		p.symbol = b.symbol
+		p.ref = b
 		if (b.isType) {
 			return [this.typeOf(b, p.t), b.params]
 		}
@@ -6109,6 +6142,34 @@ export function declarer(c: Type, k: string, static: bool): Type | null {
 		o = o ?? (if (f.mixin) declarer(f.type, k, static) else null)
 	}
 	return o
+}
+
+/// The embedded fields of class or object t that its member name is promoted through ([Classes and interfaces]),
+/// outermost first; none where t has it as its own.
+function promotion(t: Type, name: string): Field[] {
+	let path = none
+	let o = t
+	while (true) {
+		const fs = if (o.kind == "class" || o.kind == "object") members(o) else []
+		const f = if (fs.some(g => g.name == name)) null
+			else fs.find(g => g.mixin && !g.static && g.type.member(name) != null)
+		if (f == null) {
+			return path
+		}
+		if (path == none) {
+			path = []
+		}
+		path.push(f!)
+		o = f!.type
+	}
+}
+
+/// No fields, shared.
+const none: Field[] = []
+
+/// The class whose methods a value of t has, a string's or array's builtin one, also a union of strings'; else null.
+export function methodsOf(t: Type): Type | null {
+	return (if (t.kind == "union" && t.isString()) String else t).methods()
 }
 
 /// The members `o.k` reaches in the body of class host, each by name and type: those of a value of o, of a Type

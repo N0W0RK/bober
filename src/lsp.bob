@@ -20,7 +20,7 @@ import { read } from "./bc/file"
 import { Program, body } from "./bc/program"
 import { signature } from "./bc/source"
 import { Checked, Fix, Node, Origin, TypeError, after, check, child, handsOnFailed, has, isTok, operands, patternNames,
-	prelude, reached, show, sourceOf, start, stop, tellsNames } from "./check"
+	prelude, reached, show, sourceOf, start, stop, symbolOf, tellsNames } from "./check"
 import { CompileError } from "./error"
 import { format, organized } from "./format"
 import { Keyword, Loc, SyntaxError, Tok, isIdentChar } from "./lex"
@@ -546,7 +546,7 @@ class Server implements Checked {
 		let [first, after] = [-1, -1] // where its imports begin, and the end of the line of the last of a module before m
 		for (const n of (this.decls.get(path) ?? []).filter(n => n.kind == "import")) {
 			const names = n.parts![0].parts ?? []
-			if (n.symbol == m + ":" && n.parts![0].kind == "object" && names.length > 0) {
+			if (symbolOf(n) == m + ":" && n.parts![0].kind == "object" && names.length > 0) {
 				const next = names.find(q => sourceOf(src, q) > name)
 				return if (next == null) [title, Loc.at(stop(names[names.length - 1]), 0), `, ${name}`]
 					else [title, Loc.at(start(next!).pos, 0), `${name}, `]
