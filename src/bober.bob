@@ -1529,19 +1529,22 @@ function program(p: Program, mains: i32[]): i32[] {
 	return ms
 }
 
-/// The .bob files of d and below that buildPackage links, by name.
-function sources(d: string): string[] {
-	const files: string[] = []
-	const es = readDir(d)
+/// The .bob files of d and below that buildPackage links, by name; none of d below the directory asked for if it is
+/// another package's, with a bober.pkg.
+function sources(d: string, below = false): string[] {
+	const all = readDir(d)
+	if (below && all.some(e => e.name == "bober.pkg")) {
+		return []
+	}
+	const es = all.filter(e => if (e.isDirectory) !unlisted(e.name) else endsWith(e.name, ".bob"))
 	sortBy(es, (a, b) => a.name < b.name)
+	const files: string[] = []
 	for (const e of es) {
 		const p = join(d, e.name)
-		if (!e.isDirectory) {
-			if (endsWith(e.name, ".bob") && !builtin(p)) {
-				files.push(p)
-			}
-		} else if (!unlisted(e.name) && !exists(join(p, "bober.pkg"))) {
-			files.push(...sources(p))
+		if (e.isDirectory) {
+			files.push(...sources(p, true))
+		} else if (!builtin(p)) {
+			files.push(p)
 		}
 	}
 	return files
