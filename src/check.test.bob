@@ -380,8 +380,18 @@ test "classes and interfaces" {
 		== "63: cannot spread Q into P"
 	assert errors("class A {\n\tb = 1\n\ta: string = \"\"\n}\n\nconst x: { b: i32, a: string } = new A()\nconst y: string = new A()")
 		== "95: expected string, got A"
-	assert errors("class M {\n\tm: M\n}") == "11: M has no zero value"
+	assert errors("class M {\n\tm: M\n}") == "11: M's zero value makes a new M without end"
+	assert errors("class K {\n\tk: \"a\" | \"b\"\n\tconstructor(b: bool) {\n\t\tif (b) {\n\t\t\treturn\n\t\t}\n\t\tthis.k = \"a\"\n\t}\n}")
+		== "11: \"a\" | \"b\" has no zero value, nor does a constructor set it"
+	assert errors("class A {\n\tb: B\n\tconstructor(b: B) { this.b = b }\n}\nclass B {\n\ta: A\n\tconstructor(a: A) { this.a = a }\n}")
+		== ""
+	assert errors("class A { b: [i32, B] }\nclass B { a: A; n: A | null; c: C }\nclass C { a: A; constructor() {} }")
+		== "10: A's zero value makes a new A without end; 34: B's zero value makes a new B without end; "
+			+ "53: B's zero value makes a new B without end; 70: C's zero value makes a new C without end"
+	assert errors("class S { static s: S }\ninterface O extends i32 | G {}\nclass Box[T extends O] { t: T }\n"
+		+ "class G { b: Box[G] }") == "97: G's zero value makes a new G without end"
 	assert errors("class M {\n\tm: M\n\n\tconstructor(m: M) { this.m = m }\n}") == ""
+	assert errors("class N {\n\tprev: N\n\n\tconstructor() { this.prev = this }\n}") == ""
 	assert errors("class P {\n\tconstructor(x: i32) {}\n}\n\nconst p = new P()") == "47: expected 1 arguments, got 0"
 	assert errors("function g(): i32 {\n\tclass L {\n\t\tb = 1\n\t}\n\n\treturn [new L()][0].a\n}")
 		== "64: L has no member a"
@@ -598,7 +608,7 @@ test "a type set holds the classes that fit its object types and interfaces, one
 		== "51: a type set holds itself only in an array, tuple or embed"
 	assert errors(set
 		+ "class K {\n\tstatic n = 0\n}\nconst k = d[K]()\nconst f = d[i32[2]]()\nconst g = d[i32[2][3]]()")
-		== "160: K does not fit T's constraint D; 199: i32[2][3] does not fit T's constraint D"
+		== "160: K does not fit T's constraint D"
 }
 
 test "F-bounded constraint" {
@@ -1275,10 +1285,10 @@ test "a string type param takes a string literal, or a union of them, in its con
 			+ "153: expected i32, got string"
 }
 
-test "new of a tuple makes each element at its zero value, else new without arguments" {
+test "new of a tuple makes its zero value" {
 	assert errors("class A { a = 0 }\nclass B { constructor(b: i32) {} }\nconst a = new [string, A, u8[], [i32, A]]()\n"
 		+ "const b = new [i32, [B]]()\ninterface S extends [i32, B] {}\nfunction f[T extends S](): T { return new T() }")
-		== "111: [B] has no zero value or new without arguments; 198: T has no new"
+		== "111: [B] has no zero value; 198: T has no new"
 	assert errors("class E {}\nclass C { constructor() throws E {} }\nexport function f() { new [i32, [C]]() }")
 		== "71: warning: E is neither caught nor listed"
 }

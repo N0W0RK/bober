@@ -173,21 +173,20 @@ export class Array[T] {
 /// What map takes: a function of the element, or of it, its index and the array.
 interface Mapper[T, U, E] extends ((x: T) => U throws E) | ((x: T, i: i32, xs: T[]) => U throws E) {}
 
-/// new T[](n): n zero values.
+/// new T[](n): n zero values, each new where they are made ([Variables]).
 export function newArray[T](n: i32): T[] {
 	if (n < 0) {
 		trap("negative length")
 	}
 	const r = array[T](n as i64)
-	const z = zero[T]()
 	for (const i of 0 ... n - 1) {
-		r[i] = z
+		r[i] = zero[T]()
 	}
 	return r
 }
 
-/// The n elements of a moved to a block of twice the room; those of a's own cell zeroed, lest the collector trace them
-/// still (src/gc.c).
+/// The n elements of a moved to a block of twice the room; the bytes of those of a's own cell zeroed, lest the
+/// collector trace them still (src/gc.c).
 function grow[T](a: T[], n: i64) {
 	const size = sizeOf[T]()
 	const cap = 2 * n + 8
@@ -195,8 +194,8 @@ function grow[T](a: T[], n: i64) {
 	const old = elements(addr(a))
 	memcpy(deref(data), old, (n * size) as u64)
 	if (old == addr(a) + 24) {
-		for (const i of 0 ... n - 1) {
-			store[T](old + ((i * size) as u64), zero[T]())
+		for (const i of 0 ... n * size - 1) {
+			store[u8](old + (i as u64), 0)
 		}
 	}
 	set[Ref, T[]](a, 16, data)

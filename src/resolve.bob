@@ -562,6 +562,13 @@ function kindName(p: Program, t: i32): string {
 	}
 }
 
+/// Whether the zero value of t is new each time: of an array, tuple or class, or a `T[n]` of such ([Variables]).
+function fresh(p: Program, t: i32): bool {
+	const k = p.kind(t)
+	return k == kind.Array || k == kind.Tuple || k == kind.Named && p.decls[p.a(t)].kind == decl.Class
+		|| k == kind.FixedArray && fresh(p, p.a(t))
+}
+
 /// The decl instance k is of.
 function source(p: Program, k: i32): i32 { return if (p.decls[k].generic < 0) k else p.decls[k].generic }
 
@@ -1275,9 +1282,11 @@ class Copy {
 
 	/// A Call of decl d with the type args.
 	private callOf(d: i32, args: i32[]) throws CompileError {
-		if (builtin(this.p.modules[this.p.decls[d].module].path)
-			&& d == this.p.lang("literal")
-			&& !this.spelled(args[0])) {
+		const lib = builtin(this.p.modules[this.p.decls[d].module].path)
+		if (lib && d == this.p.lang("zero")) {
+			return this.zero(args[0])
+		}
+		if (lib && d == this.p.lang("literal") && !this.spelled(args[0])) {
 			// A generic as whose type turns out to be no string literal type converts as any.
 			this.cast(args[0])
 			return
@@ -1713,8 +1722,25 @@ class Copy {
 		}
 	}
 
-	/// New of t, as makeOf in src/emit.bob makes it: an empty array, a tuple each element of which is its zero value,
-	/// else so made ([Variables]), or a class instance, its constructor's args pushed if given, else each Missing.
+	/// The zero value of t ([Variables]): new where it is new each time (fresh), a `T[n]` of such of its elements', else
+	/// the zero intrinsic's.
+	private zero(t: i32) throws CompileError {
+		const p = this.p
+		const fixed = p.kind(t) == kind.FixedArray
+		if (fixed && fresh(p, p.a(t))) {
+			for (const _ of 0 ... p.b(t) - 1) {
+				this.zero(p.a(t))
+			}
+			this.plain(op.Array, p.b(t), t, t, p.b(t))
+		} else if (!fixed && fresh(p, t)) {
+			this.make(t, false)
+		} else {
+			this.call(p.lang("zero"), p.list([t]))
+		}
+	}
+
+	/// New of t, as makeOf in src/emit.bob makes it: an empty array, a tuple of its elements' zero values, a rest
+	/// empty, or a class instance, its constructor's args pushed if given, else each Missing.
 	private make(t: i32, given: bool) throws CompileError {
 		const p = this.p
 		switch (p.kind(t)) {
@@ -1724,13 +1750,7 @@ class Copy {
 			case kind.Tuple:
 				const ts = p.items(t)
 				for (const x of ts) {
-					const e = if (p.kind(x) == kind.Rest) p.a(x) else x // a rest empty
-					const k = p.kind(e)
-					if (k == kind.Array || k == kind.Tuple || k == kind.Named) {
-						this.make(e, false)
-					} else {
-						this.call(p.lang("zero"), p.list([x]))
-					}
+					this.zero(if (p.kind(x) == kind.Rest) p.a(x) else x)
 				}
 				this.plain(op.Array, ts.length, t, t, ts.length)
 			default:

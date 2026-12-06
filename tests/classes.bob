@@ -76,6 +76,36 @@ test "fields start at zero values and keep their kind" {
 	assert c.byte == 0
 }
 
+class Nest {
+	pair: [i32, Chain]
+	chain: Chain
+	xs: i32[]
+}
+
+test "a class's zero value is a new instance, as is a field's of a class" {
+	let h: Nest
+	assert h.pair[0] == 0 && h.pair[1].c == 20 && h.chain.c == 20 && h.xs.length == 0
+	h.chain.a = 5
+	h.xs.push(1)
+	assert new Nest().chain.a == 1 && new Nest().xs.length == 0
+}
+
+class Built {
+	n: i32
+	xs: i32[]
+	pair: [i32, string[]]
+
+	constructor(n: i32) {
+		this.n = n
+		this.xs.push(n)
+	}
+}
+
+test "a field without an initializer holds its zero value before the constructor runs" {
+	const b = new Built(3)
+	assert b.n == 3 && b.xs.length == 1 && b.xs[0] == 3 && b.pair[0] == 0 && b.pair[1].length == 0
+}
+
 test "methods see this; instances are references" {
 	const c = new Counter(2)
 	const d = c

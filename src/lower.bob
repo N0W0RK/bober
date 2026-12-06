@@ -735,12 +735,11 @@ class Unit {
 
 	/// The code of the initializer of variable or field n, converted to t; a field's runs with this. That of a field
 	/// embedded under the given key copies its object literal into the T new placed there, as assigning it does, and
-	/// gives that T. Without one, a T[] is a new empty array ([Variables]), but for a field of an interface or of a
-	/// class with a constructor, which sets it.
+	/// gives that T. Without one, it makes the zero value where that is new ([Variables]), of a variable or of a field
+	/// new sets to it.
 	private initializer(d: i32, n: Node, t: Type, self: Type | null, tps: Type[], embedded: string = ""): Code | null {
 		const init = after(n, "=")
-		if (init == null && (t.kind != "array" || self != null
-			&& (self.kind != "class" || members(self).some(f => f.name == "constructor")))) {
+		if (init == null && (!fresh(t) || self != null && !members(self).some(f => f.name == this.key(n.t) && f.made))) {
 			return null
 		}
 		const g = new Gen(this, d, Null, null, tps)
@@ -749,7 +748,7 @@ class Unit {
 			g.local("this", this.ty(self), decl.Readonly, thisBinding)
 		}
 		if (init == null) {
-			g.make(t)
+			g.zero(t)
 		} else if (embedded == "") {
 			g.value(init, t)
 		} else {
@@ -1181,9 +1180,7 @@ class Gen {
 				if (temps.length > 0) {
 					this.bind(name, ro, temps, s)
 				} else {
-					if (init == null && p.type!.kind == "array") {
-						this.make(p.type!) // a new empty array ([Variables])
-					} else if (init == null) {
+					if (init == null) {
 						this.zero(p.type!)
 					} else {
 						this.value(init!, p.type!)
@@ -1829,8 +1826,9 @@ class Gen {
 		this.cast(kind.Null, this.ty(t))
 	}
 
-	/// Pushes the zero value of t ([Variables]).
-	private zero(t: Type) {
+	/// Pushes the zero value of t ([Variables]): new of an array, tuple or class, else its instantiation's, as
+	/// src/resolve.bob makes it, or a constant.
+	zero(t: Type) {
 		const id = this.ty(t)
 		if (id == kind.Type) {
 			return this.op(op.Type, kind.Null)
@@ -1844,6 +1842,7 @@ class Gen {
 			case "float": this.real(id, 0.0)
 			case "bool": this.op(op.False)
 			case "string": this.op(op.Str, 0)
+			case "array", "tuple", "class": this.make(t)
 			default: this.nul(t)
 		}
 	}
@@ -2795,8 +2794,7 @@ class Gen {
 		return this.ty(t)
 	}
 
-	/// Pushes a new t of args; without, an empty array, or a tuple each element of which is its zero value, else so made
-	/// ([Variables]).
+	/// Pushes a new t of args; without, an empty array, or a tuple of its elements' zero values ([Variables]).
 	make(t: Type, args: Node[] = []) {
 		switch (t.kind) {
 			case "array":
@@ -2808,11 +2806,7 @@ class Gen {
 				this.callBuiltin("newArray", this.u.list(t.params, false, this))
 			case "tuple":
 				for (const e of t.types) {
-					if (e.hasZero()) {
-						this.zero(e)
-					} else {
-						this.make(e)
-					}
+					this.zero(e)
 				}
 				this.op(op.Array, this.ty(t), t.types.length, 0)
 			default:
@@ -3258,5 +3252,15 @@ function float(s: string): f64 {
 		return parseFloat(digits)
 	} catch (e: ParseError) {
 		return inf
+	}
+}
+
+/// Whether the zero value of t is new each time, not a constant: of an array, tuple or class, or as of a param's
+/// instantiation or a T[n]'s elements ([Variables]).
+function fresh(t: Type): bool {
+	return switch (t.kind) {
+		case "array", "tuple", "class", "param": true
+		case "fixed": fresh(t.base!)
+		default: false
 	}
 }

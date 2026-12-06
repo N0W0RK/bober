@@ -379,6 +379,34 @@ test "an array without an initializer is a new empty one" {
 	assert flags == [false] && Flags[bool].all == ["a"]
 }
 
+test "a const without an initializer holds what a let does, its zero value or a new empty array" {
+	const xs: i32[]
+	const n: i32
+	const s: string | null
+	xs.push(n)
+	assert xs == [0] && s == null
+}
+
+interface Zeroed extends i32 | [i32, string[]] | i32[] {}
+
+function zeroed[T extends Zeroed](): T {
+	let x: T
+	return x
+}
+
+test "a tuple's zero value is a new tuple of its elements' zero values, as each element's of a new array" {
+	let p: [i32, string[], [bool, string]]
+	assert p == [0, [], [false, ""]]
+	const ps = new [i32, string[]][](2)
+	ps[0][1].push("a")
+	let fs: i32[][2]
+	fs[0].push(1)
+	assert ps[1][1].length == 0 && fs[1].length == 0
+	const q = zeroed[[i32, string[]]]()
+	q[1].push("b")
+	assert q == [0, ["b"]] && zeroed[[i32, string[]]]()[1].length == 0 && zeroed[i32[]]().length == 0
+}
+
 test "new T[]() is an empty array of any T" {
 	const ps = new [i32, string][]()
 	ps.push([1, "a"])

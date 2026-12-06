@@ -106,16 +106,21 @@ export class Type {
 	/// ([Numbers and constants]).
 	isLoose(): bool { return this.isUntyped() || this.parts().some(p => p.isLoose()) }
 
-	/// Whether a let of this type without an initializer has a zero value ([Variables]).
+	/// Whether it has a zero value, which a variable or field without an initializer holds ([Variables]).
 	hasZero(): bool {
 		return switch (this.kind) {
-			case "null", "bool", "int", "float", "string": true
+			case "null", "bool", "int", "float", "string", "array": true
 			case "union": this.hasNull()
-			case "fixed": this.base!.hasZero()
+			case "fixed": this.base!.isElemZero()
+			case "tuple": this.types.every(m => m.hasZero())
+			case "class": this.member("constructor")?.n == 0
 			case "param": this.each(m => m.hasZero())
 			default: false
 		}
 	}
+
+	/// Whether a `T[n]` of it has a zero value: it has one and is no class, which a `T[n]` holds in place, nor may be one, if a param.
+	isElemZero(): bool { return if (this.kind == "param") this.each(m => m.isElemZero()) else this.kind != "class" && this.hasZero() }
 
 	hasNull(): bool { return this == Null || this.kind == "union" && among(Null, this.types) }
 	nullable(): Type { return Type.union([this, Null]) }
@@ -833,6 +838,9 @@ export class Field {
 	mixin: bool
 	/// Whether it is an object type's `readonly` field, not assignable. Fitting ignores it.
 	readonly = false
+	/// Whether `new` sets it to its zero value, as a class's field without an initializer that a statement of the
+	/// constructor's own does not set.
+	made = false
 
 	constructor(name: string, t: Type, embedded = false, static = false, mixin = false) {
 		this.name = name
@@ -1006,7 +1014,8 @@ function filled(t: Type): Type {
 	forget(n)
 	if (g != t
 		&& (t.fields.length != g.fields.length || t.base == null && g.base != null || behind(t.fields, g.fields))) {
-		t.fields = g.fields.map(f => new Field(f.name, f.type.in(g, t.params), f.embedded, f.static, f.mixin))
+		t.fields = g.fields.map(f => ({ ...new Field(f.name, f.type.in(g, t.params), f.embedded, f.static, f.mixin),
+			made: f.made }))
 		t.base = g.base?.in(g, t.params)
 	}
 	return t
@@ -1100,9 +1109,9 @@ function inInterface(s: Type, t: Type): bool {
 	return false
 }
 
-/// The types t holds that have a zero value ([Variables]), as a type set.
+/// The types t holds that a `T[n]` of has a zero value ([Variables]), as a type set.
 function zeros(t: Type): Type {
-	return Type.interface(Type.union((t.underlying() ?? t).alternatives().filter(m => m.hasZero())))
+	return Type.interface(Type.union((t.underlying() ?? t).alternatives().filter(m => m.isElemZero())))
 }
 
 /// The type distinct type t is stored as, a basic type or an array, else t ([Type aliases]).

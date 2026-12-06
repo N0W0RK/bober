@@ -2074,15 +2074,15 @@ class Checker {
 	/// Pattern = Ident | Array | Object
 	/// ```
 	///
-	/// A `const` is assigned once, by its initializer; the referent of a reference stays mutable, unless frozen
-	/// ([Modules]). A `let` without an initializer holds the zero value of its type, which shall have one: 0, false,
-	/// `""`, `null` for a type that includes it, or a `T[n]` whose `T` has one or is a class that needs no arguments
-	/// ([Classes and interfaces]), each element then a new `T`; a `Type` has none. A `T[]` has none either, but such a
-	/// `let` holds a new empty array. Without a type, a variable takes the type of its initializer, with untyped parts
-	/// widened ([Numbers and constants]). A name is declared once per scope; a block's declarations are visible from
-	/// their declaration to the end of the block. A variable named by an identifier is in scope in its own initializer,
-	/// but is read there only inside the function literal that is all of it ([Modules]), and only if its type is
-	/// declared.
+	/// A `const` is not assigned after its declaration; the referent of a reference stays mutable, unless frozen
+	/// ([Modules]). A variable without an initializer holds the zero value of its type, which shall have one: 0, false,
+	/// `""`, `null` for a type that includes it, a new empty array for a `T[]`, a new instance of a class that needs no
+	/// arguments ([Classes and interfaces]), and a new tuple or a `T[n]` of its elements' zero values, the rest of a
+	/// tuple empty; a `Type`, and a `T[n]` of a class, held in place, have none. Without a type, a variable takes the
+	/// type of its initializer, with untyped parts widened ([Numbers and constants]). A name is declared once per scope;
+	/// a block's declarations are visible from their declaration to the end of the block. A variable named by an
+	/// identifier is in scope in its own initializer, but is read there only inside the function literal that is all of
+	/// it ([Modules]), and only if its type is declared.
 	///
 	/// A pattern destructures: an array pattern takes elements by position, an object pattern takes fields by name,
 	/// `name: pattern` renames or nests, `= Expr` replaces a `null` value (unlike a parameter default, which replaces a
@@ -2096,6 +2096,8 @@ class Checker {
 	/// const { s: t = 1, ...u } = obj
 	/// let n: i32        // 0
 	/// let xs: bool[]    // []
+	/// const ys: i32[]   // [], which ys.push(1) grows
+	/// let p: [i32, string[]]  // [0, []], a new one each time it is run
 	/// let a, b          // error: one name per declaration
 	/// let q: Square     // error: no zero value; write `Square | null`
 	/// const m: i32 = m + 1           // error: m depends on itself
@@ -2135,10 +2137,11 @@ class Checker {
 				this.convert(init, w)
 				t = if (v.isUntyped()) w else literal ?? w
 			}
-		} else if (n.t.kind == "const") {
-			throw this.error(n.t.loc, "a const needs an initializer")
-		} else if (declared != null && !declared.hasZero() && declared.kind != "array") {
-			throw this.error(start(ann!), `${show(declared)} has no zero value`)
+		} else if (declared != null) {
+			if (!declared.hasZero()) {
+				throw this.error(start(ann!), `${show(declared)} has no zero value`)
+			}
+			this.newed(start(ann!), declared)
 		}
 		if (t == null) {
 			throw this.error(start(pattern), "a variable needs a type or an initializer")
@@ -2536,15 +2539,17 @@ class Checker {
 	/// ```
 	///
 	/// A class body declares fields and methods. A field has a type, an initializer, or both; without an initializer
-	/// its type shall have a zero value ([Variables]) or be embedded. A method without a result type returns `null`; a
-	/// method without a body is allowed only in an interface. Members are instance members unless `static`, which
+	/// its type shall have a zero value ([Variables]) or be embedded, or a statement of the constructor's own, before
+	/// any that may return and not in a branch, loop or closure, set it. A method without a result type returns `null`;
+	/// a method without a body is allowed only in an interface. Members are instance members unless `static`, which
 	/// belong to the class and are reached as `C.m`; a static field is a top-level variable ([Modules]), one per
 	/// instantiation, a `const` if `readonly` and a `let` otherwise. `private` members are visible only inside the
 	/// class body. Instance `readonly` fields are assigned only by their initializer or on `this` in the class's
 	/// `constructor`, not in its closures. Methods see the instance as `this`; static methods have no `this`. Methods
 	/// cannot capture locals of an enclosing function. A generic's static members are reached outside its body as
-	/// `C[T].m`. No static member shares a name with an instance member. A field of an array type without an
-	/// initializer holds a new empty array, as a `let` does, unless its class has a constructor, which sets it.
+	/// `C[T].m`. No static member shares a name with an instance member. An instance field without an initializer,
+	/// neither embedded nor set so, holds its type's zero value, new as a variable's is, from before the constructor
+	/// runs.
 	///
 	/// An interface may declare static methods. A type fits such an interface when it has each static method with a
 	/// fitting function type; a value never does. A type parameter constrained by it reaches those statics through its
@@ -2612,7 +2617,7 @@ class Checker {
 	/// x.a = {...new A()}                            // copies a fresh A into x
 	/// x.a = new A()                                 // error: write {...new A()}
 	/// class L { ...A; label = "" }                  // new L().a reads .A.a
-	/// class M { m: M }                              // error: no zero value
+	/// class M { m: M }                              // error: M's zero value makes a new M without end
 	/// class N { next: N | null = null }             // a reference, so N may hold an N
 	/// class R { r: ...R }                           // error: embeds itself
 	/// class E { e: ...i32 }                         // error: embeds a class, not i32
@@ -2649,10 +2654,8 @@ class Checker {
 		}
 		this.host = t
 		const ms = child(n, "members")!.parts!
-		let constructs = false
-		for (const m of ms) {
-			constructs = constructs || m.kind == "method" && this.key(m.t) == "constructor"
-		}
+		const ctor = ms.find(m => m.kind == "method" && this.key(m.t) == "constructor")
+		const sets = if (ctor == null) [] else this.sets(bodyOf(ctor))
 		const fields: Field[] = []
 		const inits: Node[] = []
 		for (const m of ms) {
@@ -2661,7 +2664,7 @@ class Checker {
 			this.cTagged(m)
 			let state: "typed" | "pending" | "failed" = "failed"
 			const c = this.naming(() => this.apart(() => {
-				state = this.declareMember(m, f, t, constructs)
+				state = this.declareMember(m, f, t, sets)
 			}), true)[1]
 			const a = about(t, f.name, f.static)
 			a.declared = this.declares(m.t)
@@ -2783,9 +2786,25 @@ class Checker {
 		}
 	}
 
+	/// The fields constructor body b sets on this by its own statements, not in a branch, loop or closure, before one
+	/// that may return.
+	private sets(b: Node | null): string[] {
+		const out: string[] = []
+		for (const s of b?.parts ?? []) {
+			if (returns(s)) {
+				break
+			}
+			const x = if (s.kind == "assign" && s.t.kind == "=") s.parts![0] else null
+			if (x != null && x.kind == "member" && isTok(x.parts![0], "this")) {
+				out.push(this.key(x.parts![1].t))
+			}
+		}
+		return out
+	}
+
 	/// Types member m of class or interface t as field f, but where its initializer is to give it its type: then it is
-	/// pending.
-	private declareMember(m: Node, f: Field, t: Type, constructs: bool): "typed" | "pending" {
+	/// pending. Its class's constructor sets the fields named.
+	private declareMember(m: Node, f: Field, t: Type, sets: string[]): "typed" | "pending" {
 		const ann = after(m, ":")
 		if (m.kind == "unary") {
 			f.type = this.typeExpr(m.parts![0])
@@ -2801,10 +2820,7 @@ class Checker {
 		} else if (ann != null) {
 			f.embedded = ann.kind == "unary"
 			f.type = if (f.embedded) this.typeExpr(ann) else this.annotation(ann, after(m, "="))
-			if (!f.embedded && after(m, "=") == null && !f.type.hasZero() && f.type.kind != "array" && !constructs
-				&& t.kind == "class") {
-				this.report(m.t.loc, `${show(f.type)} has no zero value`)
-			}
+			f.made = !f.embedded && !f.static && after(m, "=") == null && t.kind == "class" && !sets.includes(f.name)
 		} else if (after(m, "=") == null) {
 			throw this.error(m.t.loc, "a field needs a type or an initializer")
 		} else {
@@ -2923,10 +2939,16 @@ class Checker {
 				&& a.state == "typed"
 				&& !isConstField(m)) {
 				this.initializer(m, fs[i], t)
+			} else if (fs.length == ms.length && fs[i].made) {
+				if (fs[i].type.hasZero()) {
+					this.newed(m.t.loc, fs[i].type)
+				} else {
+					this.report(m.t.loc, `${show(fs[i].type)} has no zero value, nor does a constructor set it`)
+				}
 			}
-			const h = if (fs.length == ms.length) placed(fs[i]) else null
-			if (h != null && within(h, t)) {
-				this.report(m.t.loc, `${show(t)} holds itself in place`)
+			if (fs.length == ms.length && holdsOf(fs[i]).some(h => within(h, t))) {
+				this.report(m.t.loc, if (fs[i].made) `${show(t)}'s zero value makes a new ${show(t)} without end`
+					else `${show(t)} holds itself in place`)
 			}
 		}
 		this.user = user
@@ -5148,9 +5170,8 @@ class Checker {
 	/// `new C[T](args)` construct a class instance ([Classes and interfaces]); a generic `C` without type arguments infers
 	/// them as a generic function does ([Generics]), from the constructor's arguments and the type wanted. `new T[](n)`
 	/// makes an array of n elements, given as an `i32`, at their zero value, which `T` shall have ([Variables]); a
-	/// negative n traps; `new T[]()` an empty one. `new [A, B]()` makes a tuple, with an empty rest, each element at
-	/// its zero value, else new without arguments: an empty array, a tuple so made, or an instance of a class that
-	/// needs none. Other types have no `new`.
+	/// negative n traps; `new T[]()` an empty one. `new [A, B]()` makes a tuple's zero value, each element at its own and
+	/// a rest empty. Other types have no `new`.
 	///
 	/// ```
 	/// const box = new Box("s")            // a Box[string]
@@ -5160,7 +5181,7 @@ class Checker {
 	/// new (Square | null)[](4)            // four nulls
 	/// new [i32, string][]()               // []
 	/// new Square[](4)                     // error: no zero value
-	/// new [i32, Square]()                 // error: no zero value or new without arguments
+	/// new [i32, Square]()                 // error: Square has no zero value
 	/// new u8[4]()                         // error: write `let b: u8[4]`
 	/// ```
 	private construct(n: Node, want: Type | null): Type {
@@ -5182,12 +5203,14 @@ class Checker {
 				const e = t.params[0]
 				if (args.length > 0 && !e.hasZero()) {
 					throw this.error(start(n.parts![0]), `${show(e)} has no zero value`)
+				} else if (args.length > 0) {
+					this.newed(n.t.loc, e)
 				}
 				this.args(Type.function([I32], Null, 0), args, n.t)
 			case "tuple":
-				const x = t.types.find(m => !made(m))
+				const x = t.types.find(m => !m.hasZero())
 				if (x != null) {
-					throw this.error(start(n.parts![0]), `${show(x)} has no zero value or new without arguments`)
+					throw this.error(start(n.parts![0]), `${show(x)} has no zero value`)
 				}
 				this.args(Type.function([], Null), args, n.t)
 				this.newed(n.t.loc, t)
@@ -5203,15 +5226,15 @@ class Checker {
 		return t
 	}
 
-	/// Notes the constructor new of t runs, of a class or of each class a tuple's elements are new of, and what it throws.
+	/// Notes the constructor new of t runs, and what it throws: of a class, or of each class its zero value makes, as of
+	/// the elements of a tuple or `T[n]` and the types a param may be.
 	private newed(at: Loc, t: Type) {
 		if (t.kind == "class") {
 			this.thrown(at, about(t, "constructor").errors, t.member("constructor")?.errors ?? [])
 			this.runs(t, "constructor", false)
-		} else if (t.kind == "tuple") {
-			for (const e of t.types) {
-				this.newed(at, e)
-			}
+		}
+		for (const e of if (t.kind == "param") t.underlying()?.alternatives() ?? [] else elements(t)) {
+			this.newed(at, e)
 		}
 	}
 
@@ -6061,16 +6084,39 @@ function returning(f: Type, result: Type | null, ps: Type[] = [], errors = f.err
 	return Type.function(f.types, result, f.n, f.rest, ps, errors)
 }
 
-/// The class a field f holds in place: the class it embeds, or its T[n]'s elements' ([Classes and interfaces]).
-function placed(f: Field): Type | null {
+/// Whether statement n may return, but in a closure of its own.
+function returns(n: Node): bool {
+	return n.kind == "jump" && n.t.kind == "return" || n.kind != "arrow" && (n.parts ?? []).some(returns)
+}
+
+/// The classes field f holds: the one it holds in place, or those new makes for its zero value.
+function holdsOf(f: Field): Type[] {
+	if (f.made) {
+		return news(f.type)
+	}
 	let t = f.type
 	while (t.kind == "fixed") {
 		t = t.base!
 	}
-	return if (!f.static && t.kind == "class" && (f.embedded || f.type.kind == "fixed")) t else null
+	return if (!f.static && t.kind == "class" && (f.embedded || f.type.kind == "fixed")) [t] else []
 }
 
-/// Whether class c is class t, or holds one in place, through what its fields hold in place.
+/// The classes new makes for a zero value of t: a class's instance, and those of its elements' ([Variables]).
+function news(t: Type): Type[] {
+	if (t.kind == "class") {
+		return [t]
+	}
+	const cs: Type[] = []
+	for (const e of elements(t)) {
+		cs.push(...news(e))
+	}
+	return cs
+}
+
+/// The element types of tuple or `T[n]` t, none of another type.
+function elements(t: Type): Type[] { return if (t.kind == "tuple" || t.kind == "fixed") t.parts() else [] }
+
+/// Whether class c is class t, or holds one, through what its fields hold (holdsOf).
 function within(c: Type, t: Type): bool {
 	const todo = [c]
 	const seen: Type[] = []
@@ -6082,10 +6128,7 @@ function within(c: Type, t: Type): bool {
 		if (!seen.includes(h.generic ?? h)) {
 			seen.push(h.generic ?? h)
 			for (const f of members(h)) {
-				const p = placed(f)
-				if (p != null) {
-					todo.push(p)
-				}
+				todo.push(...holdsOf(f))
 			}
 		}
 	}
@@ -6383,21 +6426,17 @@ function isChar(s: string, t: Type): bool {
 }
 
 /// Whether `new` makes a t without arguments: a class, or an interface with a constructor, that needs none, or a tuple
-/// each element of which is made, as each type a param may be does ([Classes and interfaces]).
+/// of a zero value, as each type a param may be does ([Classes and interfaces]).
 function newable(t: Type): bool {
 	switch (t.kind) {
 		case "param": return t.each(newable)
-		case "tuple": return t.types.every(made)
-		case "class", "interface", "object":
+		case "tuple", "class": return t.hasZero()
+		case "interface", "object":
 			const c = t.member("constructor")
 			return c != null && c.kind == "function" && c.n == 0
 	}
 	return false
 }
-
-/// Whether `new` of a tuple makes an element of type t: at its zero value, else new, an array empty; not an interface,
-/// which only a param's type stands for ([Variables]).
-function made(t: Type): bool { return t.hasZero() || t.kind == "array" || t.kind != "interface" && newable(t) }
 
 /// The level @Embed["deflate"] deflates at: 1, the fastest, or a release build's 9, the smallest.
 export let deflation = 1
@@ -6749,9 +6788,9 @@ function ofKnown(p: Type, k: string): Type | null {
 	return if (ts.length == 0) c else typeSet(ts)
 }
 
-/// The types of type set t, or null for none, that have a zero value ([Variables]), as a type set.
+/// The types of type set t, or null for none, that a `T[n]` of has a zero value ([Variables]), as a type set.
 function zeros(t: Type | null): Type | null {
-	return if (t == null) null else typeSet(t.base!.alternatives().filter(m => m.hasZero()))
+	return if (t == null) null else typeSet(t.base!.alternatives().filter(m => m.isElemZero()))
 }
 
 /// The type of element i of an array, fixed array or tuple t, or of param i of function t, or null if it has none.
