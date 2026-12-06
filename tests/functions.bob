@@ -30,6 +30,7 @@ function isEven(n: i32): bool { return n == 0 || isOdd(n - 1) }
 function isOdd(n: i32): bool { return n != 0 && isEven(n - 1) }
 function id[T](x: T): T { return x }
 function first[T](xs: T[], ys: T[]): T { return (if (xs.length > 0) xs else ys)[0] }
+function typeArg[T](x: T[] | T): string { return `${T}` }
 function depth[K](n: Node[K] | null): i32 { return if (n == null) 0 else depth[K](n.next) + 1 }
 function low(x: u8): u8 { return x }
 function called[A](f: () => A): A[] { return [f()] }
@@ -188,6 +189,8 @@ test "generic functions take type arguments, else infer them" {
 	n!.next = new Node(2)
 	assert depth(n) == 2 && depth(n!.next) == 1 && depth[i32](null) == 0
 	assert pair("a")[0][1] == "a"
+	const xs = [1]
+	assert typeArg(xs) == "i32[]" && typeArg(1) == "i32" // the instance the checker typed the call with
 }
 
 function pick[T](a: T, b: T, first: bool): T { return if (first) a else b }
