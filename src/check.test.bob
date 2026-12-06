@@ -6,9 +6,8 @@ import { split } from "../std/string"
 import { head, write } from "./bc/file"
 import { show as shown } from "./bc/show"
 import { cache } from "./cache"
-import { Checked, Node, Origin, TypeError, check, embedded, show } from "./check"
+import { Checked, Node, TypeError, check, embedded, show } from "./check"
 import { CompileError } from "./error"
-import { Tok } from "./lex"
 import { Bound, Lift, bound, bundle, compilerId, hash, unbundle } from "./lift"
 import { Lower, lower } from "./lower"
 import { Parser } from "./parse"
@@ -41,7 +40,7 @@ class Render implements Checked {
 	out: string[] = []
 
 	constructor(src: string) { this.src = src }
-	done(path: string, p: Parser, names: Tok[], at: Origin[]) {}
+	done(path: string, p: Parser) {}
 	declare(n: Node, path: string, src: string) {}
 
 	decl(n: Node, path: string, src: string) {
@@ -933,9 +932,9 @@ class Logged implements Checked {
 	decl(n: Node, path: string, src: string) { this.next.decl(n, path, src) }
 	declare(n: Node, path: string, src: string) { this.next.declare(n, path, src) }
 
-	done(path: string, p: Parser, names: Tok[], at: Origin[]) {
+	done(path: string, p: Parser) {
 		this.checked.push(path)
-		this.next.done(path, p, names, at)
+		this.next.done(path, p)
 	}
 }
 
