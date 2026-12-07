@@ -5,7 +5,7 @@
 //! A thrown value is held as the union without members.
 
 import { fromBits } from "../builtin/math"
-import { endsWith, sort, sortBy, startsWith } from "../std/algo"
+import { endsWith, sort, startsWith } from "../std/algo"
 import { HashMap } from "../std/collections/hashmap"
 import { encode as hex } from "../std/encoding/hex"
 import { join } from "../std/fs/path"
@@ -60,7 +60,7 @@ export function emit(p: Program, m: i32, b: Backend, o: Options, facts: Facts = 
 /// Emits module m of a program into b as units (Emitter.to), of those of its decls the ones want takes by key and the
 /// decls each holds, and gives their keys, in the order of b's objects, with the decls each holds.
 export function emitUnits(p: Program, m: i32, b: Backend, o: Options,
-	want: (key: string, ds: i32[]) => bool = (_, __) => true): [string, i32[]][] throws CompileError {
+	want: (key: string, ds: i32[]) => bool throws CompileError = (_, __) => true): [string, i32[]][] throws CompileError {
 	const e = new Emitter(p, m, b, o, new Facts())
 	e.to(e.named)
 	e.plan(want)
@@ -205,8 +205,6 @@ class Emitter {
 	private decls: i32[] = []
 	private here = new HashMap[i32, bool]()
 	private copies = new HashMap[i32, bool]()
-	/// With units, the symbol of each copy (symbol).
-	private copySymbols = new HashMap[i32, string]()
 	/// The runtime's functions, and its heap's start, by name, without bober_.
 	private rts = new HashMap[string, Value]()
 	/// The functions of decls, by function, and those that never unwind.
@@ -437,12 +435,8 @@ class Emitter {
 	}
 
 	/// Has the key of each decl's unit be its home, and those of the keys want takes, given the decls of each, emitted.
-	plan(want: (key: string, ds: i32[]) => bool) {
+	plan(want: (key: string, ds: i32[]) => bool throws CompileError) throws CompileError {
 		const p = this.p
-		// the copies in the order of their symbols, so that each unit of them is the same however the module names them
-		const tops = p.modules[this.m].copies.map(d => [this.symbolOf(d), d] as [string, i32])
-		sortBy(tops, (a, b) => a[0] < b[0])
-		this.decls = [...this.decls.filter(d => !this.copies.has(d)), ...listed(p, tops.map(x => x[1]))]
 		const ks = [this.named]
 		for (const d of this.decls) {
 			const x = p.decls[d]
@@ -462,10 +456,10 @@ class Emitter {
 	}
 
 	/// Has what is emitted next go in the unit of key, made the first time; the spawn wrappers its code named are defined
-	/// in the unit left. A unit is one of its module's glue, of its vars, inits and main or tests, or of a function, of
-	/// a class with its fields' initializers, or of the copies of one generic decl of another module (group), each
-	/// defining what its key names. As it names the others' symbols, it holds its own constants and
-	/// thunks, and those of decls are not local.
+	/// in the unit left. A unit is one of its module's glue, of its vars, inits and main or tests, of a function, or of a
+	/// class with its fields' initializers, each defining what its key names; a copy's is of no module but its world, the
+	/// same whichever module of it makes it, so that the image holds one. As it names the others' symbols, it holds its
+	/// own constants and thunks, and those of decls are not local.
 	to(key: string) {
 		let n = this.units.get(key) ?? -1
 		if (n < 0) {
@@ -491,19 +485,20 @@ class Emitter {
 	}
 
 	/// The key of the unit decl d is defined in: the glue's for a var but a field or lazy static, else that of the class
-	/// of the field or static, or of the outermost function or test it is nested in, but a var's as above.
+	/// of the field or static, or of the outermost function or test it is nested in, but a var's as above; a lazy
+	/// static's own if its class is a copy, as it is its module's, one per program.
 	private home(d: i32): string {
 		const x = this.p.decls[d]
 		if (x.kind == decl.Var && !this.lazy(d) && (this.p.classOf(d) < 0 || (x.mods & Static) != 0)) {
 			return this.named
 		}
 		const o = x.owner
-		if (o >= 0 && x.kind != decl.Class && (x.kind == decl.Var || this.p.decls[o].kind != decl.Class)) {
-			return this.home(o)
+		if (o >= 0 && x.kind != decl.Class && (x.kind == decl.Var || this.p.decls[o].kind != decl.Class)
+			&& this.copies.has(o) == this.copies.has(d)) {
+			return this.unitOf.get(o) ?? this.home(o)
 		}
-		// a copy's, that of the copies of the decl it is an instance of, which change together
-		return if (this.copies.has(d)) `${this.named}:${this.symbolOf(if (x.generic < 0) d else x.generic)}`
-			else this.symbol(d)
+		// a copy's of no module (^), its symbol the same in each that copies it
+		return if (this.copies.has(d)) `^${this.symbolOf(d)}` else this.symbolOf(d)
 	}
 
 	/// Whether a decl's symbol is local, l, as a copy's or a nested one's is; not with units, which name each other's.
@@ -539,7 +534,7 @@ class Emitter {
 		if (x.kind == decl.Class) {
 			this.construct(d)
 		} else if (x.kind == decl.Test) {
-			this.define(this.b.function(this.symbol(d), this.b.fn(this.void, []), this.onlyHere(true)), kind.None, [],
+			this.define(this.b.function(this.symbolOf(d), this.b.fn(this.void, []), this.onlyHere(true)), kind.None, [],
 				false, code!)
 		} else if (x.kind == decl.Function && code != null) {
 			const f = this.callee(d)
@@ -566,14 +561,14 @@ class Emitter {
 
 	/// The initializer of var decl d.
 	private initOf(d: i32): Value {
-		return this.b.function(this.symbol(d) + ".init", this.b.fn(this.result(this.p.decls[d].type), []), true)
+		return this.b.function(this.symbolOf(d) + ".init", this.b.fn(this.result(this.p.decls[d].type), []), true)
 	}
 
 	/// Whether var decl d is a static field of a generic class, one per instance, initialized on first use ([Modules]).
 	private lazy(d: i32): bool { return this.p.decls[d].env != 0 || this.p.identity(d).length > 0 }
 
 	/// The accessor of lazy var decl d, which gives its place.
-	private accessor(d: i32): Value { return this.b.function(this.symbol(d) + ".at", this.b.fn(this.ptr, []), false) }
+	private accessor(d: i32): Value { return this.b.function(this.symbolOf(d) + ".at", this.b.fn(this.ptr, []), false) }
 
 	/// Defines lazy var decl d's accessor: its place, its let slot, zeroed, then initialized, on first use.
 	private defineAccessor(d: i32) {
@@ -586,7 +581,7 @@ class Emitter {
 		const start = this.label()
 		this.start(start)
 		const q = this.varPlace(d)
-		const set = this.atLet(this.letSlot(this.symbol(d) + ".set", this.i64))
+		const set = this.atLet(this.letSlot(this.symbolOf(d) + ".set", this.i64))
 		const [init, done] = [this.label(), this.label()]
 		this.condBr(this.ir().icmp("eq", this.ir().load(this.i64, set, false), this.i64Const(0)), init, done)
 		this.start(init)
@@ -724,7 +719,7 @@ class Emitter {
 			if (tests && x.kind == decl.Test) {
 				this.rt("test",
 					[this.cstr(this.name(d)), this.cstr(this.path),
-						b.function(this.symbol(d), b.fn(this.void, []), this.onlyHere(true))])
+						b.function(this.symbolOf(d), b.fn(this.void, []), this.onlyHere(true))])
 			} else if (!tests && x.kind == decl.Function && this.name(d) == "main") {
 				const c = this.callee(d)
 				const v = this.call(c.type, c.fn, [])
@@ -1465,7 +1460,7 @@ class Emitter {
 			this.nounwind(fn)
 		}
 		return {
-			sym: this.symbol(d),
+			sym: this.symbolOf(d),
 			fn: fn,
 			type: ft,
 			ret: ret,
@@ -1497,7 +1492,7 @@ class Emitter {
 		const nested = this.here.has(d)
 			&& x.owner >= 0
 			&& (this.p.classOf(d) < 0 && (x.mods & decl.Export) == 0 || x.kind == decl.Var)
-		const f = this.b.function(this.symbol(d), t, this.onlyHere(this.copies.has(d)) || nested)
+		const f = this.b.function(this.symbolOf(d), t, this.onlyHere(this.copies.has(d)) || nested)
 		const code = x.code()
 		if ((x.mods & decl.Outlined) != 0
 			|| this.facts.phase == "none" && code != null && code.ops.length >= this.o.tune.small) {
@@ -1736,7 +1731,7 @@ class Emitter {
 	/// Declares var decl d: a global for a const (or static .rodata initializer for a const T[n]), or for a let the
 	/// global of its offset in the lets, in bober_lets.
 	private varGlobal(d: i32): Value {
-		const sym = this.symbol(d)
+		const sym = this.symbolOf(d)
 		const have = this.b.named(sym)
 		if (have != 0) {
 			return have
@@ -2870,7 +2865,7 @@ class Emitter {
 
 	/// The function initializing an instance of class decl c in place, defined where c is listed.
 	private initializer(c: i32): Value {
-		return this.of(this.b.function(this.symbol(c) + ":init", this.b.fn(this.void, [this.ref]),
+		return this.of(this.b.function(this.symbolOf(c) + ":init", this.b.fn(this.void, [this.ref]),
 			this.onlyHere(this.copies.has(c) || this.here.has(c) && this.p.decls[c].owner >= 0)), c)
 	}
 
@@ -3535,12 +3530,12 @@ class Emitter {
 		const names = this.facts.classes.values().filter(t => this.inlined(t)).map(t => this.key(t))
 		for (const d of 0 ... this.p.decls.length - 1) {
 			if (this.facts.byValue.has(d)) {
-				names.push(this.symbol(d))
+				names.push(this.symbolOf(d))
 			}
 		}
 		for (const m of 0 ... this.p.modules.length - 1) {
 			const ds = (this.facts.uses.get(m) ?? []).filter(d => this.facts.calls.has(d))
-			this.facts.nounwind.set(m, ds.map(d => this.symbol(d)).join(" "))
+			this.facts.nounwind.set(m, ds.map(d => this.symbolOf(d)).join(" "))
 		}
 		sort(names)
 		this.facts.names = names.join(" ")
@@ -4337,7 +4332,7 @@ class Emitter {
 		const [k, a, b] = [p.kind(t), p.a(t), p.b(t)]
 		const keys = (ts: i32[]) => ts.map(x => this.part(x)).join(",")
 		const r = if (kind.isPrimitive(t)) showType(p, t) else switch (k) {
-			case kind.Named, kind.Alias: this.symbol(a) + (if (b == 0) "" else `[${keys(p.lists[b])}]`)
+			case kind.Named, kind.Alias: this.symbolOf(a) + (if (b == 0) "" else `[${keys(p.lists[b])}]`)
 			case kind.Literal: `Literal(${this.key(a)},${if (a == kind.String) hex(p.strings[b]) else if (kind.isInt(a)) `${p.ints[b]}` else `${b}`})`
 			case kind.Union, kind.Tuple: `${rows[k - kind.Array]}(${keys(p.parts(t))})`
 			case kind.Func: `Func(${keys(p.parts(t))})`
@@ -4499,15 +4494,9 @@ class Emitter {
 	}
 
 	// Decls.
-	/// The symbol of decl d; with units, a copy's under its module's path, as no longer local.
-	private symbol(d: i32): string {
-		return if (this.keys.length == 0 || !this.copies.has(d)) this.symbolOf(d)
-			else this.copySymbols.get(d) ?? put(this.copySymbols, d, `${this.named}:${this.symbolOf(d)}`)
-	}
-
 	/// The symbol of decl d, the same in each build of its module: <path>:<name>, a test's <path>:test <name>, so that it
-	/// does not clash with a declaration's; an owned one's its owner's .<name>, with #n after it of the nth of its
-	/// owner's of its name; an instance's then with the keys of its own args.
+	/// does not clash with a declaration's; an owned one's its owner's .<name>; with #n after it of the nth of its name
+	/// (Decl.nth); an instance's then with the keys of its own args.
 	private symbolOf(d: i32): string {
 		const have = this.facts.symbols.get(d)
 		if (have != null) {
@@ -4517,9 +4506,8 @@ class Emitter {
 		const x = p.decls[d]
 		const path = symbolPath(p, x.module)
 		const name = p.strings[x.name]
-		let r = if (x.kind == decl.Test) `${path}:test ${name}`
-			else if (x.owner < 0) `${path}:${name}`
-			else `${this.symbolOf(x.owner)}.${name}${if (x.nth == 0) "" else `#${x.nth}`}`
+		const of = if (x.owner < 0) `${path}:` else `${this.symbolOf(x.owner)}.`
+		let r = if (x.kind == decl.Test) `${path}:test ${name}` else `${of}${name}${if (x.nth == 0) "" else `#${x.nth}`}`
 		const n = if (x.generic < 0) 0 else p.decls[x.generic].params.length
 		if (n > 0) {
 			const args = p.lists[x.env]

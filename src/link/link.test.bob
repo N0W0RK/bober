@@ -993,7 +993,7 @@ test "a kept image's symbol table has no marks, the names starting with ~" {
 	assert names == ["f"]
 }
 
-test "a continued image unlinks the supplied units no unit names any more, and those only they named, but a cycle" {
+test "a continued image unlinks the supplied units no unit names any more, and those only they or each other named" {
 	// Unit name, defining name, of a call to each of calls.
 	const unit = (name: string, calls: string[]) => {
 		const words: u64[] = [...calls.map(c => 0x94000000 as u64), 0xd65f03c0]
@@ -1003,11 +1003,12 @@ test "a continued image unlinks the supplied units no unit names any more, and t
 		}
 		return obj(name, Code, words, [new Symbol(name, Global, 0), ...calls.map(c => new Symbol(c, Global))], fixups)
 	}
-	// A chain r a b c, a diamond r2 d e1 e2 f, s named by a and by q, which stays, and a cycle r3 x y; of a
-	// thousand units more, it reads those it unlinks or looks at.
-	const roots = [unit("r", ["a"]), unit("r2", ["d"]), unit("q", ["s"]), unit("r3", ["x"])]
+	// A chain r a b c, a diamond r2 d e1 e2 f, s named by a and by q, which stays, a cycle r3 x y, and one r3 v w,
+	// which stays as q names w; of a thousand units more, it reads those it unlinks or looks at.
+	const roots = [unit("r", ["a"]), unit("r2", ["d"]), unit("q", ["s", "w"]), unit("r3", ["x", "v"])]
 	const supplied = [unit("a", ["b", "s"]), unit("b", ["c"]), unit("c", []), unit("d", ["e1", "e2"]),
-		unit("e1", ["f"]), unit("e2", ["f"]), unit("f", []), unit("s", []), unit("x", ["y"]), unit("y", ["x"])]
+		unit("e1", ["f"]), unit("e2", ["f"]), unit("f", []), unit("s", []), unit("x", ["y"]), unit("y", ["x"]),
+		unit("v", ["w"]), unit("w", ["v"])]
 	const l = kept()
 	for (const o of supplied) {
 		l.add(o, true)
@@ -1023,7 +1024,7 @@ test "a continued image unlinks the supplied units no unit names any more, and t
 	const image = again.link()
 	const reads = again.reads
 	const held = kept(file(image)).objects().filter(o => !startsWith(o, "u")).join(" ")
-	assert held == "s x y q" && reads <= 13
+	assert held == "s v w q" && reads <= 16
 }
 
 /// An object named name, defining it, of a call to each of calls, and of a section of group k, defining k weakly, of

@@ -1112,6 +1112,7 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 		// Of the modules of another version, the units held and the marks their decls define now.
 		const old = gone(p, l)
 		const held = if (f.O2) byHome(l) else new HashMap[string, string[]]()
+		const copying = tpdeCopies(l, held.get("") ?? [], p.world)
 		const defined = new Set()
 		const tuned = encode(f.tuned)
 		for (const m of 0 ... p.modules.length - 1) {
@@ -1129,8 +1130,9 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 					defined.add(marker(h))
 				}
 			} else if (!stale.includes(x.path)) {
-				// its glue of the version its record has, at -O2 with none of its units TPDE's
+				// its glue of the version its record has, at -O2 with none of its units, nor copies it names, TPDE's
 				units[m] = alone && l.holds(`${spec}^G`).length > 0 && !tpde(held.get(x.path) ?? [], spec)
+					&& !copying.has(x.path)
 				x.kept = units[m] || alone
 			}
 		}
@@ -1193,19 +1195,51 @@ function gone(p: Program, l: Linker): string[] {
 }
 
 /// The modules of p whose units l holds that name a mark starting with of that one of units defines, but those not
-/// gone. Throws if one is of a module of p's world not lowered (Program.need).
+/// gone, or name a copy that does (namers). Throws if one is of a module of p's world not lowered (Program.need).
 function naming(p: Program, l: Linker, units: string[], of: string,
 	gone: (n: string) => bool): i32[] throws CompileError {
 	const out: i32[] = []
+	const seen = new Set()
 	for (const u of units) {
 		for (const n of l.defines(u, of).filter(gone)) {
-			for (const v of l.naming(n)) {
+			for (const v of namers(l, n, seen)) {
 				const m = p.module(home(v))
 				if (m < 0 && p.need != null && l.holds(`${home(v)}^${p.world}^M`).length > 0) {
 					throw new CompileError(`${home(v)} names ${n}`)
 				} else if (m >= 0 && !out.includes(m)) {
 					out.push(m)
 				}
+			}
+		}
+	}
+	return out
+}
+
+/// The units of modules l holds that name n, or name a copy that does, but those seen, which they are then.
+function namers(l: Linker, n: string, seen: Set): string[] throws CompileError {
+	const out: string[] = []
+	for (const v of l.naming(n).filter(v => !seen.has(v))) {
+		seen.add(v)
+		if (home(v) != "") {
+			out.push(v)
+		} else {
+			for (const d of l.defines(v, "")) {
+				out.append(namers(l, d, seen))
+			}
+		}
+	}
+	return out
+}
+
+/// The paths of the modules whose units l holds name a copy of world TPDE made of units, which then is to be made by
+/// LLVM.
+function tpdeCopies(l: Linker, units: string[], world: u64): Set throws CompileError {
+	const out = new Set()
+	const seen = new Set()
+	for (const u of units.filter(u => endsWith(u, ".O1") && indexOf(u, `^${world}:`) > 0)) {
+		for (const n of l.defines(u, "")) {
+			for (const v of namers(l, n, seen)) {
+				out.add(home(v))
 			}
 		}
 	}
@@ -1686,9 +1720,9 @@ let compiles = [0, 0]
 /// which loads the C library, on macOS the system's with those and libc++ in it, and exports the entries of p's modules
 /// mains. The image is kept (src/link/link.bob), and a build links only what it does not hold: each object is named
 /// by what it is made of, `<what>@<version>`, a module by its bytecode, which has the ABIs of the modules it imports,
-/// and its Bound, its units, `<path>^<world>...`, by its bytecode as monomorphized too, what it instances its local
-/// copies, so that programs share them, -tune specs of those per module; a file, and an archive, which is linked for
-/// good, by its size and when it was written.
+/// and its Bound, its units, `<path>^<world>...`, by its bytecode as monomorphized too, so that programs share them,
+/// -tune specs of those per module, and the copies of what they instance, `^<symbol>`, one per world, which its
+/// modules share; a file, and an archive, which is linked for good, by its size and when it was written.
 /// A module is compiled into units apart (apart), by LLVM at -O2, else by TPDE, those of a key either makes alike but
 /// for the maker its name ends in, so that an edit compiles but what it changed, and any level but -O2 links a unit of
 /// the same version whichever made it. With no level given, once a build found a module unchanged that has a unit TPDE
@@ -1752,6 +1786,12 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		return held!.get(home(name)) ?? []
 	}
 	const has = (name: string) => l.holds(key(name)).includes(name)
+	// The modules naming a copy TPDE made (tpdeCopies), once found looks.
+	let copied: Set | null = null
+	const copying = () => {
+		copied ??= tpdeCopies(l, of("^"), p.world)
+		return copied!
+	}
 	// Whether the image lacks each of the objects names, by default name; the others of keys, by default another
 	// version of it, are unlinked.
 	const lacks = (name: string, keys = [key(name)], names = [name]) => {
@@ -1839,7 +1879,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		archives.push(f)
 	}
 	// At -release, of each unit of the program by name, its module and its bytecode; and those to make. With no level
-	// given, the modules found unchanged that have a unit TPDE made.
+	// given, the modules found unchanged that have a unit TPDE made, or name a copy it made.
 	const units = new HashMap[string, [i32, string]]()
 	const made: string[] = []
 	const found: string[] = []
@@ -1878,7 +1918,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 			if (p.modules[m].kept && l.holds(glue).length == 0) {
 				throw new Unkept(`the image lacks ${glue}`) // which only a module not kept makes
 			}
-			if (p.modules[m].kept && !c.O1 && !c.O2 && tpde(of(`${path}^`), spec)) {
+			if (p.modules[m].kept && !c.O1 && !c.O2 && (tpde(of(`${path}^`), spec) || copying().has(path))) {
 				found.push(path)
 			}
 			continue
@@ -1892,8 +1932,8 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 	}
 	// A unit held that names a mark the units unlinked defined but none of the program's does is unlinked, as what of
 	// another it is made of changed; of a module not the program's, its glue too, which keep then does not take as its
-	// unit. Then, with no level given, of the modules found unchanged that have a unit TPDE made, reconcile is to make
-	// LLVM's (reconcileLater).
+	// unit. Then, with no level given, of the modules found unchanged that have a unit TPDE made or name a copy it
+	// made, reconcile is to make LLVM's (reconcileLater).
 	if (!c.release) {
 		try {
 			const unlinked = l.defined("~") // mostly none
@@ -1931,6 +1971,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 	if (lacking != null) {
 		throw new Unkept(`the image lacks ${lacking}`)
 	}
+	const copies = new HashMap[string, i32]()
 	for (const m of if (fine) ms.filter(m => !p.modules[m].kept) else []) {
 		if (clear != "") {
 			stdout.write(`${clear}[${m + 1}/${p.modules.length}] compiling ${split(p.modules[m].path, ": ")[0]}`)
@@ -1938,13 +1979,13 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
 		const now = new Set()
 		// of its version, at -O2 LLVM's, else either
-		for (const x of apart(p, m, o, c, defs[m], marks, bodies, c.O2, u => {
+		for (const x of apart(p, m, o, c, defs[m], marks, bodies, c.O2, copies, u => {
 			now.add(key(u))
 			return lacks(u, [key(u)], if (c.O2) [u] else [u, madeBy(u, "O2")])
 		})) {
-			l.add(x)
+			l.add(x, home(x.name) == "")
 		}
-		// Its units held that it has no more, as of a copy it no longer makes, unlinked.
+		// Its units held that it has no more, as of a function deleted, unlinked; a copy no unit names goes as it is.
 		for (const u of l.naming(marker(anchor(p, m))).filter(u => !now.has(key(u)))) {
 			l.remove(u)
 		}
@@ -2043,11 +2084,12 @@ export function reconcile(r: Reconcile) {
 		const bodies = new Bodies(p)
 		const [defs, lang] = p.marks
 		const held = new Set(heldNow())
+		const copies = new HashMap[string, i32]()
 		const xs: [string, Object][][] = [] // of each module
 		for (const m of r.unchanged.map(u => p.module(u)).filter(m => m >= 0 && !p.modules[m].kept)) {
 			const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
 			const of: [string, Object][] = []
-			for (const x of apart(p, m, o, f, defs[m], marks, bodies, true, u => held.has(madeBy(u, "O1")))) {
+			for (const x of apart(p, m, o, f, defs[m], marks, bodies, true, copies, u => held.has(madeBy(u, "O1")))) {
 				of.push([madeBy(x.name, "O1"), x])
 			}
 			xs.push(of)
@@ -2103,7 +2145,7 @@ function swapAll(xs: [string, Object][][], archives: string[]): bool {
 		}
 		for (const [tpde, x] of held) {
 			l.remove(tpde)
-			l.add(x)
+			l.add(x, home(x.name) == "")
 		}
 		libraries(l)
 		lazy(l, archives)
@@ -2207,39 +2249,51 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 	return cached(new Object(name, machine.arch), bc, bound, "", bytes)
 }
 
-/// Module m of p, compiled into units apart (emitUnits) by LLVM if llvm, else TPDE, but those lacks finds held: its
-/// glue, <path>^<world>^G@<version>.<maker>, which defines defs, the marks of its decls, and its anchor; and one of each
-/// function, class or the copies of a decl, <key>@<version>.<maker>; each of what it holds (content, glueOf), the marks
-/// it defines or names, and the mark of builtin/'s signatures, first of names, the marks of those and of what mono
-/// decides, whichever makes it; the maker O1 if TPDE, else O2. The glue names names, each unit the marks of what its
-/// decls are made of (reads) but those it defines, each but the glue the anchor, so that it goes with the glue of
-/// another level or world.
+/// Module m of p, compiled into units apart (emitUnits) by LLVM if llvm, else TPDE, but those lacks finds held, asked
+/// once each: its glue, <path>^<world>^G@<version>.<maker>, which defines defs, the marks of its decls, and its anchor;
+/// one of each function or class, <key>@<version>.<maker>; and one of each copy, ^<symbol>@<version>.<maker>, of no
+/// module, the same whichever module of the world makes it, so but those of the keys copies has, with the decl each is
+/// of, as a module before made them or found them held; each of what it holds (content, glueOf), the marks it defines
+/// or names, and the mark of builtin/'s signatures, first of names, the marks of those and of what mono decides,
+/// whichever makes it; the maker O1 if TPDE, else O2. The glue names names, each unit the marks of what its decls
+/// are made of (reads) but those it defines, and but the glue or a copy the anchor, so that it goes with the glue of
+/// another level or world; a copy goes once none names it (Linker.add).
 function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: string[], bodies: Bodies, llvm: bool,
-	lacks: (name: string) => bool): Object[] throws CompileError {
+	copies: HashMap[string, i32], lacks: (name: string) => bool): Object[] throws CompileError {
 	const b: LLVM | Tpde = if (llvm) new LLVM(p.modules[m].path, 2) else new Tpde(p.modules[m].path)
 	const by = if (llvm) "O2" else "O1"
 	const version = fnv(`${compilerId()}${encode(f.tuned)}${names[0]}`) // names[0] of builtin/'s signatures
 	const spec = symbolPath(p, m)
-	const named = new HashMap[string, [string, u64[]]]()
+	// of each key, the unit's name, the marks it names and whether it is made
+	const named = new HashMap[string, [string, u64[], bool]]()
 	const us = emitUnits(p, m, b, o, (k, ds) => {
+		if (home(k) == "") {
+			const copy = copies.get(k)
+			if (copy != null && copy != ds[0]) {
+				throw new CompileError(`${k} is of two decls`) // which no key is
+			} else if (copy != null) {
+				return false
+			}
+			copies.set(k, ds[0])
+		}
 		const own = if (k == spec) defs else []
-		const marks = reads(p, m, ds, bodies).filter(h => !own.includes(h))
+		const marks = reads(p, ds, bodies).filter(h => !own.includes(h))
 		let v = combine(version, content(p, m, ds, bodies))
 		for (const h of [...own, ...marks]) {
 			v = combine(v, h)
 		}
-		named.set(k, [`${k}${if (k == spec) "^G" else ""}@${if (k == spec) combine(v, glueOf(p, m, names, bodies)) else v}.${by}`,
-			marks])
-		return lacks(named.get(k)![0])
+		const name = `${k}${if (k == spec) "^G" else ""}@${if (k == spec) combine(v, glueOf(p, m, names, bodies)) else v}.${by}`
+		named.set(k, [name, marks, lacks(name)])
+		return named.get(k)![2]
 	})
 	const objects = b.objects(us.length as u32)
 	b.dispose()
 	const out: Object[] = []
 	const at = marker(anchor(p, m))
 	for (const i of 0 ... us.length - 1) {
-		const [k, ds] = us[i]
-		const [name, marks] = named.get(k) ?? [`${k}@${fnv(objects[i])}.${by}`, [] as u64[]]
-		if (!lacks(name)) {
+		const k = us[i][0]
+		const [name, marks, made] = named.get(k)!
+		if (!made) {
 			continue
 		}
 		const x = if (llvm) format.read(name, objects[i]) else elf.read(name, objects[i])
@@ -2257,8 +2311,9 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 			x.sections.push(new Section(".rodata", Const))
 			x.symbols.append([...defs.map(h => marker(h)), at].map(n => new Symbol(n, Weak, x.sections.length - 1)))
 			x.symbols.append([...names, ...marks.map(h => marker(h))].map(n => new Symbol(n, Global, -1)))
-		} else if (named.has(k)) {
-			x.symbols.append([...marks.map(h => marker(h)), at].map(n => new Symbol(n, Global, -1)))
+		} else {
+			const anchored = if (home(k) == "") [] else [at] // a copy's none, of no module
+			x.symbols.append([...marks.map(h => marker(h)), ...anchored].map(n => new Symbol(n, Global, -1)))
 		}
 		if (onUnit != null) {
 			onUnit!(x)
@@ -2321,12 +2376,12 @@ function glueOf(p: Program, m: i32, names: string[], bodies: Bodies): u64 {
 	return h
 }
 
-/// The marks of what decls ds of module m are made of: of each, or of its generic if an instance, its signature, and
-/// its code if of another module, as an edit of m's makes m's units anew (content); and the signatures of the decls its
-/// code names, or of their generics; of an instance, those of the decls its args name too, which lay it out; but of
-/// an interface (Program.interfaced); and likewise of each decl whose value their code took (Program.folded), and of
-/// those it took in turn.
-function reads(p: Program, m: i32, ds: i32[], bodies: Bodies): u64[] {
+/// The marks of what decls ds are made of: of each, or of its generic if an instance, its signature, and an instance's
+/// generic's code, as an edit of its own makes its unit anew (content); and the signatures of the decls its code names,
+/// or of their generics; of an instance, those of the decls its args name too, which lay it out; but of an interface
+/// (Program.interfaced); and likewise of each decl whose value their code took (Program.folded), with its code's, and
+/// of those it took in turn.
+function reads(p: Program, ds: i32[], bodies: Bodies): u64[] {
 	const out: u64[] = []
 	const args: i32[] = []
 	const signed = (d: i32) => {
@@ -2342,9 +2397,9 @@ function reads(p: Program, m: i32, ds: i32[], bodies: Bodies): u64[] {
 	while (i < made.length) {
 		const d = made[i]
 		i += 1
+		const x = p.decls[d]
 		signed(d)
-		const g = p.decls[if (p.decls[d].generic < 0) d else p.decls[d].generic]
-		out.push(if (g.module == m) 0 else g.body)
+		out.push(if (x.generic >= 0) p.decls[x.generic].body else if (ds.includes(d)) 0 else x.body)
 		for (const y of if (p.decls[d].code() == null) [] else bodies.of(d)[1]) {
 			signed(y)
 		}

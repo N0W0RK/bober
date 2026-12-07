@@ -82,7 +82,7 @@ export class Decl {
 	tags = 0
 	/// The list of the types a function or method lists after throws ([Functions]).
 	throws = 0
-	/// How many decls of its name its owner has before it.
+	/// How many decls of its name its owner has before it; of one mono makes of a type, of that type's hash (decl).
 	nth = 0
 	/// Of an instance mono makes, the decl it instantiates and its env; else -1 and 0.
 	generic = -1
@@ -119,7 +119,7 @@ export class Module {
 	readonly path: string
 	/// Its top-level decls, which own the rest.
 	decls: i32[] = []
-	/// Monomorphized, the decls it defines too, as copies of its own: those apart it reaches (src/mono.bob).
+	/// Monomorphized, the decls apart it reaches (src/mono.bob), which units copy as of no module, one each per world.
 	copies: i32[] = []
 	/// Monomorphized, the decls as read whose position the code of each nested in one counts from (Program.based): its
 	/// top-level ones and their members, which emit defines the position of for copies elsewhere.
@@ -133,7 +133,7 @@ export class Module {
 	facts: i32[] = []
 	marks: u64[] = []
 	/// Monomorphized, of each decl its code reaches, its own decls and copies, the marks of what mono decides of the
-	/// types it reaches, as above, of which the units holding it are made.
+	/// types it reaches, as above, and of its own its demand, of which the units holding it are made.
 	decides = new HashMap[i32, u64[]]()
 	/// Whether mono keeps its unit as the image holds it, of the facts and uses above as it was made with, rather than
 	/// make it anew: it copies none of its own code.
@@ -659,11 +659,13 @@ export class Program {
 		return this.modules.length - 1
 	}
 
-	/// A new decl of module m, nested in or a member of owner, -1 for none, and so the last of its members.
-	decl(m: i32, owner: i32, name: string, k: decl.Kind): i32 {
+	/// A new decl of module m, nested in or a member of owner, -1 for none, and so the last of its members; its nth of
+	/// the hash of type of, if given, as mono names one it makes of a type by that as shown, which two types may share.
+	decl(m: i32, owner: i32, name: string, k: decl.Kind, of = 0): i32 {
 		const s = this.intern(name)
 		const before = this.scopes[m].get(pair(owner, s))
-		const nth = if (before == null) 0 else this.decls[before!].nth + 1
+		const nth = if (of != 0) (this.hashes[of] >> 33) as i32
+			else if (before == null) 0 else this.decls[before!].nth + 1
 		const h = combine(combine(if (owner >= 0) this.decls[owner].hash else fnv(this.modules[m].path), fnv(name)),
 			nth)
 		const d = this.decls.length

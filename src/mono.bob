@@ -24,9 +24,9 @@ import { builtin, builtinPath } from "./root"
 /// members those of its members' instances it owns, those of one decl in the order of their hashes, the same however p
 /// is read; its ABI hash, which mono changes, forgotten; each module's facts and marks made (marks).
 /// If units, a module's decls are its roots and vars, and the statics of instances of its classes, which are one per
-/// program, its copies the others its code reaches, and its uses the modules of what else it names. A function of
-/// fewer than small ops, but a closure, is a copy of each module that reaches it, which compiled by itself may so
-/// inline it, and but a root not its module's own.
+/// program, its copies the others its code reaches, the same whichever module of the world reaches them, and its uses
+/// the modules of what else it names. A function of fewer than small ops, but a closure, is a copy of each module that
+/// reaches it, which compiled by itself may so inline it, and but a root not its module's own.
 /// Of modules kept (Module.kept), their facts are folded and their own code left uncopied, but what they demand of
 /// the others rooted.
 export function mono(p: Program, main: i32, units = false, small = 0) throws CompileError {
@@ -167,8 +167,9 @@ class Mono {
 	/// the union it is held as and, held as one class, that one's signature, which lays it out; and of the Init facts
 	/// of all, its demand: the hash of its path, the instances of its generic classes with statics that units hold,
 	/// whose statics it holds, and the methods spreads bind of the instances of generic classes it holds, which those
-	/// hold as members; and apart from those, which its glue alone names, that of its classes (shapes), and the hash of
-	/// its path and its methods spreads bind (spread), which it holds, not copied.
+	/// hold as members, which its own decls decide too (Module.decides), not its copies; and apart from those, which its
+	/// glue alone names, that of its classes (shapes), and the hash of its path and its methods spreads bind (spread),
+	/// which it holds, not copied.
 	private marks() {
 		const p = this.p
 		const ds = p.modules.map(m => [fnv(m.path)])
@@ -201,8 +202,13 @@ class Mono {
 					m.facts[3 * j + 2] = this.ins.held.get(m.facts[3 * j + 1]) ?? p.union([])
 				}
 			}
-			for (const hs of m.decides.values()) {
-				hs.push(m.marks[0])
+			// of its own decls, and what they hold, as a copy is the same whichever module makes it
+			const own = m.decls.slice(0, m.decls.length)
+			let i = 0
+			while (i < own.length) {
+				m.decides.get(own[i])?.push(m.marks[0])
+				own.append(p.decls[own[i]].members)
+				i++
 			}
 			m.marks.append([shape[mi], hashOf(spread[mi])])
 			sort(m.marks)
@@ -851,7 +857,7 @@ class Mono {
 		if (found == 0) {
 			// a field holds it again: a class, its fields' types set once they are lowered
 			const m = p.module(builtinPath("type"))
-			const c = p.decl(m, -1, showType(p, t), decl.Class)
+			const c = p.decl(m, -1, showType(p, t), decl.Class, t)
 			const names = p.names[p.b(t)]
 			for (const i of 0 ... p.items(t).length - 1) {
 				p.decls[p.decl(m, c, p.strings[names[2 * i]], decl.Var)].mods = names[2 * i + 1]
@@ -1045,7 +1051,7 @@ class Mono {
 			c.add(op.Unreachable)
 		}
 		c.add(op.End)
-		const k = p.decl(m, -1, `.${p.strings[name]}${how}[${showType(p, t)}]`, decl.Function)
+		const k = p.decl(m, -1, `.${p.strings[name]}${how}[${showType(p, t)}]`, decl.Function, t)
 		p.decls[k].type = p.type(kind.Func, p.list(types), this.low(result))
 		p.decls[k].held = c
 		this.made.set([m, t, name, how], k)

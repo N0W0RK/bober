@@ -733,15 +733,23 @@ export class Linker {
 	}
 
 	/// Unlinks each supplied unit the continued image holds that defines a name lost, once no unit names any name it
-	/// defines so that it must be defined, nor is it exported; and then those of the names it named. Supplied units that
-	/// name each other stay, until a link anew.
+	/// defines so that it must be defined, nor is it exported, with the supplied units naming it that only it and each
+	/// other name; and then those of the names they named.
 	private orphans() {
 		while (this.lost.length > 0) {
 			const k = this.entry(this.lost.pop()!).unit
-			if (k > 0 && k < this.loaded && this.supplied(k) && !this.named(k)) {
-				this.unlink(k)
+			const seen: i32[] = []
+			if (this.spare(k) && this.orphan(k, seen)) {
+				for (const x of seen) {
+					this.unlink(x)
+				}
 			}
 		}
+	}
+
+	/// Whether unit k is a supplied one the continued image holds.
+	private spare(k: i32): bool {
+		return k > 0 && k < this.loaded && this.supplied(k)
 	}
 
 	/// Whether unit k was supplied, of one held not read as its entry says.
@@ -756,22 +764,25 @@ export class Linker {
 		return if (u != null) u.object.sections.some(x => x.kind == Kept) else this.field(k, 8, 4) & keeping != 0
 	}
 
-	/// Whether a name unit k defines is named so that it must be defined, or exported.
-	private named(k: i32): bool {
+	/// Whether no name spare unit k defines is exported, or named so that it must be defined but by spare units, seen
+	/// with k, of which the same holds.
+	private orphan(k: i32, seen: i32[]): bool {
+		seen.push(k)
 		const u = this.read(k)
+		const namers: i32[] = []
 		for (const j of 0 ... u.names.length - 1) {
 			const s = u.object.symbols[j]
 			if (u.names[j] < 0 || s.section < 0 || u.at[s.section] == dropped) {
 				continue
 			}
 			const n = this.entry(u.names[j])
-			if (this.first(n, l => l & (defining | strong) == strong) != 0
-				|| this.exported.includes(n.name)
-				|| this.state.exports.includes(n.name)) {
-				return true
+			const xs = this.namers(n)
+			if (!xs.every(x => this.spare(x)) || this.exported.includes(n.name) || this.state.exports.includes(n.name)) {
+				return false
 			}
+			namers.append(xs)
 		}
-		return false
+		return namers.every(x => seen.includes(x) || this.orphan(x, seen))
 	}
 
 	/// Takes the groups of unit k's sections no unit before has, and its definitions over weak ones, and notes what it
