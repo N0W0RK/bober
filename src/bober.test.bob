@@ -1462,6 +1462,25 @@ function main() {\n\tlet hit = false\n\tboth(t => {\n\t\thit = true\n\t\treturn 
 	assert process.run(built([["main.bob", main]]), `${home()}/out`) == 0 && readFile(`${home()}/out`)! == "true\n"
 }
 
+test "at -O1 a closure each call of which is left out is not made, and is made anew once an edit has it called" {
+	const lib = (f: string) => `function seen(t: Type): Type {\n\tprint("seen")\n\treturn t\n}\n
+export function count(t: Type, n: i32): i32 { return t.fields.filter(${f}).length + n }\n`
+	const main = `import { count } from "./lib"\n\nclass P {\n\tx = 1\n\ty = 2\n}\n\nlet n = 1\n
+function main() {\n\tprint(\`\${count(P, n)}\`)\n}\n`
+	// what it prints, and whether a unit made of count holds a closure of it
+	const run = (files: [string, string][]) => {
+		lastShape = new HashMap[string, string]()
+		apart(files)
+		const closure = lastShape.values().some(s => indexOf(s, ":count{") >= 0 && indexOf(s, "}.0") >= 0)
+		assert process.run(built([]), `${home()}/out`) == 0
+		return `${readFile(`${home()}/out`)!}${closure}`
+	}
+	anew()
+	assert run([["lib.bob", lib("f => f.name == \"x\"")], ["main.bob", main]]) == "2\nfalse"
+	assert run([["lib.bob", lib("f => seen(f.type) == i32 && f.name == \"x\"")]]) == "seen\nseen\n2\ntrue"
+	assert run([["lib.bob", lib("f => f.name == \"x\"")]]) == "2\nfalse"
+}
+
 test "at -O1 a class that implements an interface anew makes anew only the units that use the interface" {
 	const lib = `export interface I { n(): i32 }\n\nexport function f(): i32 { return 1 }\n
 export function h(i: I): i32 { return i.n() }\n`

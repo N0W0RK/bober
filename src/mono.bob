@@ -609,10 +609,11 @@ class Mono {
 	}
 
 	/// The decls apart that the code of m's decls, and of what they hold, names, but m's own, each in the order reached,
-	/// with what it holds: a module's copies; the modules of the own and copied ones named, and of the decls whose values
-	/// the code took (Program.taken), m's uses, whose units define the marks a copy names, though m imports none; the
-	/// facts of all those and a Type of what the signatures and fields named lower, m's facts, of each decl the marks of
-	/// its own (Module.decides). Of a class, also its constructor, which emit finds by name.
+	/// with what it holds, but a closure no code reached names, which so is not made: a module's copies; the modules of
+	/// the own and copied ones named, and of the decls whose values the code took (Program.taken), m's uses, whose units
+	/// define the marks a copy names, though m imports none; the facts of all those and a Type of what the signatures and
+	/// fields named lower, m's facts, of each decl the marks of its own (Module.decides). Of a class, also its
+	/// constructor, which emit finds by name.
 	private copies(m: Module): i32[] {
 		const p = this.p
 		const out: i32[] = []
@@ -627,6 +628,8 @@ class Mono {
 		let fs: i32[] = []
 		let i = 0
 		let filled: i32[] | null = null
+		// Whether held d is a closure of what units are made of, made only if code reached names it.
+		const closure = (d: i32) => this.units && p.classOf(d) < 0
 		const reach = (d: i32) => {
 			this.sign(d, typed, i, fs, filled)
 			// A field read or written at its offset in the layout of its class.
@@ -641,6 +644,10 @@ class Mono {
 				seen.set(t, true)
 				out.push(t)
 				todo.push(t)
+			}
+			if (closure(d) && seen.has(t) && !seen.has(d)) {
+				seen.set(d, true)
+				todo.push(d)
 			}
 		}
 		// The constructor of a class, of one named too, though its module's own.
@@ -674,7 +681,7 @@ class Mono {
 				}
 			}
 			ctor(d)
-			todo.append(x.members)
+			todo.append(x.members.filter(y => !closure(y)))
 			for (const t of [x.type, ...p.lists[x.tags], ...c.locals.map(l => l.type)]) {
 				this.named(t, types, i, named)
 			}
@@ -691,6 +698,9 @@ class Mono {
 					} else if (s[k] == op.ConstId) {
 						p.walkConst(v, new HashMap[i32, bool](), id => this.named(p.consts[id].type, types, i, named))
 					}
+				}
+				if (c.ops[j] == op.CallRef && c.b(j) > 0) {
+					reach(c.b(j) - 1)
 				}
 			}
 			if (p.folded.has(d)) {
@@ -721,6 +731,9 @@ class Mono {
 			sort(hs)
 			m.decides.set(d, unique(hs))
 			i++
+		}
+		for (const d of todo) {
+			p.decls[d].members = p.decls[d].members.filter(y => !closure(y) || seen.has(y))
 		}
 		return out
 	}
