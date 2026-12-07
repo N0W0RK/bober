@@ -38,26 +38,15 @@ struct X64 : tpde::x64::CompilerX64<Adaptor, X64, bober::Base, ConfigX64>,
 	tpde::CCAssigner *cur_cc_assigner() { return &assigner; }
 
 	/// A collected module keeps no value in a callee-saved register, so that each live across a call is in the frame.
-	/// A function of it holding refs and calling zeroes its frame below where those registers are saved, as a ref's
-	/// slot is reported from the first block it lives in to the last, though the path taken may not have set it yet.
 	void prologue_begin(tpde::CCAssigner *cc) {
 		Arch::prologue_begin(cc);
-		if (!this->adaptor->m->collected) {
-			return;
-		}
-		this->register_file.allocatable &= ~cc->get_ccinfo().callee_saved_regs;
-		if (this->adaptor->calls && !this->adaptor->refs.empty()) {
-			// The loop starts at the frame pointer, which without a frame would still be the caller's.
-			this->stack.frame_used = true;
-			ASM(LEA64rm, FE_R11, FE_MEM(FE_BP, 0, FE_NOREG, -(i32)this->stack.frame_size));
-			tpde::Label loop = text_writer.label_create();
-			this->label_place(loop);
-			ASM(SUB64ri, FE_R11, 8);
-			ASM(MOV64mi, FE_MEM(FE_R11, 0, FE_NOREG, 0), 0);
-			ASM(CMP64rr, FE_R11, FE_SP);
-			this->generate_raw_jump(Jump::ja, loop);
+		if (this->adaptor->m->collected) {
+			this->register_file.allocatable &= ~cc->get_ccinfo().callee_saved_regs;
 		}
 	}
+
+	/// Stores null at off from the frame pointer.
+	void null(i32 off) { ASM(MOV64mi, FE_MEM(FE_BP, 0, FE_NOREG, off), 0); }
 
 	void finish_func(u32 func_idx) {
 		u32 start = func_start_off;

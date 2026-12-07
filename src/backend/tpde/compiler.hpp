@@ -197,6 +197,9 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 	/// it, as liveSlots finds them.
 	std::vector<u32> slots, aliveAt;
 	std::vector<u64> alive;
+	/// The allocas holding refs that a stack map may report before they are stored: those whose address is taken, which
+	/// each call's reports, and those live into the entry block.
+	std::vector<u32> nulls;
 
 	explicit Base(Adaptor *a) : B(a), syms(a->m->syms.size()) {}
 
@@ -224,7 +227,17 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		return p ? sym(p) : SymRef();
 	}
 	bool try_force_fixed_assignment(u32) const { return false; }
-	void setup_var_ref_assignments() {}
+	/// Nulls the refs in the slots a stack map may report before they are stored, as liveSlots finds them.
+	void setup_var_ref_assignments() {
+		for (u32 a : nulls) {
+			tpde::ValueAssignment *va = this->val_assignment(this->val_idx(a));
+			for (const Part &p : m().parts(m().types[m().vals[a].imm])) {
+				if (p.ref && va && va->stack_variable) {
+					derived()->null(va->frame_off + p.off);
+				}
+			}
+		}
+	}
 	void define_func_idx(u32 f, u32 idx) { slot(f) = this->func_syms[idx]; }
 	/// The entry of v in syms, noted as touched if not yet set, as the caller sets it.
 	SymRef &slot(u32 v) {
@@ -366,6 +379,7 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 	/// layout, which puts a block of a reducible graph after those dominating it, if refs may live across a call.
 	void analysis_end() {
 		open.clear();
+		nulls.clear();
 		if (this->adaptor->refs.empty() || !this->adaptor->calls) {
 			return;
 		}
@@ -411,7 +425,7 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 	/// Finds which slots, allocas holding refs whose address is only loaded and stored through, are live across each
 	/// call: those a path from it loads before storing them whole, by a backward liveness over the blocks, as LLVM's
 	/// sroa leaves its statepoints only the refs live. One not live goes unreported, as nothing reads what it holds; one
-	/// live but not yet stored holds null, the prologue zeroing the frame.
+	/// live but not yet stored holds null, as do those whose address is taken (nulls).
 	void liveSlots() {
 		const auto &layout = this->analyzer.block_layout;
 		auto &vals = m().vals;
@@ -476,6 +490,12 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 				}
 				changed |= !std::ranges::equal(cur, std::span(in).subspan(b * w, w));
 				std::ranges::copy(cur, in.begin() + b * w);
+			}
+		}
+		for (auto [v, def] : this->adaptor->refs) {
+			u32 s = vals[v].op == Op::Alloca ? slots[vals[v].local] : 0;
+			if (vals[v].op == Op::Alloca && (s == ~0u || in[s / 64] >> s % 64 & 1)) {
+				nulls.push_back(v);
 			}
 		}
 	}

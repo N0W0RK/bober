@@ -258,6 +258,8 @@ class Emitter {
 	/// { i64, i64, ref }: a union, a string; the head of an array.
 	private unionTy: IrType
 	private stringTy: IrType
+	/// { i64, i64 }: a string's first two words, which hold a short one's bytes, kept apart (keep).
+	private headTy: IrType
 	private arrayTy: IrType
 	// The function being emitted.
 	private fn: Value = 0
@@ -338,6 +340,7 @@ class Emitter {
 		this.void = b.void()
 		this.unionTy = b.struct([this.i64, this.i64, this.ref])
 		this.stringTy = this.unionTy
+		this.headTy = b.struct([this.i64, this.i64])
 		this.arrayTy = this.unionTy
 		b.collected()
 		this.runtime()
@@ -856,7 +859,9 @@ class Emitter {
 					b.debugLocal(this.p.strings[c.locals[i].name], l, mem, line)
 				}
 				if (i >= np) {
-					b.store(this.zero(t), l, false)
+					if (sets[i] < 0) {
+						b.store(this.zero(t), l, false) // as it may be read before it is set
+					}
 				} else if (k == kind.FixedArray) {
 					this.put(l, { v: p, t }, t)
 				} else if (params[i + first] != mem) {
@@ -867,7 +872,8 @@ class Emitter {
 					b.store(p, l, false)
 				}
 				if (!cell && k == kind.String) {
-					this.words.set(l, this.keep(b.load(mem, l, false), b.alloca(this.stringTy, 0)))
+					const w = b.alloca(this.headTy, 0)
+					this.words.set(l, if (i >= np && sets[i] >= 0) w else this.keep(b.load(mem, l, false), w))
 					if (grown[i]) {
 						this.rooms[i] = b.alloca(this.i64, 0)
 						b.store(this.i64Const(0), this.rooms[i], false)
@@ -2280,16 +2286,15 @@ class Emitter {
 	/// set every later use follows; not a constant, which code that set does not reach may name too.
 	private housed(v: Value, t: i32): Value {
 		if (this.kindOf(t) == kind.String && !this.b.isConstant(v) && !this.words.has(v)) {
-			this.words.set(v, this.keep(v, this.slot(this.stringTy)))
+			this.words.set(v, this.keep(v, this.slot(this.headTy)))
 		}
 		return v
 	}
 
-	/// Stores at w the first two words of string s, which hold a short one's bytes, and returns w. Not its ref: once
-	/// w's address is taken, the collector does not update one there.
+	/// Stores at w the first two words of string s, which hold a short one's bytes, and returns w.
 	private keep(s: Value, w: Value): Value {
 		for (const k of 0 ... 1) {
-			this.b.store(this.b.extract(s, k as u32), this.b.field(this.stringTy, w, k as u32), false)
+			this.b.store(this.b.extract(s, k as u32), this.b.field(this.headTy, w, k as u32), false)
 		}
 		return w
 	}
@@ -2297,7 +2302,7 @@ class Emitter {
 	/// Where the bytes of string s are: after its length in place if short, else at its second word's offset into its
 	/// third, a buffer, or from 0 if null.
 	private strBytes(s: Value): Value {
-		const at = this.homes.get(s) ?? this.keep(s, this.scratch(this.stringTy))
+		const at = this.homes.get(s) ?? this.keep(s, this.scratch(this.headTy))
 		const here = this.gc(this.ir().gep(this.b.int(8), at, [this.i64Const(1)]))
 		const far = this.ir().gep(this.b.int(8), this.ir().extract(s, 2), [this.ir().extract(s, 1)])
 		return this.ir().select(this.strHead(s)[1], far, here)

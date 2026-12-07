@@ -17,27 +17,20 @@ struct A64 : tpde::a64::CompilerA64<Adaptor, A64, bober::Base, ConfigA64>,
 
 	explicit A64(Adaptor *a) : Arch(a) {}
 
-	/// As x64.cpp's, zeroing the frame above where the callee-saved registers are saved, up to the caller's stack
-	/// pointer: in x17, where CompilerA64 has the stack arguments, and puts it when it knows the frame's size.
+	/// As x64.cpp's.
 	void prologue_begin(tpde::CCAssigner *cc) {
 		Arch::prologue_begin(cc);
-		if (!this->adaptor->m->collected) {
-			return;
+		if (this->adaptor->m->collected) {
+			this->register_file.allocatable &= ~cc->get_ccinfo().callee_saved_regs;
 		}
-		this->register_file.allocatable &= ~cc->get_ccinfo().callee_saved_regs;
-		if (this->adaptor->calls && !this->adaptor->refs.empty()) {
-			this->stack.frame_used = true;
-			this->func_arg_stack_add_off = text_writer.offset();
-			this->func_arg_stack_add_reg = AsmReg::R17;
-			ASM(ADDxi, DA_GP(17), DA_SP, 0);
-			ASM(ADDxi, DA_GP(16), DA_GP(29), this->stack.frame_size);
-			tpde::Label loop = text_writer.label_create(), test = text_writer.label_create();
-			this->generate_raw_jump(Jump::jmp, test);
-			this->label_place(loop);
-			ASM(STPx_post, DA_ZR, DA_ZR, DA_GP(16), 16);
-			this->label_place(test);
-			ASM(CMPx, DA_GP(16), DA_GP(17));
-			this->generate_raw_jump(Jump::Jlo, loop);
+	}
+
+	/// Stores null at off from the frame pointer.
+	void null(u32 off) {
+		if (!ASMIF(STRxu, DA_ZR, DA_GP(29), off)) {
+			materialize_constant(off, ConfigA64::GP_BANK, 8, permanent_scratch_reg);
+			ASM(ADDx, permanent_scratch_reg, permanent_scratch_reg, DA_GP(29));
+			ASM(STRxu, DA_ZR, permanent_scratch_reg, 0);
 		}
 	}
 
