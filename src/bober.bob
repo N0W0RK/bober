@@ -2381,38 +2381,32 @@ function glueOf(p: Program, m: i32, names: string[], bodies: Bodies): u64 {
 /// The marks of what decls ds are made of: of each, or of its generic if an instance, its signature, and an instance's
 /// generic's code, as an edit of its own makes its unit anew (content); and the signatures of the decls its code names,
 /// or of their generics; of an instance, those of the decls its args name too, which lay it out; but of an interface
-/// (Program.interfaced); and likewise of each decl whose value their code took (Program.folded), with its code's, and
-/// of those it took in turn.
+/// (Program.interfaced); and likewise of each decl whose value their code took, an interface too, with its code's, and
+/// of those it took in turn (Program.taken).
 function reads(p: Program, ds: i32[], bodies: Bodies): u64[] {
 	const out: u64[] = []
 	const args: i32[] = []
 	const signed = (d: i32) => {
 		const x = p.decls[d]
-		if (p.interfaced(d)) {
-			return
-		}
 		out.push(p.decls[if (x.generic < 0) d else x.generic].sig)
 		args.append(if (x.generic < 0) [] else p.lists[x.env])
 	}
-	const made = [...ds]
-	let i = 0
-	while (i < made.length) {
-		const d = made[i]
-		i += 1
+	for (const d of p.taken(ds)) {
 		const x = p.decls[d]
 		signed(d)
 		out.push(if (x.generic >= 0) p.decls[x.generic].body else if (ds.includes(d)) 0 else x.body)
 		for (const y of if (p.decls[d].code() == null) [] else bodies.of(d)[1]) {
-			signed(y)
+			if (!p.interfaced(y)) {
+				signed(y)
+			}
 		}
-		made.append((p.folded.get(d) ?? []).filter(y => !made.includes(y)))
 	}
 	const seen = new HashMap[i32, bool]()
 	while (args.length > 0) {
 		const t = args.pop()
 		if (!seen.has(t)) {
 			seen.set(t, true)
-			if (p.kind(t) == kind.Named) {
+			if (p.kind(t) == kind.Named && !p.interfaced(p.a(t))) {
 				signed(p.a(t))
 			}
 			args.append(p.parts(t))

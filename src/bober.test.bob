@@ -1436,6 +1436,25 @@ test "at -O1 a call left out is made anew once a function is edited whose call t
 	assert apart([["inner.bob", inner("string")]]) == "inner.bob lib.bob:outer main.bob:main"
 }
 
+test "at -O1 a call left out is made anew once a class, interface or distinct type whose Type the function returns is edited" {
+	const p = "export class Q {\n\tx = 1\n}\n\nexport interface I {\n\tx: i32\n}\n\nexport type E @Distinct = i32[]\n"
+	const lib = `import { E, I, Q } from "./p"\n\nexport function q(): Type { return Q }\n
+export function i(): Type { return I }\n\nexport function e(): Type { return E }\n`
+	const main = `import { e, i, q } from "./lib"\n
+function main() {\n\tconst t = q()
+\tprint(\`\${q().fields.length} \${t.fields.length} \${q().doc} \${i().fields.length} \${e().elem}\`)\n}\n`
+	anew()
+	apart([["p.bob", p], ["lib.bob", lib], ["main.bob", main]])
+	const q = replace(p, "x = 1\n", "x = 1\n\ty = 2\n")
+	assert apart([["p.bob", q]]) == "main.bob:main p.bob p.bob:Q"
+	const doc = replace(q, "export class", "/// Q\nexport class") // which only reflection reads
+	assert apart([["p.bob", doc]]) == "main.bob:main p.bob p.bob:Q"
+	const i = replace(doc, "x: i32\n", "x: i32\n\ty: i32\n")
+	assert apart([["p.bob", i]]) == "main.bob:main p.bob"
+	assert apart([["p.bob", replace(i, "i32[]", "u8[]")]]) == "main.bob:main p.bob"
+	assert apart([]) == ""
+}
+
 test "at -O1 a closure taking a Type that sets a variable it captures is called, though what it returns is known" {
 	const main = `function both(f: (t: Type) => bool): bool { return f(i32) && f(string) }\n
 function main() {\n\tlet hit = false\n\tboth(t => {\n\t\thit = true\n\t\treturn true\n\t})\n\tprint(\`\${hit}\`)\n}\n`

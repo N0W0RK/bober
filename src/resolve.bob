@@ -1225,12 +1225,13 @@ class Copy {
 		}
 	}
 
-	/// Notes that the code copied took the value of d and names it no more (Program.folded).
+	/// Notes that the code copied took the value of d, or reflecting a Type of it its signature, and names it no more
+	/// (Program.folded).
 	private took(d: i32) {
 		const folded = this.p.folded.get(this.k)
 		if (folded == null) {
 			this.p.folded.set(this.k, [d])
-		} else {
+		} else if (!folded.includes(d)) {
 			folded.push(d)
 		}
 	}
@@ -1476,6 +1477,9 @@ class Copy {
 			this.plain(op.Global, 0, this.p.decls[d].type, d)
 			return d
 		} else if (v.t >= 0) {
+			if (this.p.kind(v.t) == kind.Named || this.p.kind(v.t) == kind.Alias) {
+				this.took(this.p.a(v.t))
+			}
 			this.known(this.ins.reflect(v.t, this.p.strings[name]))
 		} else if (v.items != null) {
 			this.known(if (this.p.strings[name] == "length" && v.names.length == 0) this.ins.int(v.items!.length)

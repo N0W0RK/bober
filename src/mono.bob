@@ -609,10 +609,10 @@ class Mono {
 	}
 
 	/// The decls apart that the code of m's decls, and of what they hold, names, but m's own, each in the order reached,
-	/// with what it holds: a module's copies; the modules of the own and copied ones named, m's uses, whose units define
-	/// the marks a copy names, though m imports none; the facts of all those and a Type of what the signatures and fields
-	/// named lower, m's facts, of each decl the marks of its own (Module.decides). Of a class, also its constructor, which
-	/// emit finds by name.
+	/// with what it holds: a module's copies; the modules of the own and copied ones named, and of the decls whose values
+	/// the code took (Program.taken), m's uses, whose units define the marks a copy names, though m imports none; the
+	/// facts of all those and a Type of what the signatures and fields named lower, m's facts, of each decl the marks of
+	/// its own (Module.decides). Of a class, also its constructor, which emit finds by name.
 	private copies(m: Module): i32[] {
 		const p = this.p
 		const out: i32[] = []
@@ -690,6 +690,13 @@ class Mono {
 						}
 					} else if (s[k] == op.ConstId) {
 						p.walkConst(v, new HashMap[i32, bool](), id => this.named(p.consts[id].type, types, i, named))
+					}
+				}
+			}
+			if (p.folded.has(d)) {
+				for (const y of p.taken(p.folded.get(d)!)) {
+					if (!m.uses.includes(p.decls[y].module)) {
+						m.uses.push(p.decls[y].module)
 					}
 				}
 			}
