@@ -1481,6 +1481,28 @@ function main() {\n\tprint(\`\${count(P, n)}\`)\n}\n`
 	assert run([["lib.bob", lib("f => f.name == \"x\"")]]) == "2\nfalse"
 }
 
+test "at -O1 a field of a class of another module initialized by none, a constant, a call, a constant and none, holds its value" {
+	const lib = (x: string) => `import { A } from "./a"\n
+export function f(): i32 { return 5 }\n\nexport class C {\n\tx: A | null${x}\n}\n`
+	const main = "import { C } from \"./lib\"\n\nfunction main() {\n\tprint(`${new C().x}`)\n}\n"
+	// the units made anew, and what the program prints
+	const run = (files: [string, string][]) => {
+		const made = apart(files)
+		assert process.run(built([]), `${home()}/out`) == 0
+		return `${made}: ${readFile(`${home()}/out`)!}`
+	}
+	anew()
+	assert run([["a.bob", "export type A = i32\n"], ["lib.bob", lib("")], ["main.bob", main]])
+		== "lib.bob lib.bob:C lib.bob:f main.bob main.bob:main: null\n"
+	// main calls C's initializer once C has one to run, which its signature tells
+	assert run([["lib.bob", lib(" = 1")]]) == "lib.bob lib.bob:C main.bob:main: 1\n"
+	assert run([["lib.bob", lib(" = f()")]]) == "lib.bob lib.bob:C: 5\n"
+	assert run([["lib.bob", lib(" = 1")]]) == "lib.bob lib.bob:C: 1\n"
+	assert run([["lib.bob", lib("")]]) == "lib.bob lib.bob:C main.bob:main: null\n"
+	// as once x's type, of another module, is no more packed with null
+	assert run([["a.bob", "export type A = i32[2]\n"]]) == "lib.bob lib.bob:C main.bob main.bob:main: null\n"
+}
+
 test "at -O1 a class that implements an interface anew makes anew only the units that use the interface" {
 	const lib = `export interface I { n(): i32 }\n\nexport function f(): i32 { return 1 }\n
 export function h(i: I): i32 { return i.n() }\n`

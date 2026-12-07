@@ -7,7 +7,7 @@ import { CompileError } from "./error"
 import { Outlined } from "./bc/decl"
 import { lower } from "./lower"
 import { mono } from "./mono"
-import { endsWith, startsWith } from "../std/algo"
+import { endsWith, indexOf, sort, startsWith } from "../std/algo"
 import { appendFile, mkdirAll } from "../std/fs"
 import { base } from "../std/fs/path"
 import { os } from "../std/os"
@@ -786,6 +786,46 @@ function main() { print(x) }
 `) == `${dir()}/spawn_let.bob:2:15: trap: spawn before main
 exit 1
 `
+}
+
+test "an initializer that is a constant is that constant, of no function, and a class of nothing to initialize has none" {
+	assert run("known", `function h(): i32 { return 4 }
+
+class P {
+	n = 1
+	s = "s"
+	f = 2.5
+	u: i32 | null = null
+	a: i32[2] = [7, 8]
+	g = h()
+	next: P | null
+}
+
+class E { next: E | null }
+
+let k = 3
+const c = "c"
+let x = h()
+
+function main() {
+	const p = new P()
+	print(\`\${p.n} \${p.s} \${p.f} \${p.u} \${p.a[1]} \${p.g} \${p.next == null} \${new E().next == null} \${k} \${c} \${x}\`)
+}
+`) == "1 s 2.5 null 8 4 true true 3 c 4\nexit 0\n"
+	if (os != "macos" && os != "windows") { // whose objects elf does not read
+		const p = lower([`${dir()}/known.bob`])
+		const m = p.module(`${dir()}/known.bob`)
+		mono(p, m, false, 64)
+		const b = new LLVM(p.modules[m].path, 0)
+		emit(p, m, b, { main: m, tests: false, tune: new Tune() })
+		b.emit(`${dir()}/known.o`, false)
+		// each function or global of the module defined, by its name in it
+		const fns = elf.read("known", readFile(`${dir()}/known.o`)!).symbols
+			.filter(s => s.section >= 0 && startsWith(s.name, `${dir()}/known.bob^`) && !endsWith(s.name, ":pos"))
+			.map(s => s.name.slice(indexOf(s.name, ":") + 1, s.name.length))
+		sort(fns)
+		assert fns == ["P.g", "P:init", "c", "h", "k", "main", "x", "x.init"]
+	}
 }
 
 test "a failed assert shows a value met again within itself as [Circular]" {

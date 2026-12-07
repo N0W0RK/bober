@@ -544,7 +544,7 @@ class Emitter {
 				this.cExport(d)
 			}
 		} else if (x.kind == decl.Var && c >= 0 && (x.mods & Static) == 0) {
-			if (code != null) {
+			if (code != null && !this.constant(d)) {
 				this.define(this.fieldInit(d), x.type, [this.ref], false, code)
 			}
 		} else if (x.kind == decl.Var) {
@@ -553,7 +553,7 @@ class Emitter {
 			} else {
 				this.varGlobal(d)
 			}
-			if (code != null && this.staticConst(d) < 0) {
+			if (code != null && !this.constant(d)) {
 				this.define(this.initOf(d), x.type, [], false, code)
 			}
 		}
@@ -588,9 +588,7 @@ class Emitter {
 		this.ir().store(this.i64Const(1), set, false) // first, as d's initializer may read d
 		this.put(q, { v: this.zero(x.type), t: this.norm(x.type) }, x.type)
 		if (x.code() != null) {
-			const g = this.initOf(d)
-			const v = this.returned(this.call(b.valueType(g), g, []), x.type)
-			this.put(q, { v: v, t: this.norm(x.type) }, x.type)
+			this.put(q, this.initial(d, x.type, []), x.type)
 		}
 		this.jump(done)
 		this.start(done)
@@ -603,9 +601,13 @@ class Emitter {
 	private fieldInit(d: i32): Value { return this.function(d, this.b.fn(this.result(this.p.decls[d].type), [this.ref])) }
 
 	/// Defines the initializer of class c, which initializes an instance in place, field by field: each set to its zero
-	/// value or by its initializer, an embedded one initialized as new does first ([Classes and interfaces]).
+	/// value or by its initializer, an embedded one initialized as new does first ([Classes and interfaces]); none if
+	/// blank.
 	private construct(c: i32) {
 		const n = this.norm(this.p.type(kind.Named, c))
+		if (this.blank(n)) {
+			return
+		}
 		const f = this.initializer(c)
 		this.fn = f
 		this.unwind = 0
@@ -618,15 +620,13 @@ class Emitter {
 			const s = slots[k]
 			const q = this.gep(self, n, k)
 			const set = this.p.decls[s.decl].code() != null
-			const g = if (set) this.fieldInit(s.decl) else 0
-			const init = () => this.returned(this.call(this.b.valueType(g), g, [self]), s.t)
 			if (s.embed) {
 				this.initialize(q, this.norm(s.t), [])
 				if (set) {
-					init()
+					this.initial(s.decl, s.t, [self])
 				}
 			} else if (set) {
-				this.write(q, { v: init(), t: this.norm(s.t) }, s.t)
+				this.write(q, this.initial(s.decl, s.t, [self]), s.t)
 			} else if (this.kindOf(s.t) == kind.FixedArray) {
 				this.ir().store(this.zero(s.t), q, false) // a constant, not held by address as write takes it
 			} else if (!this.packed(s.t)) {
@@ -688,9 +688,7 @@ class Emitter {
 		for (const d of vars) {
 			const x = p.decls[d]
 			if (this.isLet(d) == lets && x.code() != null) {
-				const init = this.initOf(d)
-				this.put(this.varPlace(d),
-					{ v: this.returned(this.call(b.valueType(init), init, []), x.type), t: this.norm(x.type) }, x.type)
+				this.put(this.varPlace(d), this.initial(d, x.type, []), x.type)
 			}
 		}
 		b.retVoid()
@@ -1007,20 +1005,13 @@ class Emitter {
 				} else {
 					this.put(this.global(d), this.pop(), t)
 				}
-			case op.False, op.True: this.push(this.bool(o == op.True), kind.Bool)
-			case op.Null: this.push(this.bool(false), kind.Null)
-			case op.Int, op.Float:
-				const v = p.ints[c.b(i)]
+			case op.Int:
 				if (c.ops[i + 1] == op.Call && this.isLang(c.a(i + 1), "mark")) {
 					this.push(this.position(), n) // a test's statement's, which is this op's
-				} else if (o == op.Float) {
-					this.push(b.constFloat(this.ll(n), fromBits[f64](v as u64)), n)
 				} else {
-					this.push(if (kind.isFloat(this.kindOf(n))) b.constFloat(this.ll(n), v as f64)
-						else b.constInt(this.ll(n), v), n)
+					this.known(c, i)
 				}
-			case op.Str: this.push(this.str(p.strings[n]), kind.String)
-			case op.Const: this.emitConst(n)
+			case op.False, op.True, op.Null, op.Float, op.Str, op.Const: this.known(c, i)
 			case op.Missing: this.push(b.constZero(this.ll(n)), n)
 			case op.Member, op.Field: this.field(this.stack.pop(), this.fieldName(o, n))
 			case op.SetMember, op.SetField:
@@ -1782,6 +1773,46 @@ class Emitter {
 		const id = c.a(0)
 		const n = this.norm(x.type)
 		return if (this.p.kind(n) == kind.FixedArray && this.isInlineConst(id)) id else -1
+	}
+
+	/// Whether var decl d's initializer is a constant: its code one op of a value held inline (isInlineConst), maybe cast,
+	/// which is written where its function would be called, and that function not defined.
+	private constant(d: i32): bool {
+		const c = this.p.decls[d].code()
+		if (c == null || c.ops.length != 2 && (c.ops.length != 3 || c.ops[1] != op.Cast)) {
+			return false
+		}
+		const o = c.ops[0]
+		return [op.False, op.True, op.Null, op.Int, op.Float, op.Str].includes(o)
+			|| o == op.Const && this.isInlineConst(c.a(0))
+	}
+
+	/// Pushes the value of op i of code c, a constant's (constant).
+	private known(c: Code, i: i32) {
+		const b = this.b
+		const n = c.a(i)
+		switch (c.ops[i]) {
+			case op.False, op.True: this.push(this.bool(c.ops[i] == op.True), kind.Bool)
+			case op.Null: this.push(this.bool(false), kind.Null)
+			case op.Int:
+				const v = this.p.ints[c.b(i)]
+				this.push(if (kind.isFloat(this.kindOf(n))) b.constFloat(this.ll(n), v as f64)
+					else b.constInt(this.ll(n), v), n)
+			case op.Float: this.push(b.constFloat(this.ll(n), fromBits[f64](this.p.ints[c.b(i)] as u64)), n)
+			case op.Str: this.push(this.str(this.p.strings[n]), kind.String)
+			default: this.emitConst(n)
+		}
+	}
+
+	/// The value, a t, of var decl d's initializer, on instance self if a field's: the constant it is (constant), else
+	/// what its function returns.
+	private initial(d: i32, t: i32, self: Value[]): V {
+		if (this.constant(d)) {
+			this.known(this.p.decls[d].code()!, 0) // which what stores it casts to t
+			return this.stack.pop()
+		}
+		const f = if (self.length == 0) this.initOf(d) else this.fieldInit(d)
+		return { v: this.returned(this.call(this.b.valueType(f), f, self), t), t: this.norm(t) }
 	}
 
 	/// Call of decl d of env: a bober function, C's, or an intrinsic of builtin/, one without code.
@@ -2869,12 +2900,21 @@ class Emitter {
 			this.onlyHere(this.copies.has(c) || this.here.has(c) && this.p.decls[c].owner >= 0)), c)
 	}
 
-	/// Runs the initializers of class n on the instance at refers to, then its constructor, if it has one, with args.
+	/// Whether the initializer of class n does nothing, each field a packed union of no initializer, whose zero is its
+	/// zero bytes, as allocated; by its signature, which each unit constructing one reads.
+	private blank(n: i32): bool {
+		return this.layout(n).every(s => !s.embed && !this.p.decls[s.decl].coded() && this.packed(s.t))
+	}
+
+	/// Runs the initializers of class n on the instance at refers to, but a blank one's, then its constructor, if it has
+	/// one, with args.
 	private initialize(at: Value, n: i32, args: V[]) {
 		const q = this.gc(at)
 		const c = this.p.a(n)
-		const g = this.initializer(c)
-		this.call(this.b.valueType(g), g, [q])
+		if (!this.blank(n)) {
+			const g = this.initializer(c)
+			this.call(this.b.valueType(g), g, [q])
+		}
 		const ctor = this.p.member(c, this.p.intern("constructor"))
 		if (ctor >= 0) {
 			const f = this.callee(ctor)
