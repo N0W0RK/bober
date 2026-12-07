@@ -234,6 +234,8 @@ export interface Backend {
 	line(n: u32, col: u32)
 	/// Lets the debugger see the slot p of the function debugged as its local name, of type t, declared at line.
 	debugLocal(name: string, p: Value, t: Type, line: u32)
+	/// Whether it keeps debug information, which a local is in a slot for.
+	debugs(): bool
 	/// Has the collector walk the frames of the module's functions: each ref they hold across a call is kept where
 	/// it finds and updates it.
 	collected()
@@ -381,6 +383,7 @@ export class Nothing implements Backend {
 	debugFunction(fn: Value, path: string, line: u32) {}
 	line(n: u32, col: u32) {}
 	debugLocal(name: string, p: Value, t: Type, line: u32) {}
+	debugs(): bool { return false }
 	collected() {}
 	marks(): bool { return false }
 	holdsRef(t: Type): bool { return false }

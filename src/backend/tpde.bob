@@ -229,6 +229,7 @@ export class Tpde implements Backend {
 	debugFunction(fn: Value, path: string, line: u32) {}
 	line(n: u32, col: u32) {}
 	debugLocal(name: string, p: Value, t: Type, line: u32) {}
+	debugs(): bool { return false }
 	collected() { TpdeSetCollected(this.m) }
 	marks(): bool { return false }
 	holdsRef(t: Type): bool { return TpdeHoldsRef(this.m, t) != 0 }

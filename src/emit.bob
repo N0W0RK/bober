@@ -288,13 +288,14 @@ class Emitter {
 	private loaded: Value[] = []
 	/// The ref to the instance of a class held by value that a constructor or initializer initializes, else 0.
 	private self: Value = 0
-	/// Where each local is, and for a Default's param, whether it was given.
+	/// Where each local is, or the value it holds if it is one (values), and for a Default's param, whether it was given.
 	private locals: Value[] = []
+	private values: bool[] = []
 	private given: Value[] = []
 	/// The place each string loaded from a local in the frame has its first two words kept in, as keep has them: its
 	/// short bytes are read there, not spilled, as only a statement sets the local, after the expression the string is in.
 	private homes = new HashMap[Value, Value]()
-	/// That place of each string local in the frame, by the local's own, which put keeps up to date.
+	/// That place of each string local: by the local's own in the frame, which put keeps up to date, or by its value.
 	private words = new HashMap[Value, Value]()
 	/// The function's free scratch slots by pool and type, and those the ops being emitted hold, each with the list it
 	/// goes back to.
@@ -806,6 +807,8 @@ class Emitter {
 		this.held = if (this.facts.phase == "learned" && !env) this.heldLocals(c, np, val, this.facts.byValue)
 			else c.locals.map(_ => false)
 		this.newAt = this.newsOf(c, np)
+		const sets = this.settled(c, np)
+		this.values = c.locals.map(_ => false)
 		for (const i of 0 ... c.locals.length - 1) {
 			const t = c.locals[i].type
 			const mem = this.mem(t)
@@ -815,6 +818,9 @@ class Emitter {
 				continue // an untyped catch's local holds nothing
 			}
 			const p = if (i < np) b.param(f, (i + first) as u32) else 0
+			// Whether the debugger sees it, in its slot, but in a release build, whose optimized code keeps few locals where
+			// one says and LLVM spends much on them.
+			const shown = c.locals[i].name != 0 && this.facts.phase == "none" && b.debugs()
 			if (i == 0 && np > 0 && params[first] == this.ref && this.inlined(t)) {
 				this.self = p // a constructor's or initializer's this
 				this.locals[i] = p
@@ -831,6 +837,14 @@ class Emitter {
 				}
 			} else if (this.fresh[i]) {
 				this.locals[i] = b.alloca(this.ref, 0)
+			} else if (sets[i] == 1 && !cells[i] && !shown && this.kindOf(t) != kind.FixedArray && !this.inlined(t)
+				&& (i >= np || params[i + first] == mem)) {
+				// Set once, before every use: the value it is set to, a param's its arg.
+				this.values[i] = true
+				if (i < np) {
+					this.locals[i] = this.housed(p, t)
+					this.readable(p, p, t)
+				}
 			} else {
 				// A T[n] holding refs is a cell too: its refs are elements, not values the collector finds in the frame.
 				const k = this.kindOf(t)
@@ -838,9 +852,7 @@ class Emitter {
 				cells[i] = cell
 				const l = if (cell) this.fixed(t) else b.alloca(mem, 0)
 				this.locals[i] = l
-				// Its debugger's record, but in a release build, whose optimized code keeps few locals where one says and LLVM
-				// spends much on them.
-				if (c.locals[i].name != 0 && !cell && this.facts.phase == "none") {
+				if (shown && !cell) {
 					b.debugLocal(this.p.strings[c.locals[i].name], l, mem, line)
 				}
 				if (i >= np) {
@@ -968,6 +980,7 @@ class Emitter {
 				const at = this.local(n)
 				const v = if (this.held[n]) this.unbox(at, this.norm(t))
 					else if (n == 0 && this.self != 0) this.self
+					else if (this.values[n]) at
 					else this.fetch(at, t)
 				const w = this.words.get(at)
 				if (w != null) {
@@ -1077,7 +1090,8 @@ class Emitter {
 				const captures: Value[] = []
 				for (const k of 0 ... list.length - 1) {
 					const l = list[k]
-					captures.push(if (copied[k]) this.fetch(this.local(l), c.locals[l].type) else this.local(l))
+					captures.push(if (this.values[l]) this.locals[l]
+						else if (copied[k]) this.fetch(this.local(l), c.locals[l].type) else this.local(l))
 				}
 				this.push(this.closure(this.callee(d).fn, captures), p.decls[d].type)
 			case op.Cast: this.push(this.cast(this.pop(), n), n)
@@ -1120,6 +1134,10 @@ class Emitter {
 	/// Stores v, of type t, at q, the place of local n, marking its card if that is a cell, and forgets its room, which
 	/// was of what it held.
 	private putLocal(n: i32, q: Value, v: V, t: i32) {
+		if (this.values[n]) {
+			this.locals[n] = this.housed(this.cast(v, t), t)
+			return
+		}
 		this.put(q, v, t)
 		if (this.cells[n]) {
 			this.written(q, this.mem(t))
@@ -2240,8 +2258,8 @@ class Emitter {
 		return access
 	}
 
-	/// States that the bytes or elements of v, a string or array param of type t stored at l, can be read, so that a
-	/// loop over them may read ahead of its exit, vectorized. Only for LLVM, which optimizes.
+	/// States that the bytes or elements of v, a string or array param of type t whose local is l, can be read, so that
+	/// a loop over them may read ahead of its exit, vectorized. Only for LLVM, which optimizes.
 	private readable(v: Value, l: Value, t: i32) {
 		const k = this.kindOf(t)
 		if (k == kind.String) {
@@ -2255,6 +2273,16 @@ class Emitter {
 			this.b.readable(() => this.elements(v),
 				() => this.ir().binary("mul", this.arrLen(v), this.sizeOf(this.elem(t))), 8)
 		}
+	}
+
+	/// v, of type t, a local's value: a string's first two words kept in a slot of its own (words), not where the
+	/// variable it was read from keeps them, which may be set again. Once, by the first local it is the value of, whose
+	/// set every later use follows; not a constant, which code that set does not reach may name too.
+	private housed(v: Value, t: i32): Value {
+		if (this.kindOf(t) == kind.String && !this.b.isConstant(v) && !this.words.has(v)) {
+			this.words.set(v, this.keep(v, this.slot(this.stringTy)))
+		}
+		return v
 	}
 
 	/// Stores at w the first two words of string s, which hold a short one's bytes, and returns w. Not its ref: once
@@ -3865,6 +3893,48 @@ class Emitter {
 				&& (sets[l] == 0 || sets[l] == 1 && at[l] < first[l] && (fresh[l] || !looped[l]))
 		}
 		return ok
+	}
+
+	/// Per local of c, of np params, how often it is set, a param once by its call, or -1 unless its first set reaches
+	/// every op naming it: an op of a block, or of a part of one an Else, Catch or Finally splits, that every later op
+	/// naming it is in, before its End; the ops naming none before it. Control flow is structured, so that is
+	/// dominance: a Br leaves a block or restarts a Loop, before the set.
+	private settled(c: Code, np: i32): i32[] {
+		const sets = c.locals.map(_ => 0)
+		const at = c.locals.map(_ => -1) // the part of a block its first set is in, by the op opening it, plus 1
+		for (const l of 0 ... np - 1) {
+			sets[l] = 1
+			at[l] = 0
+		}
+		const ended = c.ops.map(_ => false)
+		const open = [0]
+		ended.push(false)
+		const name = (x: i32, set: bool) => {
+			if (set && at[x] < 0) {
+				at[x] = open[open.length - 1]
+			}
+			if (sets[x] >= 0) {
+				sets[x] = if (at[x] < 0 || ended[at[x]]) -1 else sets[x] + (if (set) 1 else 0)
+			}
+		}
+		for (const k of 0 ... c.ops.length - 1) {
+			const o = c.ops[k]
+			if (o == op.End || op.splits[o]) {
+				ended[open.pop()] = true
+			}
+			if (op.opens[o] || op.splits[o]) {
+				open.push(k + 1)
+			}
+			const l = this.assigned(c, k)
+			if (l >= 0 || o == op.Local) {
+				name(if (l >= 0) l else c.a(k), l >= 0)
+			} else if (o == op.Closure) {
+				for (const x of c.items(c.c(k))) {
+					name(x, false)
+				}
+			}
+		}
+		return sets
 	}
 
 	/// The local op k of c sets, or -1.

@@ -633,6 +633,8 @@ export class LLVM implements Backend {
 			this.location(line, 0), this.here())
 	}
 
+	debugs(): bool { return true }
+
 	/// The place in the function being appended to, or none outside one debugged.
 	private location(line: u32, col: u32): u64 {
 		return if (this.sp == 0) 0 else LLVMDIBuilderCreateDebugLocation(this.ctx, line, col, this.sp, 0)

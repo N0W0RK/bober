@@ -267,3 +267,28 @@ test "a string pushed as a spread appends its bytes, as [...s] would" {
 	mixed.push(..."hi")
 	assert mixed.length == 3 && mixed[0] == "a" && mixed[1] == (104 as u8) && mixed[2] == (105 as u8)
 }
+
+test "a short string held by a const keeps its bytes once the variable it was read from is set again" {
+	let s = "ab"
+	const t = s
+	s = "cd"
+	assert t[0] == ("a" as u8)
+	assert t == "ab"
+	let line = "x1"
+	let seen = ""
+	for (const i of 0 ... 2) {
+		const prev = line
+		line = `y${i}`
+		seen += String.fromBytes([prev[0], prev[1]])
+	}
+	assert seen == "x1y0y1"
+	assert first("ab", false) == ("a" as u8) && first("ab", true) == ("a" as u8)
+}
+
+function first(s: string, copy: bool): u8 {
+	if (copy) {
+		const u = s
+		assert u[1] == ("b" as u8)
+	}
+	return s[0]
+}
