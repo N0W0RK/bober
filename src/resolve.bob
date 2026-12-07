@@ -91,6 +91,8 @@ export class Inst {
 	result: Known | null = null
 	/// How many Returns it may run.
 	returns = 0
+	/// Whether its code, copied, runs nothing a caller could tell, so that a call of a known result is left out.
+	inert = false
 	copied = false
 	/// The instance whose code made it and the source offset of the op there, for errors; -1 if none.
 	by = -1
@@ -846,6 +848,7 @@ class Copy {
 		})
 		this.inst.code = this.dst
 		this.inst.info = info
+		this.inst.inert = inert(this.dst)
 	}
 
 	/// Copies the ops from start up to end, but none after a jump up to the End of a block a Br goes to, as none of them
@@ -1046,11 +1049,7 @@ class Copy {
 				} else {
 					this.plain(o, a + 1, p.b(f.t), a)
 				}
-			case op.Drop: if (this.top().v != null) {
-				this.take()
-			} else {
-				this.plain(o, 1, kind.None)
-			}
+			case op.Drop: this.unused()
 			case op.Local:
 				const v = this.values[a]
 				if (v != null && v.fn < 0) {
@@ -1226,16 +1225,21 @@ class Copy {
 		}
 	}
 
-	/// The number of type t that untyped or numeral const d stands for: its initializer is a literal or such a const,
-	/// negated as many times as it says ([Numbers and constants]).
-	private untyped(d: i32, t: i32): Op throws CompileError {
-		const c = this.p.decls[d].code()!
+	/// Notes that the code copied took the value of d and names it no more (Program.folded).
+	private took(d: i32) {
 		const folded = this.p.folded.get(this.k)
 		if (folded == null) {
 			this.p.folded.set(this.k, [d])
 		} else {
 			folded.push(d)
 		}
+	}
+
+	/// The number of type t that untyped or numeral const d stands for: its initializer is a literal or such a const,
+	/// negated as many times as it says ([Numbers and constants]).
+	private untyped(d: i32, t: i32): Op throws CompileError {
+		const c = this.p.decls[d].code()!
+		this.took(d)
 		const x = if (c.ops[0] == op.Global) this.untyped(c.a(0), t) else new Op(c.ops[0], t, c.b(0))
 		if (x.op != op.Int && x.op != op.Float) {
 			throw new CompileError("mono: an untyped const that is not a literal")
@@ -1312,8 +1316,9 @@ class Copy {
 
 	/// A Call of decl d with env: of d with the env if an intrinsic, a function of builtin/ without a body, which emit
 	/// writes out by its type args; else of its instance for what its params holding a Type get, known, which so leave
-	/// the stack, and if any did, known as what the instance returns where it knows that. With via, a CallRef of closure
-	/// via.fn, d its source, of its code for those values too, with the env of its object under the args.
+	/// the stack, and if any did, known as what the instance returns where it knows that, and left out, its args unused,
+	/// where the instance runs nothing else (Inst.inert). With via, a CallRef of closure via.fn, d its source, of its
+	/// code for those values too, with the env of its object under the args.
 	private call(d: i32, env: i32, via: Known | null = null, spawning = false) throws CompileError {
 		const p = this.p
 		const c = p.decls[d].code()
@@ -1353,17 +1358,23 @@ class Copy {
 			this.plain(op.Spawn, given, p.type(kind.Func, 0, if (returnsType) kind.None else r), k)
 			return
 		}
-		if (via != null) {
+		const v = if (returnsType || fixed) this.ins.result(k) else null
+		// A closure it returns is not known as which: only one made where it is called is.
+		const left = v != null && v.fn < 0 && this.ins.insts.get(k)!.inert
+		if (left) {
+			this.took(k)
+			for (const _ of 1 ... given + (if (via != null) 1 else 0)) {
+				this.unused()
+			}
+		} else if (via != null) {
 			// Called from what may be another module.
 			p.decls[k].mods |= decl.Export
 			this.plain(op.CallRef, given + 1, if (returnsType) kind.None else r, given, k + 1)
 		} else {
 			this.plain(op.Call, given, if (returnsType) kind.None else r, k)
 		}
-		const v = if (returnsType || fixed) this.ins.result(k) else null
-		// A closure it returns is not known as which: only one made where it is called is.
 		if (v != null && v.fn < 0) {
-			if (!returnsType) {
+			if (!returnsType && !left) {
 				this.plain(op.Drop, 1, kind.None)
 			}
 			this.known(v!)
@@ -1824,6 +1835,15 @@ class Copy {
 		}
 	}
 
+	/// Pops a value no run uses: one known, the op that pushed it left out, else dropped.
+	private unused() throws CompileError {
+		if (this.top().v != null) {
+			this.take()
+		} else {
+			this.plain(op.Drop, 1, kind.None)
+		}
+	}
+
 	/// Pops a known value for a fold, leaving out the op that pushed it.
 	private take(): Known throws CompileError { return this.taken(this.stack.pop()) }
 
@@ -1843,6 +1863,21 @@ class Copy {
 			this.stack.pop()
 		}
 	}
+}
+
+/// Whether c runs nothing a caller could tell: up to its first Return, only ops that move constants and locals, none
+/// set if it captures any, as that may be one of its caller's.
+function inert(c: Code): bool {
+	for (const o of c.ops) {
+		if (o == op.Return) {
+			return true
+		}
+		const moves = o == op.Block || o == op.End || o == op.Drop || o == op.Local || o >= op.False && o <= op.Null
+		if (!moves && (o != op.SetLocal || c.captures.length > 0)) {
+			return false
+		}
+	}
+	return false
 }
 
 /// The type a constant op pushes.

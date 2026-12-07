@@ -227,7 +227,8 @@ export class Program {
 	/// decides (derived).
 	marks: [u64[][], u64] = [[], 0]
 	derived: string[] = []
-	/// Monomorphized, of each decl, the consts whose values its code took (src/resolve.bob's Copy).
+	/// Monomorphized, of each decl, the consts whose values its code took and the instances whose calls it left out
+	/// (src/resolve.bob's Copy).
 	folded = new HashMap[i32, i32[]]()
 	private kinds: kind.Kind[] = []
 	private as: i32[] = []

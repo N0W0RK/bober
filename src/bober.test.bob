@@ -1391,6 +1391,35 @@ test "at -O1 a special of a function taking a Type is made anew once the class g
 	apart([["p.bob", p("\ty = 2\n")]])
 }
 
+test "at -O1 a call left out, as what the function returns is known, is made anew once the function's body is edited" {
+	const lib = (more: string, t: string) => `export function count(t: Type): i32 { return t.fields.length${more} }\n
+export function which(): Type { return ${t} }\n`
+	const main = (t: string) => `import { count, which } from "./lib"\n\nclass P {\n\tx = 1\n}\n\nlet n = count(P)\n
+function here(): Type { return ${t} }\n
+function main() {\n\tprint(\`\${n} \${count(P)} \${which()} \${here()}\`)\n}\n`
+	anew()
+	apart([["lib.bob", lib("", "i32")], ["main.bob", main("i32")]])
+	assert apart([["lib.bob", lib(" + 1", "i32")]]) == "lib.bob main.bob main.bob:main" // main.bob's glue sets n
+	assert apart([["lib.bob", lib(" + 1", "string")]]) == "lib.bob main.bob:main"
+	assert apart([["main.bob", main("string")]]) == "main.bob main.bob:main"
+}
+
+test "at -O1 a call left out is made anew once a function is edited whose call the one it calls left out in turn" {
+	const inner = (t: string) => `export function inner(): Type { return ${t} }\n`
+	const lib = `import { inner } from "./inner"\n\nexport function outer(): Type { return inner() }\n`
+	const main = `import { outer } from "./lib"\n\nfunction main() {\n\tprint(\`\${outer()}\`)\n}\n`
+	anew()
+	apart([["inner.bob", inner("i32")], ["lib.bob", lib], ["main.bob", main]])
+	assert apart([["inner.bob", inner("string")]]) == "inner.bob lib.bob:outer main.bob:main"
+}
+
+test "at -O1 a closure taking a Type that sets a variable it captures is called, though what it returns is known" {
+	const main = `function both(f: (t: Type) => bool): bool { return f(i32) && f(string) }\n
+function main() {\n\tlet hit = false\n\tboth(t => {\n\t\thit = true\n\t\treturn true\n\t})\n\tprint(\`\${hit}\`)\n}\n`
+	anew()
+	assert process.run(built([["main.bob", main]]), `${home()}/out`) == 0 && readFile(`${home()}/out`)! == "true\n"
+}
+
 test "at -O1 a class that implements an interface anew makes anew only the units that use the interface" {
 	const lib = `export interface I { n(): i32 }\n\nexport function f(): i32 { return 1 }\n
 export function h(i: I): i32 { return i.n() }\n`

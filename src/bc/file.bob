@@ -1268,7 +1268,7 @@ class Abi {
 		return [this.h, this.uses]
 	}
 
-	/// If m is -1, the hash of decl d's code, and the decls it names, of consts the values it took too.
+	/// If m is -1, the hash of decl d's code, and the decls it names, those whose values it took too (Program.folded).
 	body(d: i32): [u64, i32[]] {
 		this.h = seed
 		this.uses = []

@@ -2211,8 +2211,9 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 /// glue, <path>^<world>^G@<version>.<maker>, which defines defs, the marks of its decls, and its anchor; and one of each
 /// function, class or the copies of a decl, <key>@<version>.<maker>; each of what it holds (content, glueOf), the marks
 /// it defines or names, and the mark of builtin/'s signatures, first of names, the marks of those and of what mono
-/// decides, whichever makes it; the maker O1 if TPDE, else O2. The glue names names, each other unit the marks of what
-/// its decls are made of (reads) and the anchor, so that it goes with the glue of another level or world.
+/// decides, whichever makes it; the maker O1 if TPDE, else O2. The glue names names, each unit the marks of what its
+/// decls are made of (reads) but those it defines, each but the glue the anchor, so that it goes with the glue of
+/// another level or world.
 function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: string[], bodies: Bodies, llvm: bool,
 	lacks: (name: string) => bool): Object[] throws CompileError {
 	const b: LLVM | Tpde = if (llvm) new LLVM(p.modules[m].path, 2) else new Tpde(p.modules[m].path)
@@ -2221,9 +2222,10 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 	const spec = symbolPath(p, m)
 	const named = new HashMap[string, [string, u64[]]]()
 	const us = emitUnits(p, m, b, o, (k, ds) => {
-		const marks = if (k == spec) defs else reads(p, m, ds, bodies)
+		const own = if (k == spec) defs else []
+		const marks = reads(p, m, ds, bodies).filter(h => !own.includes(h))
 		let v = combine(version, content(p, m, ds, bodies))
-		for (const h of marks) {
+		for (const h of [...own, ...marks]) {
 			v = combine(v, h)
 		}
 		named.set(k, [`${k}${if (k == spec) "^G" else ""}@${if (k == spec) combine(v, glueOf(p, m, names, bodies)) else v}.${by}`,
@@ -2253,8 +2255,8 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 		}
 		if (k == spec) {
 			x.sections.push(new Section(".rodata", Const))
-			x.symbols.append([...marks.map(h => marker(h)), at].map(n => new Symbol(n, Weak, x.sections.length - 1)))
-			x.symbols.append(names.map(n => new Symbol(n, Global, -1)))
+			x.symbols.append([...defs.map(h => marker(h)), at].map(n => new Symbol(n, Weak, x.sections.length - 1)))
+			x.symbols.append([...names, ...marks.map(h => marker(h))].map(n => new Symbol(n, Global, -1)))
 		} else if (named.has(k)) {
 			x.symbols.append([...marks.map(h => marker(h)), at].map(n => new Symbol(n, Global, -1)))
 		}
@@ -2322,7 +2324,8 @@ function glueOf(p: Program, m: i32, names: string[], bodies: Bodies): u64 {
 /// The marks of what decls ds of module m are made of: of each, or of its generic if an instance, its signature, and
 /// its code if of another module, as an edit of m's makes m's units anew (content); and the signatures of the decls its
 /// code names, or of their generics; of an instance, those of the decls its args name too, which lay it out; but of
-/// an interface (Program.interfaced).
+/// an interface (Program.interfaced); and likewise of each decl whose value their code took (Program.folded), and of
+/// those it took in turn.
 function reads(p: Program, m: i32, ds: i32[], bodies: Bodies): u64[] {
 	const out: u64[] = []
 	const args: i32[] = []
@@ -2334,13 +2337,18 @@ function reads(p: Program, m: i32, ds: i32[], bodies: Bodies): u64[] {
 		out.push(p.decls[if (x.generic < 0) d else x.generic].sig)
 		args.append(if (x.generic < 0) [] else p.lists[x.env])
 	}
-	for (const d of ds) {
+	const made = [...ds]
+	let i = 0
+	while (i < made.length) {
+		const d = made[i]
+		i += 1
 		signed(d)
 		const g = p.decls[if (p.decls[d].generic < 0) d else p.decls[d].generic]
 		out.push(if (g.module == m) 0 else g.body)
 		for (const y of if (p.decls[d].code() == null) [] else bodies.of(d)[1]) {
 			signed(y)
 		}
+		made.append((p.folded.get(d) ?? []).filter(y => !made.includes(y)))
 	}
 	const seen = new HashMap[i32, bool]()
 	while (args.length > 0) {
