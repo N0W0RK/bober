@@ -1,6 +1,6 @@
 import { indexOf } from "../std/algo"
 import { parseInt, quoted, split } from "../std/string"
-import { handsOnFailed, tellsNames } from "./check"
+import { handsOnFailed, loads, tellsNames } from "./check"
 import { bundle, compilerId, stdBundle, unbundle } from "./lift"
 import { lower } from "./lower"
 import { Server, kinds, modifiers } from "./lsp"
@@ -233,15 +233,15 @@ test "signature help tells what a call or new calls and the param of the argumen
 		+ "class P {\n\tconstructor(k: i32, ...ns: i32[]) {}\n}\nconst x = add(1, add(2, 3))\nconst p = new P(1, 2, 3)\n"
 		+ "const s = \"add(1, 2\"\nfunction f(a: bool) {\n\tif (a) {}\n}"
 	const s = opened(src)
-	const add = (param: i32) => `{"signatures":[{"label":"function add(a: i32, b: i32): i32",`
-		+ `"documentation":{"kind":"markdown","value":"Adds."},"parameters":[{"label":[13,19]},{"label":[21,27]}]}],`
+	const add = (param: i32) => `{"signatures":[{"label":"add(a: i32, b: i32): i32",`
+		+ `"documentation":{"kind":"markdown","value":"Adds."},"parameters":[{"label":[4,10]},{"label":[12,18]}]}],`
 		+ `"activeSignature":0,"activeParameter":${param}}`
 	assert ask(s, "textDocument/signatureHelp", 5, 14) == add(0)
 	assert ask(s, "textDocument/signatureHelp", 5, 16) == add(1)
 	assert ask(s, "textDocument/signatureHelp", 5, 24) == add(1) // the inner add's
 	assert ask(s, "textDocument/signatureHelp", 6, 22)
-		== `{"signatures":[{"label":"constructor(k: i32, ...ns: i32[])",`
-			+ `"parameters":[{"label":[12,18]},{"label":[20,32]}]}],`
+		== `{"signatures":[{"label":"new P(k: i32, ...ns: i32[])",`
+			+ `"parameters":[{"label":[6,12]},{"label":[14,26]}]}],`
 			+ `"activeSignature":0,"activeParameter":1}` // the rest's, of each argument after k
 	assert ask(s, "textDocument/signatureHelp", 7, 15) == "null" // in a string
 	assert ask(s, "textDocument/signatureHelp", 9, 5) == "null" // in an if's parens
@@ -358,6 +358,17 @@ test "completion where a type is written offers only types, also the type params
 	assert completed(decls + "const n = count as i3", 3, 21, want) == "Point Shape i32 null"
 	assert completed(decls + "const o = { a: co }", 3, 17, want) == "Point Shape i32 null if count" // a value
 	assert completed(decls + "function f(m: Ha) {}", 3, 16, ["HashMap", "hash"]) == "HashMap" // imports a type alone
+	// where the type is still missing, as the check took the hole there for one
+	assert completed(decls + "function f(p: ) {}", 3, 14, want) == "Point Shape i32 null"
+	assert completed(decls + "function g() {\n\tconst s: \n\tf()\n}", 4, 10, want) == "Point Shape i32 null"
+}
+
+test "completion and signature help read the last check, checking nothing more" {
+	const s = opened("class P { name = \"\" }\nfunction g(p: P, n: i32) {}\nfunction f(p: P) {\n\tg(p, p.\n}")
+	const checked = loads[0] + loads[1]
+	assert indexOf(ask(s, "textDocument/completion", 3, 8), "\"label\":\"name\"") >= 0
+	assert indexOf(ask(s, "textDocument/signatureHelp", 3, 8), "\"activeParameter\":1") >= 0
+	assert loads[0] + loads[1] == checked
 }
 
 test "completion offers the keywords, and snippets where a statement begins" {

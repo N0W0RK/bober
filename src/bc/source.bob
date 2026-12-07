@@ -13,6 +13,20 @@ import { Code, ConstBlob, ConstBool, ConstComposite, ConstFloat, ConstInt, Const
 	Program } from "./program"
 import { inner, param, qualified, showType } from "./show"
 
+/// The names of the params of function or method d, as signature shows them; none of another decl.
+export function paramNames(p: Program, d: i32): string[] throws CompileError {
+	const x = p.decls[d]
+	if (x.kind != decl.Function) {
+		return []
+	}
+	const sig = if (p.kind(x.spelled) == kind.Throws) p.a(x.spelled) else x.spelled
+	const names: string[] = []
+	for (const i of 0 ... p.items(p.a(sig)).length - 1) {
+		names.push(p.strings[p.names[p.b(sig)][2 * i]])
+	}
+	return names
+}
+
 /// Decl d's signature on one line: its mods, keyword, name, type params, params with their defaults, result, throws, a
 /// var's type and, if value, its value, supertypes and tags; a var's type as resolved if neither type nor value is
 /// written.
