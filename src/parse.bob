@@ -1,8 +1,8 @@
 //! Recursive descent with Pratt expressions, into a tree of constructs.
 
-import { comma, isBlank, isSpace, lf, rbrace, rbracket, rparen, semicolon, slash } from "../std/ascii"
+import { backtick, comma, isBlank, isSpace, lf, rbrace, rbracket, rparen, semicolon, slash } from "../std/ascii"
 import { indexOf, partitionPoint, startsWith } from "../std/algo"
-import { Keyword, Kind, Lexer, Loc, SyntaxError, Tok, assigns, bom } from "./lex"
+import { Keyword, Kind, Lexer, Loc, Reserved, SyntaxError, Tok, assigns, bom } from "./lex"
 import { Type } from "./type"
 
 /// A construct, entered at its keyword, operator or opening bracket, at the name of a typeParam, prop
@@ -74,8 +74,14 @@ export class Parser {
 	/// The syntax errors recovered from, if it is to recover, as for a language server: a statement, a class's or
 	/// interface's member or a top-level construct that starts its line and has one is left out, or kept if the error
 	/// only follows it, the parse going on at the next line indented less, or as much and not closing a bracket; a block
-	/// or class the file ends in is closed there.
+	/// or class the file ends in is closed there. So that what is half typed is kept, a name or type missing before a
+	/// closing token, or a member's name or an annotation's type before a newline, is a hole: an ident of no length
+	/// where it would be; a list's closing bracket missing before a newline or another closing token is taken as there;
+	/// an expression statement need not be a call; and a template's ${ not yet closed ends at a ` after the expression
+	/// in it, or after the dot of a member there, where no template can be (Lexer.lenient).
 	recovered: SyntaxError[] | null = null
+	/// How many templates' ${ are open around what is being parsed.
+	private templating = 0
 
 	constructor(
 		src: string,
@@ -186,6 +192,7 @@ export class Parser {
 	/// The token ahead, after reading the comments before it; want may be a contextual keyword it spells. It is the
 	/// lexer's, overwritten as the next token is scanned.
 	private peek(want: Kind = "ident"): Tok {
+		this.l.lenient = this.recovered != null
 		let t = this.l.peek(want)
 		while (t.kind == "comment") {
 			this.comments.push(this.l.next())
@@ -502,6 +509,9 @@ export class Parser {
 				}
 				return n
 		}
+		if (closes(t.kind)) {
+			throw fail(t, "an expression") // not a hole, which would take nothing
+		}
 		return this.simple()
 	}
 
@@ -531,7 +541,7 @@ export class Parser {
 			return n
 		}
 		if (shape != "call" && shape != "new" && shape != "await") {
-			throw fail(t, "a call, await or new before it")
+			this.tolerate(fail(t, "a call, await or new before it"))
 		}
 		return x
 	}
@@ -732,7 +742,18 @@ export class Parser {
 			case ".", "?.":
 				this.shape = if (optional) "?." else "member"
 				n.kind = "member"
-				n.parts!.push(this.expect("ident"))
+				// a keyword on the next line starts a statement there, as while the name is typed
+				const t = this.peek()
+				const k = this.l.text(t)
+				const tail = this.templating > 0 && this.src[t.loc.pos] == backtick // of a template whose ${ is open
+				if (!tail && (!this.holes(t, true) || t.kind == "ident" && !(t.nl && k instanceof Reserved))) {
+					n.parts!.push(this.expect("ident"))
+					return n
+				}
+				if (k instanceof Reserved) {
+					t.kind = k // lexed as a name, as after a dot
+				}
+				n.parts!.push(this.hole(t, "a member's name"))
 				return n
 			case "!":
 				this.shape = ""
@@ -779,6 +800,9 @@ export class Parser {
 				this.shape = "new"
 				return n
 		}
+		if (this.holes(t, false)) {
+			return this.hole(t, "an expression")
+		}
 		throw fail(t, "an expression")
 	}
 
@@ -786,10 +810,22 @@ export class Parser {
 		const n = this.next("template")
 		let k = n.t.kind
 		while (k != "templateTail") {
-			n.parts!.push(this.expr())
+			this.templating++
+			try {
+				n.parts!.push(this.expr())
+			} finally {
+				this.templating--
+			}
 			this.peek()
 			this.l.retag()
-			const part = this.next()
+			let part = this.next()
+			if (this.recovered != null && this.src[part.t.loc.pos] == backtick) {
+				// its ${ not closed, as while it is typed: the ` lexed as a template's start ends it, and what follows
+				this.tolerate(fail(part.t, "}"))
+				this.l.seek(part.t.loc.pos + 1)
+				this.end = part.t.loc.pos + 1
+				part = new Node("token", new Tok("templateTail", Loc.at(part.t.loc.pos, 1)))
+			}
 			k = part.t.kind
 			if (k != "templateMid" && k != "templateTail") {
 				throw fail(part.t, "}")
@@ -873,13 +909,13 @@ export class Parser {
 	private paren(n: Node) {
 		this.skip("(")
 		n.parts!.push(this.expr())
-		this.skip(")")
+		this.closing(")")
 	}
 
 	/// Adds to n the items up to close, separated by commas, and takes close.
 	private list[E](n: Node, close: Kind, item: () => Node throws E) throws E | SyntaxError {
 		this.items(n, close, item)
-		this.step()
+		this.closing(close)
 	}
 
 	/// Adds to n the items up to close, separated by commas, leaving close ahead.
@@ -887,10 +923,14 @@ export class Parser {
 		while (this.peek().kind != close) {
 			n.parts!.push(item())
 			if (this.peek().kind != close && !this.eat(",")) {
-				throw fail(this.peek(), ",")
+				const t = this.peek()
+				if (!this.holes(t, true)) {
+					throw fail(t, ",")
+				}
+				break
 			}
 		}
-		n.end = this.peek().loc.pos
+		n.end = this.peek().loc.pos // if missing, as where the next token is, so up to there is in it
 	}
 
 	/// A construct of kind at open, the token ahead, of a list.
@@ -936,7 +976,8 @@ export class Parser {
 	private optExpr(n: Node, kind: Kind): bool {
 		const ok = this.opt(n, kind)
 		if (ok) {
-			n.parts!.push(this.expr())
+			const t = this.peek()
+			n.parts!.push(if (kind == ":" && this.holes(t, true)) this.hole(t, "a type") else this.expr())
 		}
 		return ok
 	}
@@ -978,6 +1019,42 @@ export class Parser {
 		this.want(kind)
 		return this.next(syntax)
 	}
+
+	/// Takes the closing bracket kind, or if recovering and it is missing before t, a newline or another closing
+	/// token, takes it as there.
+	private closing(kind: Kind) {
+		const t = this.peek(kind)
+		if (t.kind == kind || !this.holes(t, true)) {
+			this.skip(kind)
+			return
+		}
+		this.tolerate(fail(t, kind))
+	}
+
+	/// Whether something missing before t, the token ahead, is a hole, if recovering: before a closing token, or a
+	/// newline too if nl.
+	private holes(t: Tok, nl: bool): bool { return this.recovered != null && (closes(t.kind) || nl && t.nl) }
+
+	/// A hole where want is missing before t (recovered).
+	private hole(t: Tok, want: string): Node {
+		this.tolerate(fail(t, want))
+		this.shape = "ident"
+		return new Node("token", new Tok("ident", Loc.at(this.end, 0)))
+	}
+
+	/// Recovers from e, where the parse goes on as if there were none, if recovering; else throws it.
+	private tolerate(e: SyntaxError) {
+		if (this.recovered == null) {
+			throw e
+		}
+		this.recovered!.push(e)
+	}
+}
+
+/// Whether a token of kind k closes what is before it: no expression nor name starts with it.
+function closes(k: Kind): bool {
+	return k == ")" || k == "]" || k == "}" || k == "," || k == ";" || k == "eof" || k == "templateMid"
+		|| k == "templateTail"
 }
 
 function isKey(k: Kind): bool { return k == "ident" || k == "string" || k == "int" || k instanceof Keyword }

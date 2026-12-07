@@ -299,9 +299,18 @@ function recovered(src: string): string {
 
 test "a parse that recovers leaves out a construct with a syntax error and goes on at the next line indented no deeper" {
 	assert recovered("function f() {\n\tconst a = b.\n\treturn 1\n}\nconst c = )\nconst d = 2\n")
-		== "(function f (params) (block (var:const a = (member:. b return)) (jump:return 1))) (var:const d = 2) | 3: expected ;, got int | 5: expected an expression, got )"
+		== "(function f (params) (block (var:const a = (member:. b )) (jump:return 1))) (var:const c = ) (var:const d = 2) | 3: expected a member's name, got return | 5: expected an expression, got ) | 5: expected ;, got )"
 	assert recovered("class P {\n\tm() {\n\t\tg(1,\n\t\t\t2 3\n\t\t)\n\t\th()\n\t}\n\tn = 'a\n\tk = 1\n")
 		== "(class P (members (method:m (params) (block (call h))) (prop:k = 1))) | 4: expected ,, got int | 8: unterminated string | 10: expected }, got eof"
+}
+
+test "a parse that recovers keeps what is half typed, with holes where a name, type or closing bracket is missing" {
+	assert recovered("function f(a: ) {\n\ta.b\n\tg(a.\n\tconst c: \n\th(a, \n}\n")
+		== "(function f (params (param:a a : )) (block (member:. a b) (call g (member:. a )) (var:const c : ) (call h a ))) | 1: expected a type, got ) | 3: expected a call, await or new before it, got ident | 4: expected a member's name, got const | 4: expected ), got const | 5: expected a type, got ident | 6: expected an expression, got } | 6: expected ), got }"
+	assert recovered("const s = `a ${b.`\nconst t = `${c}` + `${d.e`\n")
+		== "(var:const s = (template:`a ${ (member:. b ) `)) (var:const t = (binary:+ (template:`${ c }`) (template:`${ (member:. d e) `))) | 1: expected a member's name, got template | 1: expected }, got template | 2: expected }, got template"
+	// but one closed is not, as one whose ${ holds a template of more lines
+	assert recovered("const u = `${if (a) `x` else `y\n`}`\n") == "(var:const u = (template:`${ (ifExpr:if a `x` `y\n`) }`))"
 }
 
 test "a pattern holds only names, each maybe with a default, a rest or a property naming it" {
