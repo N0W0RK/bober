@@ -104,6 +104,11 @@ struct X64 : tpde::x64::CompilerX64<Adaptor, X64, bober::Base, ConfigX64>,
 		}
 	}
 
+	static constexpr AsmReg FP = AsmReg::BP;
+	/// Whether a compare is left to its branch or select: only on arm64 so far.
+	static constexpr bool COMPARES = false;
+	bool storeZero(Expr &&, u32) { return false; }
+
 	void condBr(u32 cond, u32 yes, u32 no) {
 		ValueRef c = val_ref(cond);
 		ASM(TEST8ri, c.part(0).load_to_reg(), 1);

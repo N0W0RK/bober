@@ -156,6 +156,7 @@ struct Adaptor {
 template <typename A, typename Derived, typename Config>
 struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 	using B = tpde::CompilerBase<Adaptor, Derived, Config>;
+	using typename B::AsmReg;
 	using typename B::CallArg;
 	using typename B::GenericValuePart;
 	using typename B::InstRange;
@@ -570,10 +571,39 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		}
 	}
 
-	bool compile_inst(u32 i, InstRange) {
+	/// Whether i is left for its one use, later in its block, to compute into its own instruction: a compare by the
+	/// branch or select on it, an Offset by the load or store through it, of an index if that moves one part. i then
+	/// has no value.
+	bool defer(u32 i, InstRange r) {
+		Op o = m().vals[i].op;
+		if ((o == Op::ICmp ? !Derived::COMPARES : m().vals[i].ops.n > 2)
+			|| this->analyzer.liveness_info(this->val_idx(i)).ref_count != 2) {
+			return false;
+		}
+		for (auto it = r.from; it != r.to; ++it) {
+			const Value &u = m().vals[*it];
+			std::span<u32> ops = m().ops(*it);
+			if (std::ranges::find(ops, i) != ops.end()) {
+				if (o == Op::ICmp) {
+					return u.op == Op::CondBr || u.op == Op::Select && ops[0] == i && !parts(*it)[0].fp;
+				}
+				size_t n = u.op == Op::Load ? parts(*it).size()
+					: u.op == Op::Store && ops[1] == i ? parts(ops[0]).size() : 0;
+				return !u.sub && (n == 1 || n > 1 && m().vals[i].ops.n == 1); // an index is added once, into one access
+			}
+		}
+		return false;
+	}
+	/// Whether v is a compare or address defer left to this use.
+	bool deferred(u32 v) { return !m().isConst(v) && !this->val_assignment(this->val_idx(v)); }
+
+	bool compile_inst(u32 i, InstRange r) {
 		const Value &v = m().vals[i];
 		if (m().collected && this->adaptor->calls && v.op != Op::Alloca && std::ranges::any_of(parts(i), &Part::ref)) {
 			open.push_back({i, v.block});
+		}
+		if ((v.op == Op::ICmp || v.op == Op::Offset) && defer(i, r)) {
+			return true;
 		}
 		switch (v.op) {
 		case Op::Alloca: return true;
@@ -780,6 +810,17 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		static constexpr Encode3 fns[] = {&Derived::encode_select_i32, &Derived::encode_select_i64,
 			&Derived::encode_select_f32, &Derived::encode_select_f64};
 		Part p = parts(i)[0];
+		if constexpr (Derived::COMPARES) {
+			if (deferred(ops[0])) {
+				auto jump = derived()->compare(ops[0]);
+				ValueRef a = this->val_ref(ops[1]), b = this->val_ref(ops[2]);
+				ValuePartRef pa = a.part(0), pb = b.part(0), res(this, Config::GP_BANK);
+				AsmReg ra = pa.load_to_reg(), rb = pb.load_to_reg();
+				derived()->generate_raw_select(jump, res.alloc_reg(), ra, rb, p.size == 8);
+				this->result_ref(i).part(0).set_value(std::move(res));
+				return true;
+			}
+		}
 		ValueRef c = this->val_ref(ops[0]), a = this->val_ref(ops[1]), b = this->val_ref(ops[2]);
 		Encode3 fn = fns[p.fp * 2 + (p.size == 8)];
 		return (derived()->*fn)(c.part(0), a.part(0), b.part(0), this->result_ref(i).part(0));
@@ -805,16 +846,40 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		if (v.sub && (ps.size() != 1 || ps[0].fp)) {
 			return fails("an atomic load of this type");
 		}
-		ValueRef p = this->val_ref(ops[0]);
-		ValuePartRef base = p.part(0);
-		ValueRef res = this->result_ref(i);
 		if (v.sub) {
-			return (derived()->*atomics[kind(ps[0])])(std::move(base), res.part(0));
+			ValueRef p = this->val_ref(ops[0]);
+			return (derived()->*atomics[kind(ps[0])])(p.part(0), this->result_ref(i).part(0));
 		}
-		auto reg = base.load_to_reg();
-		for (u32 k = 0; k < ps.size(); k++) {
-			(derived()->*fns[kind(ps[k])])(Expr(reg, ps[k].off), res.part(k));
+		return access(ops[0], [&](auto at) {
+			ValueRef res = this->result_ref(i);
+			for (u32 k = 0; k < ps.size(); k++) {
+				(derived()->*fns[kind(ps[k])])(at(ps[k].off), res.part(k));
+			}
+		});
+	}
+
+	/// Calls f with where the pointer p points plus an offset, as an expression: off the frame pointer for a slot of
+	/// the frame, and for an Offset deferred to this access, the Offset's base plus its index scaled plus its offset.
+	template <typename F> bool access(u32 p, F &&f) {
+		bool deferred = this->deferred(p);
+		std::span<u32> ops = deferred ? m().ops(p) : std::span<u32>(&p, 1);
+		const u64 *nums = deferred ? &m().nums[m().vals[p].imm] : nullptr;
+		ValueRef b = this->val_ref(ops[0]), x{this};
+		ValuePartRef base = b.part(0), index{this};
+		bool slot = base.has_assignment() && base.assignment().is_stack_variable();
+		AsmReg reg = slot ? Derived::FP : base.load_to_reg(), ix;
+		i64 disp = (slot ? base.assignment().variable_stack_off() : 0) + (deferred ? i64(nums[0]) : 0), scale = 0;
+		if (ops.size() == 2) {
+			x = this->val_ref(ops[1]);
+			u64 n = bits(ops[1]);
+			index = n < 64 ? x.part(0).into_extended(true, n, 64) : x.part(0);
+			ix = index.cur_reg_or_load(), scale = i64(nums[1]);
 		}
+		f([&](u32 off) {
+			Expr e(reg, disp + off);
+			e.index = ix, e.scale = scale;
+			return e;
+		});
 		return true;
 	}
 
@@ -866,20 +931,23 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		if (v.sub && (ps.size() != 1 || ps[0].fp)) {
 			return fails("an atomic store of this type");
 		}
-		ValueRef val = this->val_ref(ops[0]), p = this->val_ref(ops[1]);
-		ValuePartRef base = p.part(0);
+		ValueRef val = this->val_ref(ops[0]);
 		auto part = [&](u32 k) { // an i1 is stored as 0 or 1
 			u8 n = ps[k].bits;
 			return n % 8 ? val.part(k).into_extended(false, n, 32) : val.part(k);
 		};
 		if (v.sub) {
-			return (derived()->*atomics[kind(ps[0])])(std::move(base), part(0));
+			ValueRef p = this->val_ref(ops[1]);
+			return (derived()->*atomics[kind(ps[0])])(p.part(0), part(0));
 		}
-		auto reg = base.load_to_reg();
-		for (u32 k = 0; k < ps.size(); k++) {
-			(derived()->*fns[kind(ps[k])])(Expr(reg, ps[k].off), part(k));
-		}
-		return true;
+		return access(ops[1], [&](auto at) {
+			for (u32 k = 0; k < ps.size(); k++) {
+				ValuePartRef x = part(k);
+				if (!x.is_const() || x.const_data()[0] != 0 || !derived()->storeZero(at(ps[k].off), ps[k].size)) {
+					(derived()->*fns[kind(ps[k])])(at(ps[k].off), std::move(x));
+				}
+			}
+		});
 	}
 
 	/// The base plus each index times its scale plus the constant offset.

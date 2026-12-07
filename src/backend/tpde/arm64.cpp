@@ -88,10 +88,47 @@ struct A64 : tpde::a64::CompilerA64<Adaptor, A64, bober::Base, ConfigA64>,
 		}
 	}
 
+	static constexpr AsmReg FP = AsmReg::R29;
+	static constexpr bool COMPARES = true;
+
 	void condBr(u32 cond, u32 yes, u32 no) {
+		if (deferred(cond)) {
+			return generate_cond_branch(compare(cond), yes, no);
+		}
 		ValueRef c = val_ref(cond);
-		ASM(TSTwi, c.part(0).load_to_reg(), 1);
-		generate_cond_branch(Jump::Jne, yes, no);
+		generate_cond_branch(Jump(Jump::Tbnz, c.part(0).load_to_reg(), u8(0)), yes, no);
+	}
+
+	/// Compares the operands of the deferred compare c into the flags; the condition c is true on.
+	Jump compare(u32 c) {
+		static constexpr Jump::Kind kinds[] = {Jump::Jeq, Jump::Jne, Jump::Jhi, Jump::Jhs, Jump::Jlo, Jump::Jls,
+			Jump::Jgt, Jump::Jge, Jump::Jlt, Jump::Jle};
+		const Value &v = m().vals[c];
+		std::span<u32> ops = m().ops(c);
+		u64 n = bits(ops[0]);
+		ValueRef a = val_ref(ops[0]), b = val_ref(ops[1]);
+		ValuePartRef pa = widened(a.part(0), n, v.sub >= TpdeIntSGT), pb = widened(b.part(0), n, v.sub >= TpdeIntSGT);
+		Jump j = kinds[v.sub];
+		if (pa.is_const() && !pb.is_const()) {
+			std::swap(pa, pb), j = swap_jump(j);
+		}
+		AsmReg ra = pa.cur_reg_or_load();
+		if (!pb.is_const() || !(n > 32 ? ASMIF(CMPxi, ra, pb.const_data()[0]) : ASMIF(CMPwi, ra, pb.const_data()[0]))) {
+			AsmReg rb = pb.cur_reg_or_load();
+			n > 32 ? ASM(CMPx, ra, rb) : ASM(CMPw, ra, rb);
+		}
+		return j;
+	}
+
+	/// Stores the zero register at e, if size bytes can be stored there in one instruction.
+	bool storeZero(Expr &&e, u32 size) {
+		if (e.has_index() || e.disp < 0 || e.disp % size || e.disp / size >= 4096) {
+			return false;
+		}
+		AsmReg b = e.base_reg();
+		size == 8 ? ASM(STRxu, DA_ZR, b, e.disp) : size == 4 ? ASM(STRwu, DA_ZR, b, e.disp)
+			: size == 2 ? ASM(STRHu, DA_ZR, b, e.disp) : ASM(STRBu, DA_ZR, b, e.disp);
+		return true;
 	}
 
 	/// Starts the va_list at ap as the AAPCS64 lays it out: the stack arguments, whose address the prologue saved
