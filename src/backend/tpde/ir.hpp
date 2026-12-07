@@ -149,6 +149,8 @@ struct Module {
 	std::unordered_map<u64, u32> layouts;
 	/// The first thing that went wrong.
 	std::string error;
+	/// Whether each unit is compiled into the linker's record of it (Record), not an object file.
+	bool records = false;
 
 	std::span<u32> ops(u32 v) { return {opList.data() + vals[v].ops.at, vals[v].ops.n}; }
 	std::span<const u32> elems(const Type &t) const { return {elemList.data() + t.elems.at, t.elems.n}; }

@@ -13,7 +13,116 @@
 
 #include "ir.hpp"
 #include "tpde.h"
+#include "tpde/AssemblerElf.hpp"
 #include "tpde/CompilerBase.hpp"
+
+namespace tpde::elf {
+
+/// What was assembled as the linker reads it (src/link/keep.bob, objectOf), in the kinds of src/link/object.bob: its
+/// loaded sections, each its name, kind, alignment, size and but a Zero one's bytes; their fixups, each where, of what
+/// kind, of which symbol and its addend; its symbols, each its name, binding, section, -1 for none, value and size.
+/// Numbers are LEB128, strings their length and bytes.
+struct Record {
+	std::vector<u8> out;
+
+	void uleb(u64 v) {
+		do {
+			out.push_back(u8(v & 0x7f) | (v >> 7 ? 0x80 : 0));
+			v >>= 7;
+		} while (v);
+	}
+
+	void sleb(i64 v) {
+		for (bool more = true; more;) {
+			u8 b = v & 0x7f;
+			v >>= 7;
+			more = !(v == 0 && !(b & 0x40) || v == -1 && (b & 0x40));
+			out.push_back(b | (more ? 0x80 : 0));
+		}
+	}
+
+	void str(std::string_view s) {
+		uleb(s.size());
+		out.insert(out.end(), s.begin(), s.end());
+	}
+
+	/// The kind of fixup of a relocation of arm64 or x86-64, whose types differ; 255 for none, -1 if the linker knows
+	/// none.
+	static int kind(u32 type) {
+		switch (type) {
+		case R_AARCH64_NONE: return 255;
+		case R_AARCH64_ABS64: case R_X86_64_64: return 0;
+		case R_AARCH64_PREL32: case R_X86_64_PC32: return 1;
+		case R_AARCH64_PREL64: case R_X86_64_PC64: return 2;
+		case R_AARCH64_CALL26: case R_AARCH64_JUMP26: case R_X86_64_PLT32: return 3;
+		case R_AARCH64_ADR_PREL_PG_HI21: return 4;
+		case R_AARCH64_ADD_ABS_LO12_NC: case R_AARCH64_LDST8_ABS_LO12_NC: case R_AARCH64_LDST16_ABS_LO12_NC:
+		case R_AARCH64_LDST32_ABS_LO12_NC: case R_AARCH64_LDST64_ABS_LO12_NC: case R_AARCH64_LDST128_ABS_LO12_NC:
+			return 5;
+		case R_AARCH64_ADR_GOT_PAGE: return 6;
+		case R_AARCH64_LD64_GOT_LO12_NC: return 7;
+		case R_X86_64_GOTPCREL: case R_X86_64_GOTPCRELX: case R_X86_64_REX_GOTPCRELX: return 8;
+		default: return -1;
+		}
+	}
+
+	/// The record of what as holds, empty if a relocation is of no kind.
+	static std::vector<u8> of(AssemblerElf &as) {
+		Record r;
+		std::vector<i32> index(as.sections.size(), -1);
+		i32 n = 0;
+		for (size_t i = 0; i < as.sections.size(); i++) {
+			index[i] = as.sections[i] && (as.sections[i]->flags & SHF_ALLOC) ? n++ : -1;
+		}
+		r.uleb(n);
+		for (size_t i = 0; i < as.sections.size(); i++) {
+			if (index[i] >= 0) {
+				const DataSection &s = *as.sections[i];
+				std::string_view name = as.sec_name(SecRef(i));
+				bool zero = s.type == SHT_NOBITS;
+				r.str(name);
+				r.out.push_back(s.flags & SHF_TLS ? 6 : zero ? 3 : s.type == SHT_INIT_ARRAY ? 5 : name == ".eh_frame" ? 4
+					: s.flags & SHF_EXECINSTR ? 0 : s.flags & SHF_WRITE ? 2 : 1);
+				r.uleb(std::max<u32>(s.align, 1));
+				r.uleb(s.size());
+				r.out.insert(r.out.end(), s.data.begin(), zero ? s.data.begin() : s.data.end());
+			}
+		}
+		u32 locals = as.local_symbols.size(), all = locals + as.global_symbols.size();
+		for (size_t i = 0; i < as.sections.size(); i++) {
+			if (index[i] >= 0) {
+				auto relocs = as.get_relocs(SecRef(i));
+				r.uleb(std::ranges::count_if(relocs, [](const Relocation &x) { return kind(x.type) != 255; }));
+				for (const Relocation &x : relocs) {
+					int k = kind(x.type);
+					if (k < 0) {
+						return {};
+					} else if (k != 255) {
+						r.uleb(x.offset);
+						r.out.push_back(k);
+						r.uleb(AssemblerElf::sym_idx(x.symbol) + (AssemblerElf::sym_is_local(x.symbol) ? 0 : locals));
+						r.sleb(x.addend);
+					}
+				}
+			}
+		}
+		r.uleb(all);
+		for (u32 i = 0; i < all; i++) {
+			const Elf64_Sym &s = i < locals ? as.local_symbols[i] : as.global_symbols[i - locals];
+			u32 bind = s.st_info >> 4;
+			i32 sec = s.st_shndx == SHN_UNDEF || s.st_shndx >= SHN_LORESERVE ? -1 : index[s.st_shndx];
+			r.str((s.st_info & 15) == STT_SECTION ? "" : as.strtab.data() + s.st_name);
+			r.out.push_back(bind == STB_LOCAL || sec < 0 && s.st_shndx != SHN_UNDEF ? 0 : bind == STB_WEAK ? 2 : 1);
+			r.sleb(sec);
+			r.uleb(s.st_value);
+			r.uleb(s.st_size);
+		}
+		return std::move(r.out);
+	}
+};
+
+} // namespace tpde::elf
+
 
 namespace bober {
 
@@ -1136,7 +1245,8 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 	}
 };
 
-/// Compiles each unit of the adaptor's module with c, one compiler for all, into an object of its own.
+/// Compiles each unit of the adaptor's module with c, one compiler for all, into an object of its own, or if the module
+/// says records, the linker's record of it.
 template <typename C> bool compileUnits(C &c, std::vector<std::vector<u8>> &out) {
 	for (u32 u = 0; u < c.adaptor->held.size(); u++) {
 		if (u > 0) {
@@ -1146,9 +1256,13 @@ template <typename C> bool compileUnits(C &c, std::vector<std::vector<u8>> &out)
 		if (!c.compile()) {
 			return false;
 		}
-		out.push_back(c.assembler.build_object_file());
+		out.push_back(c.adaptor->m->records ? tpde::elf::Record::of(c.assembler) : c.assembler.build_object_file());
+		if (out.back().empty()) {
+			return c.adaptor->m->fail("a relocation the linker does not know"), false;
+		}
 	}
 	return true;
 }
 
 } // namespace bober
+

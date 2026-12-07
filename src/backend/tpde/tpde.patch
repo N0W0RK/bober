@@ -96,6 +96,18 @@ index 28a775e..2aab217 100644
  #include <vector>
  
  namespace tpde {
+diff --git a/tpde/include/tpde/AssemblerElf.hpp b/tpde/include/tpde/AssemblerElf.hpp
+index d4393aa..2d89ae1 100644
+--- a/tpde/include/tpde/AssemblerElf.hpp
++++ b/tpde/include/tpde/AssemblerElf.hpp
+@@ -18,6 +18,7 @@
+ 
+ class AssemblerElf : public Assembler {
+   friend class ElfMapper;
++  friend struct Record; // bober's, its unit as the linker's record
+ 
+ protected:
+   struct TargetInfoElf : Assembler::TargetInfo {
 diff --git a/tpde/include/tpde/CompilerBase.hpp b/tpde/include/tpde/CompilerBase.hpp
 index fe9d002..2d1b61c 100644
 --- a/tpde/include/tpde/CompilerBase.hpp
@@ -229,3 +241,19 @@ index 4373be1..ed4319e 100644
    }
  
    if (!func_ret_offs.empty()) {
+diff --git a/tpde/src/AssemblerElf.cpp b/tpde/src/AssemblerElf.cpp
+index 87fc041..cfde92e 100644
+--- a/tpde/src/AssemblerElf.cpp
++++ b/tpde/src/AssemblerElf.cpp
+@@ -130,8 +130,9 @@
+ 
+ const char *AssemblerElf::sec_name(SecRef ref) const {
+   const DataSection &sec = get_section(ref);
+-  assert(sec.name < SHSTRTAB.size());
+-  return SHSTRTAB.data() + sec.name;
++  return sec.name < SHSTRTAB.size()
++             ? SHSTRTAB.data() + sec.name
++             : shstrtab_extra.data() + (sec.name - SHSTRTAB.size());
+ }
+ 
+ SecRef AssemblerElf::create_structor_section(bool init, SecRef group) {

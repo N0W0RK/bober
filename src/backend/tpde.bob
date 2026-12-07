@@ -259,17 +259,18 @@ export class Tpde implements Backend {
 
 	verify() { checked(TpdeVerifyModule(this.m)) }
 	/// The object file's bytes, ELF's.
-	object(): string { return this.objects(1)[0] }
+	object(): string { return this.objects(1, true)[0] }
 	unit(n: u32) { TpdeUnit(this.m, n) }
 
-	/// The objects of its n units, as many as it has.
-	objects(n: u32): string[] {
+	/// The records of its n units, as many as it has, as the linker reads them (src/link/keep.bob, objectOf), or if elf
+	/// their object files.
+	objects(n: u32, elf = false): string[] {
 		const [bytes, sizes]: [u64[], u64[]] = [[], []]
 		for (const _ of 1 ... n) {
 			bytes.push(0)
 			sizes.push(0)
 		}
-		checked(TpdeEmit(this.m, bytes, sizes, n))
+		checked(TpdeEmit(this.m, bytes, sizes, n, (!elf) as i32))
 		const objects: string[] = []
 		for (const i of 0 ... n - 1) {
 			objects.push(String.fromBytes(bytes[i], sizes[i]))

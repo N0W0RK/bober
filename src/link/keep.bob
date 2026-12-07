@@ -4,8 +4,9 @@ import { bytes as random } from "../../std/crypto/random"
 import { Reader, Writer } from "../../std/encoding/binary"
 import { Arch } from "../../std/os"
 import { ParseError } from "../../std/types"
+import { CompileError } from "../error"
 import { Bytes, u } from "./bytes"
-import { Fixup, Local, Object, Section, Symbol } from "./object"
+import { Fixup, Local, Object, Section, Symbol, Zero, own } from "./object"
 
 /// What the head starts with, and the version of the encoding.
 const magic = "bober image 24"
@@ -271,6 +272,36 @@ function object(r: Reader, arch: Arch): [Object, u64[]] throws ParseError {
 		return sec
 	})
 	return [o, at]
+}
+
+/// The object of name, of arch, of a unit TPDE made, whose record (src/backend/tpde/compiler.hpp, Record) holds its
+/// sections, their fixups, then its symbols, its strings slices of it; a stack map's fixup is of a symbol of its own
+/// (own).
+export function objectOf(name: string, arch: Arch, record: string): Object throws CompileError {
+	const r = new Reader(record)
+	const str = () => r.raw(r.uleb() as i32)
+	const o = new Object(name, arch)
+	try {
+		o.sections = many(r, () => {
+			const sec = new Section(str(), r.u8())
+			sec.align = r.uleb()
+			sec.size = r.uleb()
+			sec.bytes = if (sec.kind == Zero) "" else r.raw(sec.size as i32)
+			return sec
+		})
+		for (const sec of o.sections) {
+			sec.fixups = many(r, () => new Fixup(r.uleb(), r.u8(), r.uleb() as i32, r.sleb()))
+		}
+		o.symbols = many(r, () => new Symbol(str(), r.u8(), r.sleb() as i32, r.uleb(), r.uleb()))
+	} catch (e: ParseError) {
+		throw new CompileError(`${name}: a malformed record`)
+	}
+	for (const sec of o.sections.filter(s => s.name == ".llvm_stackmaps")) {
+		for (const f of sec.fixups) {
+			f.symbol = own(o, f.symbol)
+		}
+	}
+	return o
 }
 
 /// Reads o's symbols and fixups from its record, of which read read the head, if named but the local symbols; the

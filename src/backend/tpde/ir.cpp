@@ -592,7 +592,7 @@ void TpdeUnit(TpdeModuleRef m, unsigned n) {
 	m->names.resize(std::max<size_t>(m->names.size(), n + 1));
 }
 
-const char *TpdeEmit(TpdeModuleRef m, uint8_t **objects, uint64_t *sizes, unsigned n) {
+const char *TpdeEmit(TpdeModuleRef m, uint8_t **objects, uint64_t *sizes, unsigned n, int records) {
 	if (const char *err = TpdeVerifyModule(m)) {
 		return err;
 	}
@@ -600,6 +600,7 @@ const char *TpdeEmit(TpdeModuleRef m, uint8_t **objects, uint64_t *sizes, unsign
 		m->fail(std::to_string(m->names.size()) + " units, not " + std::to_string(n));
 	}
 	std::vector<std::vector<u8>> objs;
+	m->records = records;
 	if (!m->error.empty() || !compile(*m, objs) || !m->error.empty()) {
 		m->msg = m->error.empty() ? "TPDE could not compile the module" : m->error;
 		return m->msg.c_str();

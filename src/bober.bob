@@ -56,7 +56,7 @@ import { macho, named } from "./link/macho"
 import { pe } from "./link/pe"
 import { x64 } from "./link/x64"
 import { Bytes, store, u } from "./link/bytes"
-import { stamp, stamped, storer } from "./link/keep"
+import { objectOf, stamp, stamped, storer } from "./link/keep"
 import { Linker, Stale, key } from "./link/link"
 import { Const, Global, Kept, Object, Section, Symbol, Weak } from "./link/object"
 import { SyntaxError } from "./lex"
@@ -2296,16 +2296,18 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 		if (!made) {
 			continue
 		}
-		const x = if (llvm) format.read(name, objects[i]) else elf.read(name, objects[i])
-		// Its strings copied, lest they keep all of objects[i] until it is linked.
-		for (const s of x.sections) {
-			s.group = ""
-			s.name = s.name.copy()
-			s.order = s.order.copy()
-			s.bytes = s.bytes.copy()
-		}
-		for (const s of x.symbols) {
-			s.name = s.name.copy()
+		const x = if (llvm) format.read(name, objects[i]) else objectOf(name, machine.arch, objects[i])
+		// An object file's strings copied, lest they keep all of objects[i] until it is linked.
+		if (llvm) {
+			for (const s of x.sections) {
+				s.group = ""
+				s.name = s.name.copy()
+				s.order = s.order.copy()
+				s.bytes = s.bytes.copy()
+			}
+			for (const s of x.symbols) {
+				s.name = s.name.copy()
+			}
 		}
 		if (k == spec) {
 			x.sections.push(new Section(".rodata", Const))

@@ -52,7 +52,7 @@ function run(name: string, src: string, lib: string = "", tests: bool = false): 
 				made.add(under(k))
 				return first
 			}).map(u => u[0])
-			const objects = t.objects(keys.length as u32)
+			const objects = t.objects(keys.length as u32, true)
 			for (const n of 0 ... keys.length - 1) {
 				units.push(`${dir()}/${name}${i}.${units.length}.o`)
 				writeFile(units[units.length - 1], objects[n])

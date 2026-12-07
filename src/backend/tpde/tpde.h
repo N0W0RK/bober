@@ -152,8 +152,9 @@ void TpdeSetSection(TpdeModuleRef m, TpdeValueRef g, const char *name);
 /// is a namespace of its own: another unit's functions and globals it uses are named there, so must not be local.
 void TpdeUnit(TpdeModuleRef m, unsigned n);
 const char *TpdeVerifyModule(TpdeModuleRef m);
-/// An object file for this host per unit of its n, of sizes[u] bytes at objects[u], from malloc, for the caller to free.
-const char *TpdeEmit(TpdeModuleRef m, uint8_t **objects, uint64_t *sizes, unsigned n);
+/// An object file for this host per unit of its n, or if records the linker's record of it, of sizes[u] bytes at
+/// objects[u], from malloc, for the caller to free.
+const char *TpdeEmit(TpdeModuleRef m, uint8_t **objects, uint64_t *sizes, unsigned n, int records);
 
 #ifdef __cplusplus
 }
