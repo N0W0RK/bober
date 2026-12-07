@@ -4170,6 +4170,9 @@ class Checker {
 	/// The binding of a name, or of the export of a namespace import's exports, recording a top-level one as a
 	/// reference of the declaration being checked, and a use if uses.
 	private lookup(t: Tok, uses = true, exports: HashMap[string, Binding] | null = null): Binding {
+		if (t.loc.len == 0) {
+			throw new Failed() // a hole, a syntax error already (src/parse.bob, Parser.recovered)
+		}
 		const name = this.text(t)
 		const b = if (exports == null) this.find(name) else exports.get(name)
 		if (b == null) {
@@ -5002,6 +5005,9 @@ class Checker {
 
 	private member(o: Type, n: Node, assigned = false, own = false): Type {
 		const name = n.t
+		if (name.loc.len == 0) {
+			throw new Failed() // a hole, a syntax error already (src/parse.bob, Parser.recovered)
+		}
 		const k = this.key(name)
 		if (assigned && readonlyOf(o) != null) {
 			throw this.error(name.loc, `${k} of ${show(o)} is not assignable`)
@@ -5670,6 +5676,7 @@ class Checker {
 
 	/// The type that type expression p stands for.
 	private typeExpr(p: Node, inferFixed = false): Type {
+		p.isType = true // first, as a hole (src/parse.bob, Parser.recovered) fails
 		const t = this.refine(this.typeOfExpr(p, inferFixed))
 		p.type = t
 		return t
@@ -5817,6 +5824,7 @@ class Checker {
 	/// The type that name p, or ns.name of a namespace import, stands for, and its type params, if it is a generic or an
 	/// alias that has some.
 	private named(p: Node): [Type, Type[]] {
+		p.isType = true
 		if (p.kind == "member") {
 			const m = this.expr(p, null)
 			const t = standsFor(m)
