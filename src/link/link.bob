@@ -1052,7 +1052,7 @@ export class Linker {
 			}
 		}
 		const sec = (ref: i64) => this.held((ref >> 32) as i32).object.sections[ref & 0xffffffff]
-		for (const r of runs) {
+		for (const r of runs.filter(r => r[2].some(ref => sec(ref).order != ""))) {
 			stableSort(r[2], (a: i64, b: i64) => sec(a).order < sec(b).order)
 		}
 		// Per run laid out now: its name and kind, and from and to where it is.
@@ -1163,7 +1163,7 @@ export class Linker {
 	private place(r: Region, all: i64[]): [u64, u64][] throws CompileError {
 		const sec = (ref: i64) => this.held((ref >> 32) as i32).object.sections[ref & 0xffffffff]
 		const out: [u64, u64][] = []
-		const refs = all.filter(ref => {
+		const refs = if (this.places.size == 0) all else all.filter(ref => {
 			const u = this.held((ref >> 32) as i32)
 			const at = this.places.get(`${key(u.object.name)} ${ref & 0xffffffff}`) ?? 0
 			if (at % sec(ref).align != 0 || !this.take(r, at, sec(ref).size)) {
