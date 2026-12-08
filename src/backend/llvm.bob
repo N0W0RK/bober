@@ -608,6 +608,10 @@ export class LLVM implements Backend {
 			producer.length as u64, 0, "", 0, 0, "", 0, LLVMDWARFEmissionFull as u32, 0, 0, 0, "", 0, "", 0)
 		const version = LLVMValueAsMetadata(this.constInt(this.int(32), LLVMDebugMetadataVersion() as i64))
 		LLVMAddModuleFlag(this.m, LLVMModuleFlagBehaviorWarning as u32, "Debug Info Version", 18, version)
+		// DWARF 5, of the index of names (.debug_names) lldb looks names up in, which the image linker keeps.
+		const warn = LLVMModuleFlagBehaviorWarning as u32
+		LLVMAddModuleFlag(this.m, warn, "Dwarf Version", 13, LLVMValueAsMetadata(this.constInt(this.int(32), 5)))
+		LLVMAddModuleFlag(this.m, warn, "debugger-tuning", 15, LLVMMDStringInContext2(this.ctx, "lldb", 4))
 		LLVMSetIsNewDbgInfoFormat(this.m, 1)
 	}
 

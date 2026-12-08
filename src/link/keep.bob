@@ -9,7 +9,7 @@ import { Bytes, u } from "./bytes"
 import { Fixup, Local, Object, Section, Symbol, Zero, own } from "./object"
 
 /// What the head starts with, and the version of the encoding.
-const magic = "bober image 24"
+const magic = "bober image 25"
 
 /// Where the sections of one of regions, or of a run, are: from start to top, of which holes, in order, are free; cap,
 /// which top stays below, where the next region starts.
@@ -46,8 +46,10 @@ export class State {
 	veneers: [u64, u64, u64][] = []
 	inits: [u64, u64] = [0, 0]
 	thread: [u64, u64, u64] = [0, 0, 1]
-	/// Per bound name, the run of a region its sections are laid out in.
+	/// Per bound name, the run of a region its sections are laid out in; and the indexes of names the .debug_names one
+	/// is a stack of (Linker.index), each where and how big.
 	runs: [string, Region][] = []
+	indexes: [u64, u64][] = []
 	exports: string[] = []
 	libraries: string[] = []
 }
@@ -103,6 +105,10 @@ export function write(s: State, arch: Arch): string {
 	list(w, s.runs, e => {
 		str(e[0])
 		region(e[1])
+	})
+	list(w, s.indexes, x => {
+		w.uleb(x[0])
+		w.uleb(x[1])
 	})
 	list(w, s.exports, str)
 	list(w, s.libraries, str)
@@ -231,6 +237,7 @@ export function read(file: Bytes, headers: u64, arch: Arch): State | null {
 		s.grouped = many(r, () => r.uleb() as i32)
 		s.pointed = many(r, str)
 		s.runs = many(r, () => [str(), region()])
+		s.indexes = many(r, () => [r.uleb(), r.uleb()])
 		s.exports = many(r, str)
 		s.libraries = many(r, str)
 		return s

@@ -24,6 +24,10 @@ export const Init: u8 = 5
 export const Thread: u8 = 6
 /// Bytes the file has but no loader maps, as a kept image keeps them.
 export const Kept: u8 = 7
+/// A debugger's, DWARF: bytes the file has but no loader maps, laid out by name in runs of their own (Linker.run), of
+/// which the address of a symbol is its offset in its run. Its fixups are an Image64 of an address, or an Image32 of
+/// such an offset. (8 is the linker's, of the symbol table.)
+export const Debug: u8 = 9
 /// S + A, 8 bytes.
 export const Abs64: u8 = 0
 /// S + A - P, 4 bytes, and 8.

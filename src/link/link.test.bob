@@ -10,8 +10,10 @@ import { Bytes, decimal, store } from "./bytes"
 import { addend, arm64 } from "./arm64"
 import { read, stamp, stamped, write } from "./keep"
 import { Image, Linker, Stale } from "./link"
-import { Abs64, Call, Code, Const, Data, Desc, Fixup, Global, Init, Kept, Local, Machine, Object, Page, PageOff, Rel32,
-	Section, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32, Unwind, Weak, Zero } from "./object"
+import { Abs64, Call, Code, Const, Data, Debug, Desc, Fixup, Global, Image32, Init, Kept, Local, Machine, Object, Page,
+	PageOff, Rel32, Section, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32, Unwind, Weak,
+	Zero } from "./object"
+import * as names from "./names"
 import { x64 } from "./x64"
 
 /// An object named name of one section of kind, of the bytes of words, and of symbols.
@@ -132,7 +134,7 @@ function get(image: Image, a: u64, n: i32 = 4): u64 { return image.bytes.get(a, 
 /// Where unit k's block i is, of a kept image of arm64: in its entry, after the table of units, of 12 bytes each.
 function block(image: Image, k: i32, i: i32): u64 {
 	const [at, cap, _] = read(image.bytes, 0x200, "arm64")!.units
-	return at + 12 * cap + 72 * (k as u64) + 12 * (i as u64)
+	return at + 12 * cap + 84 * (k as u64) + 12 * (i as u64)
 }
 
 test "a strong definition is taken over a weak one, and the first weak one over the others" {
@@ -506,6 +508,100 @@ test "a group whose sections a kept object has dropped is taken by an object add
 	assert again.link() throws new Stale("b has k, which no object has now")
 }
 
+/// An object named name of a function of its name and its compile unit of DWARF 5, of size bytes of v, of
+/// abbreviations of v.
+function compiled(name: string, size: i32, v: u8): Object {
+	const o = obj(name, Code, [0xd65f03c0],
+		[new Symbol(name, Global, 0), new Symbol("", Local, 1), new Symbol("", Local, 2), new Symbol("", Local, 3)])
+	const abbrev = new Section(".debug_abbrev", Debug)
+	abbrev.bytes = String.fromBytes([1, 0x11, 0, 0, 0, v])
+	const info = new Section(".debug_info", Debug)
+	const b = new u8[](size)
+	for (const i of 0 ... size - 1) {
+		b[i] = v
+	}
+	// Its head: its size, DWARF 5, a compile unit of 8-byte addresses of the abbreviations at 0, the first of code 1.
+	const n = size - 4
+	const head: u8[] = [n as u8, (n >> 8) as u8, (n >> 16) as u8, 0, 5, 0, 1, 8, 0, 0, 0, 0, 1]
+	info.bytes = String.fromBytes(head) + String.fromBytes(b).slice(head.length, size)
+	info.fixups = [new Fixup(8, Image32, 1, 0)]
+	// Its index of names, of its function's name, whose compile unit and string are at 36 and 48, as fixups set them.
+	const str = new Section(".debug_str", Debug)
+	str.bytes = `${name}\x00`
+	const index = new Section(".debug_names", Debug)
+	index.bytes = names.write([{ name: name, hash: 0, str: 0, tag: 0x2e, unit: 0, die: 12 }])
+	index.fixups = [new Fixup(36, Image32, 2, 0), new Fixup(48, Image32, 3, 0)]
+	for (const x of [abbrev, info, str, index]) {
+		x.size = x.bytes.length as u64
+		o.sections.push(x)
+	}
+	return o
+}
+
+/// Of image's compile units, the abbreviations each is of, the first byte of each "".
+function units(image: Image): string[] {
+	const abbrevs = image.debug[0][1]
+	const [info, size] = [image.debug[1][1], image.debug[1][2]]
+	const out: string[] = []
+	let at = info
+	while (at < info + size) {
+		const from = abbrevs + get(image, at + 8)
+		out.push(if (from == abbrevs) "" else image.bytes.slice(from + 5, from + 6))
+		at += get(image, at) + 4
+	}
+	return out
+}
+
+test "a kept image's compile unit replaced is of nothing, and its run compacted once it would overflow" {
+	let image = keep(kept(), [compiled("a", 0x40000, 1), compiled("b", 0x100, 9)], ["a", "b"])
+	assert image.debug.map(e => e[0]).join(" ") == ".debug_abbrev .debug_info .debug_str .debug_names"
+	assert units(image).join(",") == "\x01,\x09"
+	for (const v of 2 ... 6) {
+		const l = kept(file(image))
+		l.remove("a")
+		image = keep(l, [compiled("a", 0x40000, v as u8)])
+	}
+	assert units(image).join(",") == "\x09,,\x06" && image.debug[1][2] == 0x80100
+	assert indexed(image)[0].join(" ") == "b:9 a:6"
+}
+
+/// Per name image's index of names lists, of each unit it lists that is not dead, the name and the compile unit's first
+/// byte past its head; and how many indexes the stack has.
+function indexed(image: Image): [string[], i32] {
+	const run = (x: string) => image.debug.find(e => e[0] == x)!
+	const [info, strings] = [run(".debug_info")[1], run(".debug_str")[1]]
+	const index = run(".debug_names")
+	const out: string[] = []
+	let at = index[1]
+	while (at < index[1] + index[2]) {
+		const size = get(image, at) + 4
+		for (const e of names.read(image.bytes.slice(at, at + size), (_, x) => {
+			let end = strings + x
+			while (get(image, end, 1) != 0) {
+				end++
+			}
+			return [image.bytes.slice(strings + x, end), x]
+		}, (_, x) => x)) {
+			out.push(`${e.name}:${get(image, info + e.unit + 13, 1)}`)
+		}
+		at += size
+	}
+	return [out, read(image.bytes, 0x200, "arm64")!.indexes.length]
+}
+
+test "a kept image's index of names is a stack, each half as big as the one below, of the units not unlinked" {
+	let image = keep(kept(), [compiled("a", 0x100, 1), compiled("b", 0x100, 2)], ["a", "b"])
+	assert indexed(image)[0].join(" ") == "a:1 b:2"
+	for (const v of 3 ... 40) {
+		const l = kept(file(image))
+		l.remove("a")
+		image = keep(l, [compiled("a", 0x100, v as u8)])
+		const [all, n] = indexed(image)
+		sort(all)
+		assert all.join(" ") == `a:${v} b:2` && n <= 6
+	}
+}
+
 test "a Kept section is in no segment, and a continued image has its bytes" {
 	const first = keep(kept(), [obj("a", Code, [0xd65f03c0], []), obj("b", Kept, [7, 8], [])])
 	assert first.segments.length == 1 && first.sections.length == 1
@@ -546,8 +642,8 @@ test "a kept image's units keep their records and symbols where they are, and on
 	for (const i of 0 ... was.length - 1) {
 		changed += if (now[i] != was[i]) 1 else 0
 	}
-	// Of each table, a slot of 12 bytes, and an entry, of a name or of a unit, of 72.
-	const [slot, entry] = [12, 72]
+	// Of each table, a slot of 12 bytes, and an entry, of a name of 72 or of a unit of 84.
+	const [slot, entry] = [12, 84]
 	assert now.length == was.length && changed <= 2 * (slot + entry)
 	assert image.symtab[0] == first.symtab[0] && image.symtab[1] == first.symtab[1] + 24
 	assert image.bytes.slice(name, name + 3) == "_g\x00"

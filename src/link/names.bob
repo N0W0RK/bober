@@ -1,0 +1,219 @@
+//! The index of names of DWARF 5 (.debug_names) that lldb looks names up in, rather than in every DIE: read of an
+//! object's, of its one compile unit, or of one the linker wrote, and written of the entries of several units. A kept
+//! image has a stack of them (Linker.index).
+
+import { sort, sortBy } from "../../std/algo"
+import { HashMap } from "../../std/collections/hashmap"
+import { Reader, Writer } from "../../std/encoding/binary"
+import { max } from "../../std/math"
+import { ParseError } from "../../std/types"
+
+const compileUnit: u64 = 1
+const dieOffset: u64 = 3
+const parentOf: u64 = 4
+const udata: u64 = 0x0f
+const data1: u64 = 0x0b
+const data2: u64 = 0x05
+const data4: u64 = 0x06
+const ref4: u64 = 0x13
+const flagPresent: u64 = 0x19
+
+/// The entry of a name, of its hash and where its string is in .debug_str: the tag of its DIE, where its compile unit
+/// is in .debug_info, and where the DIE is in that. Of its parent it says nothing, as an entry's index changes as
+/// indexes merge; lldb reads the DIE's.
+export type Entry = { name: string, hash: u64, str: u64, tag: u64, unit: u64, die: u64 }
+
+/// Of a compile unit an index lists, that it is unlinked: past the 2 GiB an image stays below (Linker.unlink).
+export const dead: u64 = 1 << 31
+
+/// The entries of the index b, whose string at x in .debug_str, of the field at at, is name(at, x), with where it is
+/// in .debug_str, and whose compile unit at x in .debug_info, of the field at at, is at unit(at, x); but those of a
+/// unit that is dead. A ParseError if it is not one of DWARF 5 of 32 bits, of compile units only, whose entries say no
+/// more than their compile unit, DIE and parent, which is dropped.
+export function read(b: string, name: (at: i32, x: u64) => [string, u64] throws ParseError,
+	unit: (at: i32, x: u64) => u64): Entry[] throws ParseError {
+	const r = new Reader(b)
+	const size = r.fixed(4) + 4
+	const version = r.fixed(2)
+	r.fixed(2)
+	const [units, locals, foreign, buckets, count, abbrevs, augmentation] = [r.fixed(4), r.fixed(4), r.fixed(4),
+		r.fixed(4), r.fixed(4), r.fixed(4), r.fixed(4)]
+	if (version != 5 || size > (b.length as u64) || locals + foreign > 0) {
+		throw new ParseError("syntax", 0)
+	}
+	r.end = size as i32
+	r.raw(augmentation as i32)
+	const cus: u64[] = []
+	for (const _ of 1 ... (units as i32)) {
+		cus.push(unit(r.pos, r.fixed(4)))
+	}
+	r.raw(4 * (buckets as i32))
+	const hashes: u64[] = []
+	for (const _ of 1 ... (count as i32)) {
+		hashes.push(r.fixed(4))
+	}
+	const strs: [string, u64][] = []
+	for (const _ of 1 ... (count as i32)) {
+		const at = r.pos
+		strs.push(name(at, r.fixed(4)))
+	}
+	const offsets: u64[] = []
+	for (const _ of 1 ... (count as i32)) {
+		offsets.push(r.fixed(4))
+	}
+	// Per code, the tag and the index attributes with their forms.
+	const codes = new HashMap[u64, [u64, [u64, u64][]]]()
+	const pool = r.pos + (abbrevs as i32)
+	while (true) {
+		const code = r.uleb()
+		if (code == 0) { break }
+		const tag = r.uleb()
+		const attributes: [u64, u64][] = []
+		while (true) {
+			const a: [u64, u64] = [r.uleb(), r.uleb()]
+			if (a[0] == 0) { break }
+			attributes.push(a)
+		}
+		codes.set(code, [tag, attributes])
+	}
+	const out: Entry[] = []
+	for (const i of 0 ... (count as i32) - 1) {
+		r.pos = pool + (offsets[i] as i32)
+		while (true) {
+			const code = r.uleb()
+			const abbrev = codes.get(code)
+			if (code == 0) { break } else if (abbrev == null) {
+				throw new ParseError("syntax", r.pos)
+			}
+			let [cu, die]: [u64, u64] = [0, 0]
+			for (const [idx, form] of abbrev![1]) {
+				const n = if (form == data1) 1
+					else if (form == data2) 2
+					else if (form == data4 || form == ref4) 4
+					else 0
+				if (n == 0 && form != flagPresent && form != udata) {
+					throw new ParseError("syntax", r.pos)
+				}
+				const v = if (form == udata) r.uleb() else if (n > 0) r.fixed(n) else 0
+				if (idx == compileUnit) {
+					cu = v
+				} else if (idx == dieOffset) {
+					die = v
+				} else if (idx != parentOf) {
+					throw new ParseError("syntax", r.pos)
+				}
+			}
+			if (cu >= (cus.length as u64)) {
+				throw new ParseError("syntax", r.pos)
+			} else if ((cus[cu] & dead) == 0) {
+				const [name, str] = strs[i]
+				out.push({ name: name, hash: hashes[i], str: str, tag: abbrev![0], unit: cus[cu], die: die })
+			}
+		}
+	}
+	return out
+}
+
+/// The index of entries, each name's string the first of its entries'.
+export function write(entries: Entry[]): string {
+	// The compile units, ascending, as unlink looks one up; the names, by their buckets, a bucket per name.
+	const units: u64[] = []
+	const unit = new HashMap[u64, u64]()
+	const named = new HashMap[string, i32]()
+	const names: i32[][] = []
+	for (const i of 0 ... entries.length - 1) {
+		if (!unit.has(entries[i].unit)) {
+			unit.set(entries[i].unit, 0)
+			units.push(entries[i].unit)
+		}
+		const k = named.get(entries[i].name) ?? names.length
+		if (k == names.length) {
+			named.set(entries[i].name, k)
+			names.push([])
+		}
+		names[k].push(i)
+	}
+	sort(units)
+	for (const i of 0 ... units.length - 1) {
+		unit.set(units[i], i as u64)
+	}
+	const buckets = max(names.length, 1) as u64
+	sortBy(names, (a, b) => entries[a[0]].hash % buckets < entries[b[0]].hash % buckets)
+	// Per tag, its code.
+	const codes = new HashMap[u64, u64]()
+	const abbrevs = new Writer()
+	const code = (e: Entry) => {
+		const known = codes.get(e.tag)
+		if (known != null) {
+			return known!
+		}
+		const c = (codes.size + 1) as u64
+		codes.set(e.tag, c)
+		for (const v of [c, e.tag, compileUnit, udata, dieOffset, ref4, 0, 0]) {
+			abbrevs.uleb(v)
+		}
+		return c
+	}
+	// Where each name's entries are in the pool: each's, then a 0.
+	const at: u64[] = []
+	let end: u64 = 0
+	for (const n of names) {
+		at.push(end)
+		for (const i of n) {
+			end += uleb(code(entries[i])) + uleb(unit.get(entries[i].unit)!) + 4
+		}
+		end++
+	}
+	abbrevs.uleb(0)
+	const w = new Writer()
+	w.fixed(0, 4)
+	w.fixed(5, 2)
+	w.fixed(0, 2)
+	for (const v of [units.length as u64, 0, 0, buckets, names.length as u64, abbrevs.bytes.length as u64, 0,
+		...units]) {
+		w.fixed(v, 4)
+	}
+	let b: u64 = 0
+	for (const i of 0 ... names.length - 1) {
+		const h = entries[names[i][0]].hash % buckets
+		for (const _ of b ... h) {
+			w.fixed(if (b == h) (i + 1) as u64 else 0, 4)
+			b++
+		}
+	}
+	for (const _ of b ... buckets - 1) {
+		w.fixed(0, 4)
+	}
+	for (const field of [(e: Entry) => e.hash, (e: Entry) => e.str]) {
+		for (const n of names) {
+			w.fixed(field(entries[n[0]]), 4)
+		}
+	}
+	for (const a of at) {
+		w.fixed(a, 4)
+	}
+	w.raw(abbrevs.bytes)
+	for (const n of names) {
+		for (const i of n) {
+			const e = entries[i]
+			w.uleb(code(e))
+			w.uleb(unit.get(e.unit)!)
+			w.fixed(e.die, 4)
+		}
+		w.u8(0)
+	}
+	const length = (w.bytes.length - 4) as u64
+	return String.fromBytes([length as u8, (length >> 8) as u8, (length >> 16) as u8, (length >> 24) as u8])
+		+ w.bytes.slice(4, w.bytes.length)
+}
+
+/// The size of v as a LEB128.
+function uleb(v: u64): u64 {
+	let n: u64 = 1
+	let x = v >> 7
+	while (x != 0) {
+		n++
+		x = x >> 7
+	}
+	return n
+}

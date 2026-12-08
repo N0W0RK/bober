@@ -6,16 +6,18 @@
 import { lastIndexOf, merge, partitionPoint, sort, sortBy, stableSort, startsWith } from "../../std/algo"
 import { HashMap } from "../../std/collections/hashmap"
 import { bytes as random } from "../../std/crypto/random"
-import { Writer, get, put } from "../../std/encoding/binary"
+import { Reader, Writer, get, put } from "../../std/encoding/binary"
 import { combine, fnv } from "../../std/hash"
 import { alignUp, max, min } from "../../std/math"
 import { Arch } from "../../std/os"
+import { ParseError } from "../../std/types"
 import { CompileError, Unkept } from "../error"
-import { Bytes, relr, unrelr, zeros } from "./bytes"
+import { Bytes, relr, str, u as uint, unrelr, zeros } from "./bytes"
 import { Region, State, head, named, read, record, rest, write } from "./keep"
-import { Abs64, Call, Code, Const, Data, Desc, Fixup, Global, Image32, Image64, Init, Kept, Local, Machine, Object,
-	Page, PageOff, Rel32, Rel64, Section, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32, Unwind, Weak,
-	Zero } from "./object"
+import * as names from "./names"
+import { Abs64, Call, Code, Const, Data, Debug, Desc, Fixup, Global, Image32, Image64, Init, Kept, Local, Machine,
+	Object, Page, PageOff, Rel32, Rel64, Section, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32, Unwind,
+	Weak, Zero } from "./object"
 
 /// What a format's writer makes a file of. Its addresses are from where it is loaded, and the file has each segment's
 /// bytes at their address; a kept image's segments have room after them, which the file has as a hole.
@@ -27,8 +29,10 @@ export class Image {
 	/// Ascending, each at a multiple of page but the first, which is after the headers.
 	segments: Segment[] = []
 	page: u64
-	/// Per name, the address and size of the sections of it, for debuggers and profilers.
+	/// Per name, the address and size of the sections of it, for debuggers and profilers; and of the Debug ones, where
+	/// the file has them and how many bytes.
 	sections: [string, u64, u64][] = []
+	debug: [string, u64, u64][] = []
 	/// The names who loads the image finds, and their addresses.
 	exports: [string, u64][] = []
 	libraries: string[] = []
@@ -130,10 +134,11 @@ export class Stale {
 /// The bytes of a name's entry in a kept image, after the table of names: where its name is, and how long; its
 /// library, unit and section, each plus 1; its value, address, slot, stub and chain; and whether weak.
 const entry: u64 = 72
-/// Those of a unit's, after the table of units: of its blocks, then of its two of rebases, where each is and how big,
-/// in 12 bytes; none of a unit unlinked or frozen but the first. The size of its record has, past the 2 GiB the file
-/// stays below, whether it was supplied, and past 1 GiB, which no unit's record nears, whether it has Kept sections.
-const unitEntry: u64 = 72
+/// Those of a unit's, after the table of units: of its blocks, then of its two of rebases, then of its Debug sections
+/// (debugs), where each is and how big, in 12 bytes; none of a unit unlinked or frozen but the first. The size of its
+/// record has, past the 2 GiB the file stays below, whether it was supplied, and past 1 GiB, which no unit's record
+/// nears, whether it has Kept sections.
+const unitEntry: u64 = 84
 const supplying: u64 = 1 << 31
 const keeping: u64 = 1 << 30
 /// Of a link of a chain (Linker.links), whether its symbol defines the name, and whether it does not weakly.
@@ -150,12 +155,12 @@ const Symbols: u8 = 8
 /// The sections of each segment, by kind, in order; and of a kept image's, where the Zero ones are a segment of their
 /// own, as each before the last has room after it: addresses no file holds, for what later links add; and the Unwind
 /// ones the first, with the headers, where Mach-O's unwinder reads them one after another. An image with a full region
-/// is linked anew. Last, two regions no loader maps: of the symbol table's entries, and of the Kept sections and what a
-/// kept image keeps (save), whose room, the most, is past the file's end. A kept image's sections of a bound name are
-/// in a run of their region, of a 16th of its room, that they are laid out in as others in theirs, where its holes are
-/// zeros.
-const regions: u8[][] = [[Code], [Const, Unwind], [Data, Init, Thread, Zero], [Symbols], [Kept]]
-const keptRegions: u8[][] = [[Unwind], [Code], [Const], [Data, Init, Thread], [Zero], [Symbols], [Kept]]
+/// is linked anew. Last, two regions no loader maps: of the symbol table's entries, and of the Kept sections, what a
+/// kept image keeps (save) and the runs of the Debug sections, whose room, the most, is past the file's end. A kept
+/// image's sections of a bound name are in a run of their region, of a 16th of its room, that they are laid out in as
+/// others in theirs, where its holes are zeros.
+const regions: u8[][] = [[Code], [Const, Unwind], [Data, Init, Thread, Zero], [Symbols], [Kept, Debug]]
+const keptRegions: u8[][] = [[Unwind], [Code], [Const], [Data, Init, Thread], [Zero], [Symbols], [Kept, Debug]]
 /// Of a region's room; of the symbol table's, which has the head too, of some 7 MiB of entries and 1 of head measured;
 /// and of the Kept region's. An image's bytes stay below 2 GiB, so a mapped region's room is as much as its content,
 /// but no more than room nor less than an 8th of it, two runs: it fills, and the image is linked anew, of its rooms
@@ -168,6 +173,9 @@ const keptRoom: u64 = 1 << 30
 const rebasing = ".relr"
 /// That of its run of the unwinder's table, if its format has its tables.
 const unwinding = ".eh_frame_hdr"
+/// The abbreviations a unit unlinked is of (unlink), at the start of the .debug_abbrev run: of code 1, a compile unit
+/// of no children and no attributes.
+const unitless = "\x01\x11\x00\x00\x00\x00"
 /// Of a machine with veneers, the code has an island of them at each multiple of span from its start but the first,
 /// which no section is laid out over, so that a call too far for its symbol reaches one, on arm64 128 MiB away.
 const span: u64 = 1 << 26
@@ -226,6 +234,8 @@ class Unit {
 	from: u64 = 0
 	/// Whether it was supplied (Linker.add).
 	supplied = false
+	/// In a kept image, its block of where its Debug sections are (debugs).
+	debug: [u64, u64] = [0, 0]
 
 	constructor(o: Object, frozen = false) {
 		this.object = o
@@ -725,7 +735,15 @@ export class Linker {
 				}
 			}
 		}
-		for (const [at, size] of [...u.blocks, ...u.relr]) {
+		// Its Debug sections stay, as a run is laid out in once; its compile unit, which a debugger reads, one of
+		// nothing, and of no index of names.
+		const runs = this.state.runs
+		for (const d of this.debugs(u.debug)[0].filter(d => runs[d[0]][0] == ".debug_info")) {
+			this.bytes.put(d[1] + 8, 0, 4)
+			this.bytes.put(d[1] + 12, 1, 1) // unitless's code
+			this.unindex(d[1] - runs[d[0]][1].start)
+		}
+		for (const [at, size] of [...u.blocks, ...u.relr, u.debug]) {
 			this.free(at, size)
 		}
 		this.units[k] = new Unit(new Object("", this.machine.arch))
@@ -787,15 +805,25 @@ export class Linker {
 
 	/// Takes the groups of unit k's sections no unit before has, and its definitions over weak ones, and notes what it
 	/// names; one over a definition of the frozen unit is an error, as the fixups to it are set for good, and so is a
-	/// unit a continued image does not hold with a section it has for good.
+	/// unit a continued image does not hold with a section it has for good. Its Debug sections are dropped if it is
+	/// frozen or they are not of one unit of DWARF 5, and its .debug_names, as the linker makes the index.
 	private define(k: i32) {
 		const u = this.held(k)
 		const o = u.object
 		if (this.loaded > 0 && k >= this.loaded && o.sections.some(s => this.pinned(s))) {
 			this.errors.push(`${o.name} has sections the image has for good`)
 		}
+		const info = o.sections.find(s => s.kind == Debug && s.name == ".debug_info")
+		const debugged = !u.frozen
+			&& info != null
+			&& info.size >= 12
+			&& uint(info.bytes, 0, 4) + 4 == info.size
+			&& uint(info.bytes, 4, 3) == 0x10005 // version 5, of a compile unit
 		for (const i of 0 ... o.sections.length - 1) {
 			const sec = o.sections[i]
+			if (sec.kind == Debug && (!debugged || sec.name == ".debug_names")) {
+				u.at[i] = dropped
+			}
 			if (u.at[i] == dropped) {
 				continue // a kept object's, whose group another has
 			}
@@ -945,10 +973,11 @@ export class Linker {
 		for (const k of [...this.state.grouped, ...ks.filter(k => k >= this.loaded)]) {
 			const u = this.held(k)
 			for (const i of 0 ... u.at.length - 1) {
-				if (u.at[i] == dropped && !this.groups.has(u.object.sections[i].group)) {
+				const group = u.object.sections[i].group
+				if (u.at[i] == dropped && group != "" && !this.groups.has(group)) {
 					// A kept object's, whose bytes are gone, or an added one's, of a group no object has now, as the unit
 					// taken is unlinked.
-					this.errors.push(`${u.object.name} has ${u.object.sections[i].group}, which no object has now`)
+					this.errors.push(`${u.object.name} has ${group}, which no object has now`)
 				}
 			}
 		}
@@ -1055,6 +1084,27 @@ export class Linker {
 		for (const r of runs.filter(r => r[2].some(ref => sec(ref).order != ""))) {
 			stableSort(r[2], (a: i64, b: i64) => sec(a).order < sec(b).order)
 		}
+		const sized = (todo: i64[]) => {
+			let size: u64 = 0
+			for (const ref of todo) {
+				size += sec(ref).size
+			}
+			return size
+		}
+		// The Debug runs are compacted once a link would overflow one; over half full then, the image is linked anew.
+		const debugs: [Region, u64][] = []
+		for (const [kind, name, todo] of runs) {
+			const run = this.debugRun(name)
+			if (kind == Debug && run != null) {
+				debugs.push([run!, sized(todo)])
+			}
+		}
+		if (debugs.some(e => e[0].top + e[1] >= e[0].cap)) {
+			this.compact()
+			if (debugs.some(e => 2 * (e[0].top + e[1] - e[0].start) > e[0].cap - e[0].start)) {
+				throw new CompileError("the Debug sections are over half their room")
+			}
+		}
 		// Per run laid out now: its name and kind, and from and to where it is.
 		const laid: [string, u8, u64, u64][] = []
 		const regions = this.regions
@@ -1081,7 +1131,8 @@ export class Linker {
 					if (rk != kind) {
 						continue
 					}
-					for (const [from, to] of this.place(this.run(region, name) ?? region, todo)) {
+					const size = if (kind == Debug) this.debugRoom(sized(todo)) else room / 16
+					for (const [from, to] of this.place(this.run(region, name, kind == Debug, size) ?? region, todo)) {
 						laid.push([name, kind, from, to])
 						if (kind == Unwind) {
 							image.fresh.push([from, to])
@@ -1101,6 +1152,10 @@ export class Linker {
 						end = region.top
 					}
 				}
+			}
+			if (r == regions.length - 1) {
+				this.index(region)
+				end = region.top
 			}
 			if (fresh) {
 				const of = if (regions[r][0] == Symbols) tableRoom
@@ -1126,7 +1181,8 @@ export class Linker {
 			image.segments.push({ address: base, size: 0, zero: 0, write: false, exec: false })
 		}
 		const all = merged(laid)
-		image.sections = all.filter(e => e[1] != Kept).map(e => [e[0], e[2], e[3] - e[2]])
+		image.sections = all.filter(e => e[1] < Kept).map(e => [e[0], e[2], e[3] - e[2]])
+		image.debug = this.debugRuns().map(e => [e[0], e[1].start, e[1].top - e[1].start])
 		for (const i of 0 ... all.length - 1) {
 			const [_, kind, from, to] = all[i]
 			if (kind == Unwind && i > 0 && all[i - 1][1] == Unwind) {
@@ -1199,21 +1255,279 @@ export class Linker {
 		return out
 	}
 
-	/// The run of region r the sections of x are laid out in, made at first if x is bound in a kept image, or made is,
-	/// else null; a CompileError if it is of another region.
-	private run(r: Region, x: string, made = false): Region | null throws CompileError {
+	/// The run of region r the sections of x are laid out in, made at first, of size bytes, if x is bound in a kept
+	/// image or made is, else null; a CompileError if it is of another region. The .debug_abbrev one starts with the
+	/// abbreviations of a unit unlinked, past its size.
+	private run(r: Region, x: string, made = false, size = room / 16): Region | null throws CompileError {
 		const e = this.state.runs.find(e => e[0] == x)
 		if (e != null && (e[1].start < r.start || e[1].start >= r.cap)) {
 			throw new CompileError(`${x} is of another kind now`)
 		} else if (e != null) {
 			return e[1]
-		} else if (!this.keep || !made && !this.bounded.includes(x)) {
+		} else if (!made && (!this.keep || !this.bounded.includes(x))) {
 			return null
 		}
-		const run = new Region(alignUp(this.room(r, this.machine.page, from => from + room / 16, x), this.machine.page))
-		run.cap = run.start + room / 16
+		const end = size + (if (x == ".debug_abbrev") unitless.length as u64 else 0)
+		const run = new Region(alignUp(this.room(r, this.machine.page, from => from + end, x), this.machine.page))
+		run.cap = run.start + end
 		this.state.runs.push([x, run])
+		if (x == ".debug_abbrev") {
+			this.bytes.set(run.start, unitless)
+			run.top += unitless.length as u64
+		}
 		return run
+	}
+
+	/// The runs of the Debug sections, those of the last region, as no Kept section's name is bound.
+	private debugRuns(): [string, Region][] {
+		const last = this.state.regions[this.regions.length - 1]
+		return this.state.runs.filter(e => e[1].start >= last.start)
+	}
+
+	/// The run of the Debug sections of name x, if any.
+	private debugRun(x: string): Region | null { return this.state.runs.find(e => e[0] == x)?.[1] }
+
+	/// The room of a run of the Debug sections of size bytes: of a kept image, for its later links too.
+	private debugRoom(size: u64): u64 { return if (this.keep) max(4 * size, room / 256) else size + 1 }
+
+	/// Pushes the index of names of the units linked now, of region r, on the stack the run of .debug_names is, merged
+	/// with the one below while it is at least half as big: as a lookup reads each, of them no more than log2 of the
+	/// units, and each entry is written again that often.
+	private index(r: Region) throws CompileError {
+		const stack = this.state.indexes
+		let entries: names.Entry[] = []
+		for (const k of this.loaded ... this.units.length - 1) {
+			entries.push(...this.unitIndex(this.held(k)))
+		}
+		if (entries.length == 0) {
+			return
+		}
+		let b = names.write(entries)
+		while (stack.length > 0 && 2 * (b.length as u64) >= stack[stack.length - 1][1]) {
+			entries = [...this.indexed(stack.pop()!), ...entries]
+			b = names.write(entries)
+		}
+		const size = b.length as u64
+		const run = this.run(r, ".debug_names", true, this.debugRoom(size))!
+		const at = if (stack.length > 0) stack[stack.length - 1][0] + stack[stack.length - 1][1] else run.start
+		if (at + size > run.cap) {
+			throw new CompileError("there is no room for .debug_names")
+		}
+		this.bytes.set(at, b)
+		run.top = at + size
+		stack.push([at, size])
+	}
+
+	/// The entries of the index of names of unit u, linked now, of its compile unit where it is laid out; none if it
+	/// has no index or compile unit.
+	private unitIndex(u: Unit): names.Entry[] {
+		const sections = u.object.sections
+		const titles = sections.map(s => s.name)
+		const [x, info] = [titles.indexOf(".debug_names"), titles.indexOf(".debug_info")]
+		if (x < 0 || info < 0 || u.at[info] == dropped) {
+			return []
+		}
+		const fixups = new HashMap[u64, Fixup]()
+		for (const f of sections[x].fixups) {
+			fixups.set(f.at, f)
+		}
+		const origin = (i: i32) => this.debugRun(sections[i].name)!.start
+		try {
+			// A name's string is where the symbol of its field's fixup is; the compile unit is the one (define).
+			return names.read(sections[x].bytes, (at, _) => {
+				const f = fixups.get(at as u64)
+				const i = if (f != null) u.object.symbols[f!.symbol].section else -1
+				if (i < 0 || u.at[i] == dropped) {
+					throw new ParseError("range", at)
+				}
+				const off = u.object.symbols[f!.symbol].value + (f!.addend as u64)
+				return [str(sections[i].bytes, off as i32), u.at[i] + off - origin(i)]
+			}, (at, _) => u.at[info] - origin(info))
+		} catch (e: ParseError) {
+			this.errors.push(`${u.object.name}: its .debug_names is not one the linker reads`)
+			return []
+		}
+	}
+
+	/// The entries of the index of names at x[0] of x[1] bytes, of the stack the run of .debug_names is.
+	private indexed(x: [u64, u64]): names.Entry[] {
+		const strings = this.debugRun(".debug_str")!
+		try {
+			// Of a name's string, as the run is big, 64 bytes at a time.
+			return names.read(this.bytes.slice(x[0], x[0] + x[1]), (at, v) => {
+				let end = strings.start + v
+				while (true) {
+					const b = this.bytes.slice(end, min(end + 64, strings.top))
+					if (b.length == 0) {
+						throw new ParseError("range", at)
+					}
+					for (const i of 0 ... b.length - 1) {
+						if (b[i] == 0) {
+							return [this.bytes.slice(strings.start + v, end + (i as u64)), v]
+						}
+					}
+					end += b.length as u64
+				}
+			}, (at, v) => v)
+		} catch (e: ParseError) {
+			this.errors.push(`the index of names at ${x[0]} is broken`)
+			return []
+		}
+	}
+
+	/// Marks the compile unit at unit in .debug_info dead in the index of names that lists it.
+	private unindex(unit: u64) {
+		for (const [at, _] of this.state.indexes) {
+			// Its compile units, ascending, after a head of 36 bytes and its augmentation.
+			const list = at + 36 + this.bytes.get(at + 32, 4)
+			let [lo, hi] = [0 as u64, this.bytes.get(at + 8, 4)]
+			while (lo < hi) {
+				const mid = (lo + hi) / 2
+				if ((this.bytes.get(list + 4 * mid, 4) & ~names.dead) < unit) {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			if (lo < this.bytes.get(at + 8, 4) && this.bytes.get(list + 4 * lo, 4) == unit) {
+				this.bytes.put(list + 4 * lo, unit | names.dead, 4)
+				return
+			}
+		}
+	}
+
+	/// Of unit u, the bytes of its block of its Debug sections (debugged).
+	private debugBlock(u: Unit): string {
+		const sections = u.object.sections
+		const titles = this.state.runs.map(e => e[0])
+		// Per section, its index here plus 1, 0 if it is none of them.
+		const index = new i32[](sections.length)
+		const listed: [i32, u64, u64][] = []
+		for (const i of 0 ... sections.length - 1) {
+			if (sections[i].kind == Debug && u.at[i] != dropped) {
+				listed.push([titles.indexOf(sections[i].name), u.at[i], sections[i].size])
+				index[i] = listed.length
+			}
+		}
+		const fixups: [i32, u64, i32, i64][] = []
+		for (const i of 0 ... sections.length - 1) {
+			for (const f of if (index[i] > 0) sections[i].fixups else []) {
+				const sym = u.object.symbols[f.symbol]
+				if (f.kind == Image32 && sym.section >= 0 && index[sym.section] > 0) {
+					fixups.push([index[i] - 1, f.at, index[sym.section] - 1, f.addend + (sym.value as i64)])
+				}
+			}
+		}
+		return debugged(listed, fixups)
+	}
+
+	/// What a block of Debug sections holds (debugged): the sections, and their fixups of each other.
+	private debugs(block: [u64, u64]): [[i32, u64, u64][], [i32, u64, i32, i64][]] {
+		const sections: [i32, u64, u64][] = []
+		const fixups: [i32, u64, i32, i64][] = []
+		if (block[1] == 0) {
+			return [sections, fixups]
+		}
+		const r = new Reader(this.bytes.slice(block[0], block[0] + block[1]))
+		try {
+			for (const _ of 1 ... (r.uleb() as i32)) {
+				sections.push([r.uleb() as i32, r.uleb(), r.uleb()])
+			}
+			while (r.pos < r.end) {
+				fixups.push([r.uleb() as i32, r.uleb(), r.uleb() as i32, r.sleb()])
+			}
+		} catch (e: ParseError) {
+			this.errors.push(`a block of Debug sections at ${block[0]} is broken`)
+		}
+		return [sections, fixups]
+	}
+
+	/// Compacts the Debug runs, as the sections of the units unlinked are dead (unlink): slides those of the units
+	/// held to the start of their run, in order, sets their fixups of each other again, and writes their blocks anew,
+	/// in one; and makes the index of names one.
+	private compact() throws CompileError {
+		const runs = this.state.runs
+		const indexed: names.Entry[] = []
+		for (const x of this.state.indexes) {
+			indexed.push(...this.indexed(x))
+		}
+		// Of each compile unit, where it is in .debug_info now, by where it was.
+		const moved = new HashMap[u64, u64]()
+		const held: [i32, [i32, u64, u64][], [i32, u64, i32, i64][]][] = []
+		for (const k of 1 ... this.loaded - 1) {
+			const u = this.units[k]
+			const block: [u64, u64] = if (u != null) u.debug else [this.field(k, 72, 8), this.field(k, 80, 4)]
+			if (block[1] > 0) {
+				const [sections, fixups] = this.debugs(block)
+				held.push([k, sections, fixups])
+				this.free(block[0], block[1])
+			}
+		}
+		for (const [name, run] of this.debugRuns()) {
+			const r = runs.map(e => e[0]).indexOf(name)
+			// Of each section of the run: where it is, of which unit held and which of its.
+			const all: [u64, i32, i32][] = []
+			for (const h of 0 ... held.length - 1) {
+				for (const j of 0 ... held[h][1].length - 1) {
+					if (held[h][1][j][0] == r) {
+						all.push([held[h][1][j][1], h, j])
+					}
+				}
+			}
+			sortBy(all, (a, b) => a[0] < b[0])
+			run.top = run.start + (if (name == ".debug_abbrev") unitless.length as u64 else 0)
+			for (const [from, h, j] of all) {
+				const size = held[h][1][j][2]
+				this.bytes.set(run.top, this.bytes.slice(from, from + size))
+				held[h][1][j] = [r, run.top, size]
+				if (name == ".debug_info") {
+					moved.set(from - run.start, run.top - run.start)
+				}
+				run.top += size
+			}
+		}
+		const blocks = held.map(e => debugged(e[1], e[2]))
+		let at = this.block(this.state.regions[this.state.regions.length - 1], blocks.join(""), "Debug sections")[0]
+		for (const h of 0 ... held.length - 1) {
+			const [k, sections, fixups] = held[h]
+			for (const [here, off, there, addend] of fixups) {
+				const t = sections[there]
+				this.bytes.put(sections[here][1] + off, t[1] - runs[t[0]][1].start + (addend as u64), 4)
+			}
+			const size = blocks[h].length as u64
+			this.bytes.put(this.entryAt(k) + 72, at, 8)
+			this.bytes.put(this.entryAt(k) + 80, size, 4)
+			if (this.units[k] != null) {
+				this.units[k]!.debug = [at, size]
+			}
+			at += size
+		}
+		// The index of names, one now, of its names' strings anew, as the units' are where those of no unit were.
+		const [strings, run] = [this.debugRun(".debug_str"), this.debugRun(".debug_names")]
+		this.state.indexes = []
+		if (strings != null && run != null && indexed.length > 0) {
+			const fresh = new HashMap[string, u64]()
+			let s = ""
+			for (const e of indexed) {
+				e.unit = moved.get(e.unit)!
+				let at = fresh.get(e.name)
+				if (at == null) {
+					at = strings.top - strings.start + (s.length as u64)
+					fresh.set(e.name, at!)
+					s += e.name + "\x00"
+				}
+				e.str = at!
+			}
+			const b = names.write(indexed)
+			if (strings.top + (s.length as u64) > strings.cap || run.start + (b.length as u64) > run.cap) {
+				throw new CompileError("there is no room for .debug_names")
+			}
+			this.bytes.set(strings.top, s)
+			strings.top += s.length as u64
+			this.bytes.set(run.start, b)
+			run.top = run.start + (b.length as u64)
+			this.state.indexes = [[run.start, b.length as u64]]
+		}
 	}
 
 	/// Whether region r has islands: the code, of a machine with veneers.
@@ -1348,17 +1662,24 @@ export class Linker {
 	/// Sets the bytes each fixup of units ks is at, noting where (redone), and a pointer to an address in the image as a
 	/// rebase, one to an import as a bind, and a Desc as a desc, which the image keeps until it is set again, and a
 	/// frozen unit's record not, once set for good; reaching an import relative to the code itself is only possible
-	/// through a stub or slot. A kept image keeps a unit's rebases of words in a block of its own.
+	/// through a stub or slot. A kept image keeps a unit's rebases of words in a block of its own. A Debug section's
+	/// fixup of a symbol not linked, or of an import, sets nothing, its bytes 0 as they are.
 	private fix(image: Image, ks: i32[]) throws CompileError {
 		const word = new u8[](8) // where a fixup is set, of the 8 bytes at its address
 		for (const k of ks) {
 			const u = this.read(k)
 			const o = u.object
 			const words: u64[] = []
+			// Per section, what its address is from: of a Debug one, its run's start.
+			const origins = o.sections.map(x => {
+				const run = if (x.kind == Debug) this.debugRun(x.name) else null
+				return if (run != null) run!.start else 0
+			})
 			for (const i of 0 ... o.sections.length - 1) {
 				if (u.at[i] == dropped) {
 					continue
 				}
+				const debug = o.sections[i].kind == Debug
 				for (const f of o.sections[i].fixups) {
 					const p = u.at[i] + f.at
 					this.redone.push(p)
@@ -1368,16 +1689,19 @@ export class Linker {
 					let inside = true
 					if (g < 0) {
 						const sym = o.symbols[f.symbol]
-						if (sym.section >= 0 && u.at[sym.section] == dropped && o.sections[i].kind == Unwind) {
+						const gone = sym.section < 0 || u.at[sym.section] == dropped
+						if (gone && (debug || sym.section >= 0 && o.sections[i].kind == Unwind)) {
 							continue // the rules of a dropped function, which unwind nothing
 						}
-						if (sym.section < 0 || u.at[sym.section] == dropped) {
+						if (gone) {
 							throw new CompileError(`${place(o, i, f)} refers to a section that is not linked`)
 						}
-						s = u.at[sym.section] + sym.value
+						s = u.at[sym.section] + sym.value - origins[sym.section]
 					} else {
 						const n = this.entry(g)
-						if (slotted(f.kind)) {
+						if (debug && n.unit < 0) {
+							continue
+						} else if (slotted(f.kind)) {
 							s = n.slot
 						} else if (this.stubbed(f.kind, n) && p != n.slot) {
 							// a slot holds the import itself
@@ -1502,12 +1826,19 @@ export class Linker {
 			// Its fixups a later link sets again: of a shared name, or a pointer or Desc, which the image's lists drop with it,
 			// or through a veneer.
 			const again = (i: i32, f: Fixup) => u.at[i] != dropped
+				&& u.object.sections[i].kind != Debug
 				&& (u.object.symbols[f.symbol].binding != Local
 					|| f.kind == Abs64
 					|| f.kind == Desc
 					|| this.veneered.has(u.at[i] + f.at))
-			u.encoded = record(records, u.object, u.at, again, u.names.map(g => if (g < this.shared) g else -1),
-				u.frozen)
+			// Its Debug sections' addresses are in its block of them, which a compaction moves.
+			const at: u64[] = []
+			for (const i of 0 ... u.at.length - 1) {
+				at.push(if (u.object.sections[i].kind == Debug && u.at[i] != dropped) 0 else u.at[i])
+			}
+			u.encoded = record(records, u.object, at, again, u.names.map(g => if (g < this.shared) g else -1), u.frozen)
+			const debug = this.debugBlock(u)
+			u.debug = if (debug == "") [0, 0] else this.block(kept, debug, what)
 			u.blocks = [this.block(kept, u.encoded, what),
 				this.block(kept, u.links.slice(u.from, u.from + 24 * (leading(u.object) as u64)), what)]
 			// Not those whose address a later link may change: of a thread's copy; nor marks, named `~...`, which no debugger
@@ -1583,8 +1914,9 @@ export class Linker {
 			}
 			const flags = (if (u.supplied) supplying else 0)
 				| (if (u.object.sections.some(x => x.kind == Kept)) keeping else 0)
-			for (const i of 0 ... 5) {
-				const [from, size] = (if (i < 4) u.blocks.at(i) else u.relr.at(i - 4)) ?? [0, 0]
+			for (const i of 0 ... 6) {
+				const [from, size] = if (i == 6) u.debug
+					else (if (i < 4) u.blocks.at(i) else u.relr.at(i - 4)) ?? [0, 0]
 				const p = this.entryAt(k) + 12 * (i as u64)
 				this.bytes.put(p, from, 8)
 				this.bytes.put(p + 8, size | (if (i == 0) flags else 0), 4)
@@ -1924,13 +2256,14 @@ export class Linker {
 		const b = this.bytes
 		this.reads++
 		const blocks: [u64, u64][] = []
-		for (const i of 0 ... 5) {
+		for (const i of 0 ... 6) {
 			const at = 12 * (i as u64)
 			blocks.push([this.field(k, at, 8),
 				this.field(k, at + 8, 4) & ~(if (i == 0) supplying | keeping else 0)])
 		}
 		u.blocks = blocks.slice(0, 4).filter(x => x[0] != 0)
 		u.relr = blocks.slice(4, 6)
+		u.debug = blocks[6]
 		u.supplied = this.supplied(k)
 		if (u.blocks.length > 0) {
 			u.encoded = this.recorded(k)
@@ -2097,6 +2430,26 @@ export class Linker {
 			}
 		}
 	}
+}
+
+/// A unit's block of its Debug sections, "" if it has none: per one linked, the index of its run (State.runs), where it
+/// is and how big; then per Image32 fixup of one of a symbol of another, which a compaction sets again, the index here
+/// of its section, its offset there, that of the other, and its addend from the other's start.
+function debugged(sections: [i32, u64, u64][], fixups: [i32, u64, i32, i64][]): string {
+	const w = new Writer()
+	w.uleb(sections.length as u64)
+	for (const [run, at, size] of sections) {
+		w.uleb(run as u64)
+		w.uleb(at)
+		w.uleb(size)
+	}
+	for (const [here, at, there, addend] of fixups) {
+		w.uleb(here as u64)
+		w.uleb(at)
+		w.uleb(there as u64)
+		w.sleb(addend)
+	}
+	return if (sections.length == 0) "" else w.bytes
 }
 
 /// The entries, a name and kind, and from and to where, but the empty ones, by address, those of a name and kind next

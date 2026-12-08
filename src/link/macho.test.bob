@@ -7,7 +7,8 @@ import { arm64 } from "./arm64"
 import { Bytes, big, le, mapped, pad, sha256, u, zeros } from "./bytes"
 import { Linker } from "./link"
 import { macho } from "./macho"
-import { Call, Code, Data, Desc, Fixup, Global, Local, Object, Section, Symbol, Thread, Unwind, Weak } from "./object"
+import { Call, Code, Data, Debug, Desc, Fixup, Global, Image32, Image64, Local, Object, Section, Symbol, Thread, Unwind,
+	Weak } from "./object"
 
 /// A section named name of kind, of bytes.
 function section(name: string, kind: u8, bytes = zeros(8)): Section {
@@ -81,12 +82,15 @@ test "a kept dylib is continued, and where an object's Unwind section was is a C
 	assert u(head, header + 40, 8) == 48 && d.slice(frames, frames + 48) == cie + le(12, 4) + zeros(12) + cie
 }
 
+/// A section's header: its name and its segment's, address, size, offset in the file, alignment, relocations and how
+/// many, and flags.
+function header(name: string, seg: string, at: u64, size: u64, offset: u64, align: u64, relocs: u64, n: u64,
+	flags: u64): string {
+	return pad(name, 16) + pad(seg, 16) + le(at, 8) + le(size, 8) + le(offset, 4) + le(align, 4) + le(relocs, 4)
+		+ le(n, 4) + le(flags, 4) + zeros(12)
+}
+
 test "arm64's compact unwind of a frame record is made an FDE of its rules, and a leaf's none" {
-	// A section's header: its name and its segment's, address, size, offset in the file, alignment, relocations and
-	// how many, and flags.
-	const header = (name: string, seg: string, at: u64, size: u64, offset: u64, align: u64, relocs: u64, n: u64,
-		flags: u64) => pad(name, 16) + pad(seg, 16) + le(at, 8) + le(size, 8) + le(offset, 4) + le(align, 4)
-		+ le(relocs, 4) + le(n, 4) + le(flags, 4) + zeros(12)
 	// Two functions of 8 bytes, the first of a frame record that saves x19, x20, d8 and d9, the second a leaf; each
 	// entry's address an UNSIGNED of section 1's.
 	const entry = (at: u64, encoding: u64) => le(at, 8) + le(8, 4) + le(encoding, 4) + zeros(16)
@@ -105,6 +109,99 @@ test "arm64's compact unwind of a frame record is made an FDE of its rules, and 
 		&& s.bytes.slice(24 + 16, 24 + 24) == le(8, 8)
 		&& s.bytes.slice(24 + 25, s.bytes.length) == rules + zeros(2)
 		&& s.bytes.length == 24 + 48
+}
+
+test "an object's __DWARF,__debug_* sections are Debug ones, of an address and an offset in another, as ELF's" {
+	// An UNSIGNED of 2^n bytes of section k, at 0.
+	const unsigned = (k: u64, n: u64) => zeros(4) + le(k | n << 25, 4)
+	// An arm64 object of a segment of sections at 0: of code, strings, their offsets, addresses of the relocations
+	// addr, a compile unit of those info, and an index lldb's own; each section's name, segment's, bytes and relocations.
+	const read = (addr: string, info: string) => {
+		const sections: [string, string, string, string][] = [
+			["__text", "__TEXT", zeros(8), ""],
+			["__debug_str", "__DWARF", "ab\x00c\x00", ""],
+			["__debug_str_offs", "__DWARF", le(3, 4), unsigned(2, 2)],
+			["__debug_addr", "__DWARF", le(4, 8), addr],
+			["__debug_info", "__DWARF", zeros(12), info],
+			["__apple_names", "__DWARF", "x", ""]
+		]
+		const size = 72 + 80 * sections.length
+		let [headers, data] = ["", ""]
+		for (const [name, seg, bytes, relocs] of sections) {
+			const at = (32 + size + data.length) as u64
+			headers += header(name, seg, 0, bytes.length as u64, at, 0, at + (bytes.length as u64),
+				(relocs.length / 8) as u64, if (seg == "__DWARF") 0x02000000 else 0x80000400)
+			data += bytes + relocs
+		}
+		return macho.read("a.o", le(0xfeedfacf, 4) + le(0x0100000c, 4) + zeros(4) + le(1, 4) + le(1, 4)
+			+ le(size as u64, 4) + zeros(8) + le(0x19, 4) + le(size as u64, 4) + zeros(56)
+			+ le(sections.length as u64, 4) + zeros(4) + headers + data)
+	}
+	// Its offset of the abbreviations, at 8, of those of strings.
+	const abbreviations = le(8, 4) + le(2 | 2 << 25, 4)
+	const o = read(unsigned(1, 3), abbreviations)
+	assert o.sections.map(s => s.name).join(" ") == "__text .debug_str .debug_str_offsets .debug_addr .debug_info"
+	assert o.sections.slice(1, 5).every(s => s.kind == Debug && s.size > 0)
+	const [offs, addr] = [o.sections[2].fixups[0], o.sections[3].fixups[0]]
+	assert offs.kind == Image32 && o.symbols[offs.symbol].section == 1 && offs.addend == 3
+	assert addr.kind == Image64 && o.symbols[addr.symbol].section == 0 && addr.addend == 4
+	// One of 4 bytes of an address, which ELF's have not, empties them, as does none of the abbreviations' offset.
+	assert read(unsigned(1, 2), abbreviations).sections.slice(1, 5).every(s => s.size == 0 && s.fixups.length == 0)
+	assert read(unsigned(1, 3), "").sections.slice(1, 5).every(s => s.size == 0 && s.fixups.length == 0)
+}
+
+test "an x86-64 FDE's code is found among sections of __DWARF, each at 0" {
+	// Code of 16 bytes, two Debug sections at 0, and at 16 a CIE then an FDE of the code at 12, 8 bytes relative to
+	// where they are, 16 + 24, -28; each section's name, segment's, address and bytes.
+	const sections: [string, string, u64, string][] = [["__text", "__TEXT", 0, zeros(16)],
+		["__debug_str", "__DWARF", 0, "a\x00"], ["__debug_abbrev", "__DWARF", 0, "\x00"],
+		["__eh_frame", "__TEXT", 16, le(12, 4) + zeros(12) + le(21, 4) + le(20, 4) + le(0xffffffffffffffe4, 8) + le(4, 8) + "\x00"]]
+	const size = 72 + 80 * sections.length
+	let [headers, data] = ["", ""]
+	for (const [name, seg, at, bytes] of sections) {
+		headers += header(name, seg, at, bytes.length as u64, (32 + size + data.length) as u64, 0, 0, 0,
+			if (seg == "__DWARF") 0x02000000 else 0)
+		data += bytes
+	}
+	const o = macho.read("a.o", le(0xfeedfacf, 4) + le(0x01000007, 4) + zeros(4) + le(1, 4) + le(1, 4)
+		+ le(size as u64, 4) + zeros(8) + le(0x19, 4) + le(size as u64, 4) + zeros(56) + le(sections.length as u64, 4)
+		+ zeros(4) + headers + data)
+	const f = o.sections[3].fixups[0]
+	assert o.sections[3].kind == Unwind && f.at == 24 && o.symbols[f.symbol].section == 0 && f.addend == 12
+}
+
+test "a written dylib's Debug runs are sections of __DWARF, of addresses after __LINKEDIT's but none of the file" {
+	// A compile unit of DWARF 5, of 12 bytes, of the abbreviations at 0.
+	const info = le(8, 4) + le(5, 2) + "\x01\x08" + zeros(4)
+	const o = object("a.o", [section("text", Code), section(".debug_abbrev", Debug, "\x00"),
+		section(".debug_info", Debug, info), section(".debug_str", Debug, "s\x00")])
+	o.symbols = [new Symbol("a", Global, 0), new Symbol("", Local, 1)]
+	o.sections[1].align = 1 // as a compiler's, after the abbreviations of no unit the run starts with
+	o.sections[2].fixups = [new Fixup(8, Image32, 1, 0)]
+	const l = new Linker(arm64, macho)
+	l.add(o)
+	l.export("a")
+	const d = mapped(file(l))
+	// A segment's command: its name at 8, address and size at 24 and 32, offset and size in the file at 40 and 48, its
+	// sections' headers at 72.
+	const linkedit = indexOf(d, pad("__LINKEDIT", 16)) - 8
+	const dwarf = indexOf(d, pad("__DWARF", 16)) - 8
+	const at = u(d, dwarf + 24, 8)
+	assert at == u(d, linkedit + 24, 8) + u(d, linkedit + 32, 8) && u(d, dwarf + 32, 8) == u(d, linkedit + 32, 8)
+		&& u(d, dwarf + 40, 8) == 0 && u(d, dwarf + 48, 8) == 0
+	// Each section is at that of its bytes in __LINKEDIT, its offset in the file; the unit's abbreviations follow those
+	// of no unit the run starts with.
+	let names = ""
+	const runs: string[] = []
+	for (const k of 0 ... (u(d, dwarf + 64, 4) as i32) - 1) {
+		const h = dwarf + 72 + 80 * k
+		const offset = u(d, h + 48, 4)
+		assert u(d, h + 32, 8) == at + offset - u(d, linkedit + 40, 8) && u(d, h + 64, 4) == 0x02000000
+		names += d.slice(h, h + 16)
+		runs.push(d.slice(offset as i32, (offset + u(d, h + 40, 8)) as i32))
+	}
+	assert names == pad("__debug_abbrev", 16) + pad("__debug_info", 16) + pad("__debug_str", 16)
+	assert runs[1] == info.slice(0, 8) + le((runs[0].length - 1) as u64, 4) && runs[2] == "s\x00"
 }
 
 test "a kept dylib's signature hashes each page, of those a continued one has not written the old hashes" {
