@@ -200,7 +200,7 @@ export class Preprocessor {
 	/// Tokens to read before the current file's, last first.
 	private pending: Tok[] = []
 	private conds: Cond[] = []
-	private once = new Set()
+	private once = new Set[string]()
 	private counter = 0
 	/// In an #if expression, where defined is an operator.
 	private inIf = false
@@ -284,7 +284,7 @@ export class Preprocessor {
 			} else if (m.dynamic) {
 				return this.dynamicToken(t)
 			} else if (m.params == null) {
-				this.rescan(t, this.substitute(m, m.body, []), t.hide.union(new Set([t.text])))
+				this.rescan(t, this.substitute(m, m.body, []), t.hide.union(new Set[string]([t.text])))
 			} else {
 				const paren = this.token()
 				if (!paren.is("(")) {
@@ -292,7 +292,7 @@ export class Preprocessor {
 					return t
 				}
 				const [args, close] = this.args(m, t)
-				const hide = t.hide.intersection(close.hide).union(new Set([t.text]))
+				const hide = t.hide.intersection(close.hide).union(new Set[string]([t.text]))
 				this.rescan(t, this.substitute(m, m.body, args), hide)
 			}
 		}
@@ -328,7 +328,7 @@ export class Preprocessor {
 
 	/// Queues the expansion toks of the macro t for rescanning, marked with the hideset hide and spaced
 	/// as t was.
-	private rescan(t: Tok, toks: Tok[], hide: Set) {
+	private rescan(t: Tok, toks: Tok[], hide: Set[string]) {
 		const marked: Tok[] = []
 		for (const u of toks) {
 			marked.push({ ...u, hide: u.hide.union(hide), bol: false })
@@ -609,7 +609,7 @@ export class Preprocessor {
 		}
 		const unexpanded: Tok[] = []
 		for (const t of line) {
-			unexpanded.push({ ...t, hide: new Set([t.text]) })
+			unexpanded.push({ ...t, hide: new Set[string]([t.text]) })
 		}
 		this.pending.push(...unexpanded.reverse())
 	}

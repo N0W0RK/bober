@@ -1113,7 +1113,7 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 		const old = gone(p, l)
 		const held = if (f.O2) byHome(l) else new HashMap[string, string[]]()
 		const copying = tpdeCopies(l, held.get("") ?? [], p.world)
-		const defined = new Set()
+		const defined = new Set[string]()
 		const tuned = encode(f.tuned)
 		for (const m of 0 ... p.modules.length - 1) {
 			const x = p.modules[m]
@@ -1174,7 +1174,7 @@ function changed(p: Program): i32[] {
 	if (held.includes(marksUnit(p))) {
 		return []
 	}
-	const now = new Set(p.derived)
+	const now = new Set[string](p.derived)
 	return naming(p, l, held, "~~", n => !now.has(n)).filter(m => p.modules[m].kept)
 }
 
@@ -1199,7 +1199,7 @@ function gone(p: Program, l: Linker): string[] {
 function naming(p: Program, l: Linker, units: string[], of: string,
 	gone: (n: string) => bool): i32[] throws CompileError {
 	const out: i32[] = []
-	const seen = new Set()
+	const seen = new Set[string]()
 	for (const u of units) {
 		for (const n of l.defines(u, of).filter(gone)) {
 			for (const v of namers(l, n, seen)) {
@@ -1216,7 +1216,7 @@ function naming(p: Program, l: Linker, units: string[], of: string,
 }
 
 /// The units of modules l holds that name n, or name a copy that does, but those seen, which they are then.
-function namers(l: Linker, n: string, seen: Set): string[] throws CompileError {
+function namers(l: Linker, n: string, seen: Set[string]): string[] throws CompileError {
 	const out: string[] = []
 	for (const v of l.naming(n).filter(v => !seen.has(v))) {
 		seen.add(v)
@@ -1233,9 +1233,9 @@ function namers(l: Linker, n: string, seen: Set): string[] throws CompileError {
 
 /// The paths of the modules whose units l holds name a copy of world TPDE made of units, which then is to be made by
 /// LLVM.
-function tpdeCopies(l: Linker, units: string[], world: u64): Set throws CompileError {
-	const out = new Set()
-	const seen = new Set()
+function tpdeCopies(l: Linker, units: string[], world: u64): Set[string] throws CompileError {
+	const out = new Set[string]()
+	const seen = new Set[string]()
 	for (const u of units.filter(u => endsWith(u, ".O1") && indexOf(u, `^${world}:`) > 0)) {
 		for (const n of l.defines(u, "")) {
 			for (const v of namers(l, n, seen)) {
@@ -1515,9 +1515,9 @@ function ofWorld(mains: string[], includes: string[], partial = false): Program 
 function partly(w: string[], mains: string[], world: u64): (lift: Lift) => string[] | null {
 	return lift => {
 		const paths = if (decoded == null) [] else recordedPaths(decoded![1], world)
-		const has = new Set(paths)
-		const ws = new Set(w.map(x => normal(x)))
-		if (ws.items.some(x => !has.has(x))) {
+		const has = new Set[string](paths)
+		const ws = new Set[string](w.map(x => normal(x)))
+		if (ws.values().toArray().some(x => !has.has(x))) {
 			return null
 		}
 		const fresh = paths.filter(x => !lift.heads.has(x) && !lift.bundle.has(x))
@@ -1787,7 +1787,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 	}
 	const has = (name: string) => l.holds(key(name)).includes(name)
 	// The modules naming a copy TPDE made (tpdeCopies), once found looks.
-	let copied: Set | null = null
+	let copied: Set[string] | null = null
 	const copying = () => {
 		copied ??= tpdeCopies(l, of("^"), p.world)
 		return copied!
@@ -1937,7 +1937,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 	if (!c.release) {
 		try {
 			const unlinked = l.defined("~") // mostly none
-			const defined = new Set(if (unlinked.length == 0) [] else [marker(lang), ...now])
+			const defined = new Set[string](if (unlinked.length == 0) [] else [marker(lang), ...now])
 			for (const m of if (unlinked.length == 0) [] else ms) {
 				for (const h of [...defs[m], anchor(p, m)]) {
 					defined.add(marker(h))
@@ -1977,7 +1977,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 			stdout.write(`${clear}[${m + 1}/${p.modules.length}] compiling ${split(p.modules[m].path, ": ")[0]}`)
 		}
 		const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
-		const now = new Set()
+		const now = new Set[string]()
 		// of its version, at -O2 LLVM's, else either
 		for (const x of apart(p, m, o, c, defs[m], marks, bodies, c.O2, copies, u => {
 			now.add(key(u))
@@ -2083,7 +2083,7 @@ export function reconcile(r: Reconcile) {
 		const o = { main: -1, tests: false, tune: f.tuned }
 		const bodies = new Bodies(p)
 		const [defs, lang] = p.marks
-		const held = new Set(heldNow())
+		const held = new Set[string](heldNow())
 		const copies = new HashMap[string, i32]()
 		const xs: [string, Object][][] = [] // of each module
 		for (const m of r.unchanged.map(u => p.module(u)).filter(m => m >= 0 && !p.modules[m].kept)) {

@@ -1335,7 +1335,7 @@ class Fn {
 class Checker {
 	/// In the order reported, until Modules.checked sorts them by position.
 	errors: TypeError[] = []
-	private reported = new Set()
+	private reported = new Set[string]()
 	private m: Module
 	private src: string
 	/// The parser of src, done, which has its comments.
@@ -1344,7 +1344,7 @@ class Checker {
 	private prelude = new HashMap[string, Binding]()
 	private top = new HashMap[string, Binding]()
 	/// The names of the top-level tests.
-	private tests = new Set()
+	private tests = new Set[string]()
 	private vars: Decl[] = []
 	/// Whether a type param's default is being read, whose constraints are checked where it is used.
 	private defaulting = false

@@ -154,7 +154,7 @@ class Decoder {
 	text = ""
 	at = 0
 	/// The paths of the arrays set, which a repeated key appends to rather than replaces.
-	arrays = new Set()
+	arrays = new Set[string]()
 
 	constructor(s: string) { this.s = s }
 

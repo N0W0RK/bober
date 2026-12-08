@@ -142,7 +142,7 @@ class Mono {
 		}
 		// Lowered of part of its world, the classes its unions hold, which code not lowered again made and the code
 		// lowered may name, as lowering it would make them, but too late to be copied and collected.
-		for (const u of if (p.need != null) this.ins.held.values() else []) {
+		for (const u of if (p.need != null) this.ins.held.values().toArray() else []) {
 			for (const m of p.members(u).filter(m => this.ins.nominal(m) == decl.Class)) {
 				this.ins.instance(p.a(m), p.b(m))
 			}
@@ -248,7 +248,7 @@ class Mono {
 	private number() {
 		const p = this.p
 		const tags = new HashMap[i32, i32]()
-		const us = this.lows.values().filter(t => p.kind(t) == kind.Union)
+		const us = this.lows.values().toArray().filter(t => p.kind(t) == kind.Union)
 		stableSort(us, (a, b) => p.members(a).length > p.members(b).length)
 		for (const u of us) {
 			for (const m of p.members(u).filter(m => !tags.has(m))) {
@@ -373,7 +373,7 @@ class Mono {
 		let changed = p.need == null
 		while (changed) {
 			changed = false
-			for (const [t, name] of this.reached.values()) {
+			for (const [t, name] of this.reached.values().toArray()) {
 				this.dispatched(t, name)
 			}
 			for (const x of this.abstracts) {
@@ -386,7 +386,7 @@ class Mono {
 				}
 			}
 		}
-		for (const [t, name] of this.wanted.values()) {
+		for (const [t, name] of this.wanted.values().toArray()) {
 			for (const m of this.ins.flat(t)) {
 				this.ins.memberOf(this.ins.owner(m, name), name)
 				this.shows(m, name)

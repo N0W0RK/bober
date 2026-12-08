@@ -1168,7 +1168,7 @@ export class Parser {
 	/// Checks that each label used is defined, and ends the block computed gotos jump through, if any, with the
 	/// jump to the address they left, a label taken.
 	private endLabels() {
-		const missing = this.pending.values()
+		const missing = this.pending.values().toArray()
 		if (missing.length > 0) {
 			throw CError.at(missing[0], `undefined label ${missing[0].text}`)
 		}

@@ -1,0 +1,105 @@
+//! The table of slots HashMap and Map find the positions of their keys by.
+
+import { Auto, Hasher } from "../hash"
+
+/// Keys in an array, ks, found through a table of slots, by open addressing with linear probing, kept at most half
+/// full. H hashes and compares the keys. A key's hash, after a Fibonacci multiply, which spreads hashes that are small
+/// or near each other, picks by its top bits the slot its probing starts at; a slot holds the top 32 bits of the hash
+/// over the position of its key in ks, plus one, so most keys that are not its own are told apart without comparing
+/// them, and growing needs no hashing. 0 is an empty slot. Not all of ks need have a slot.
+export class Table[K, H extends Hasher[K] = Auto[K]] {
+	ks: K[] = []
+	slots = new u64[](8)
+	/// 64 less the bits a slot index has.
+	shift = 61
+
+	/// The hash of k by H, spread by a Fibonacci multiply.
+	hash(k: K): u64 { return H.hash(k) * 11400714819323198485 }
+
+	/// The position of k, else -1.
+	find(k: K): i32 { return this.at(this.slot(k, this.hash(k))) }
+
+	/// The slot k, of hash h, is in, or the empty one it goes into.
+	slot(k: K, h: u64): u32 {
+		const mask = (this.slots.length - 1) as u32
+		let i = (h >> this.shift) as u32
+		while (true) {
+			const s = this.slots[i]
+			if (s == 0 || (s ^ h) >> 32 == 0 && H.eq(this.ks[position(s)], k)) {
+				return i
+			}
+			i = (i + 1) & mask
+		}
+	}
+
+	/// The position slot i holds, else -1.
+	at(i: u32): i32 { return position(this.slots[i]) }
+
+	/// Appends k, of hash h, to ks, in empty slot i, then grows the table if over half of it holds n keys.
+	add(i: u32, k: K, h: u64, n: i32) {
+		this.slots[i] = (h >> 32 << 32) | ((this.ks.length + 1) as u64)
+		this.ks.push(k)
+		if (n * 2 > this.slots.length) {
+			this.grow()
+		}
+	}
+
+	/// Points slot i at position p.
+	point(i: u32, p: i32) { this.slots[i] = (this.slots[i] >> 32 << 32) | ((p + 1) as u64) }
+
+	/// Empties slot, moving back into it any slot after it whose probing passes it, and so on.
+	remove(slot: u32) {
+		const mask = (this.slots.length - 1) as u32
+		let i = slot
+		let j = i
+		while (true) {
+			j = (j + 1) & mask
+			const s = this.slots[j]
+			if (s == 0) {
+				break
+			}
+			if ((j - this.home(s) & mask) >= (j - i & mask)) {
+				this.slots[i] = s
+				i = j
+			}
+		}
+		this.slots[i] = 0
+	}
+
+	/// Points each slot at position to[p] for the position p it holds.
+	renumber(to: i32[]) {
+		for (const i of 0 ... this.slots.length - 1) {
+			if (this.slots[i] != 0) {
+				this.point(i as u32, to[this.at(i as u32)])
+			}
+		}
+	}
+
+	clear() {
+		this.ks = []
+		this.slots = new u64[](8)
+		this.shift = 61
+	}
+
+	/// The slot the probing for slot s's key starts at.
+	private home(s: u64): u32 { return (s >> this.shift) as u32 }
+
+	private grow() {
+		const old = this.slots
+		this.slots = new u64[](old.length * 2)
+		this.shift--
+		const mask = (this.slots.length - 1) as u32
+		for (const s of old) {
+			if (s != 0) {
+				let i = this.home(s)
+				while (this.slots[i] != 0) {
+					i = (i + 1) & mask
+				}
+				this.slots[i] = s
+			}
+		}
+	}
+}
+
+/// The position slot s holds, else -1.
+function position(s: u64): i32 { return ((s & 0xffffffff) as i32) - 1 }

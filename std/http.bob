@@ -932,10 +932,10 @@ export class Server {
 		try {
 			this.listener?.close()
 		} catch (e: IoError) {}
-		for (const c of this.idle.values()) {
+		for (const c of this.idle.values().toArray()) {
 			c.end() // Not by fd: an upgrade may have closed it, and the number gone to another.
 		}
-		for (const h of this.h2s.values()) {
+		for (const h of this.h2s.values().toArray()) {
 			const job = async h.close() // Each on a fiber of its own, as its GOAWAY may wait on a write.
 		}
 	}

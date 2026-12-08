@@ -830,6 +830,7 @@ static Val instantiate(Class *c, Val *args, int na, Node *site) {
   Node *d = c->def;
   Frame *f = FRAME(d);
   f->up = c->frame->up, f->this = O(o);
+  for (int i = 0; i < d->ntp; i++) f->s[i] = c->frame->s[i]; // the type params, which an initializer may name
   for (int i = 0; i < c->nf; i++) o->v[i] = decl(c->fprops[i], f);
   if (c->ctor) call(c->ctor, O(o), args, na, site);
   return O(o);

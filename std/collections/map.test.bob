@@ -1,0 +1,130 @@
+import { Map } from "./map"
+
+test "the order keys were first set in" {
+	const m = new Map[string, i32]()
+	m.set("b", 1)
+	m.set("a", 2)
+	m.set("c", 3)
+	m.set("b", 4)
+	assert m.keys().toArray() == ["b", "a", "c"]
+	assert m.values().toArray() == [4, 2, 3]
+	assert m.get("b") == 4 && m.get("d") == null && m.size == 3
+}
+
+test "delete, and set again goes last" {
+	const m = new Map[string, i32]()
+	m.set("a", 1)
+	m.set("b", 2)
+	m.set("c", 3)
+	assert m.delete("a") && !m.delete("a") && !m.has("a")
+	m.set("a", 5)
+	const out: string[] = []
+	for (const [k, v] of m) {
+		out.push(`${k}${v}`)
+	}
+	assert out == ["b2", "c3", "a5"]
+	m.clear()
+	assert m.size == 0 && m.keys().toArray().length == 0
+}
+
+test "many deletes keep the order of the rest" {
+	const m = new Map[i32, i32]()
+	for (const i of 0 ... 999) {
+		m.set(i, i * 2)
+	}
+	for (const i of 0 ... 999) {
+		if (i % 10 != 0) {
+			m.delete(i)
+		}
+	}
+	for (const i of 1000 ... 1099) {
+		m.set(i, i * 2)
+	}
+	const ks = m.keys().toArray()
+	assert m.size == 200 && ks.length == 200
+	for (const i of 0 ... 99) {
+		assert ks[i] == i * 10 && m.get(i * 10) == i * 20
+		assert ks[100 + i] == 1000 + i
+	}
+}
+
+test "iterating may delete any key and reaches the ones set" {
+	const m = new Map[i32, string]()
+	for (const i of 0 ... 9) {
+		m.set(i, `${i}`)
+	}
+	const seen: i32[] = []
+	for (const [k, v] of m) {
+		seen.push(k)
+		m.delete(k + 1)
+		if (k == 8) {
+			m.set(20, "x")
+		}
+	}
+	assert seen == [0, 2, 4, 6, 8, 20]
+}
+
+test "null keys and values" {
+	const m = new Map[string | null, i32 | null]()
+	m.set(null, null)
+	m.set("a", 1)
+	assert m.has(null) && m.get(null) == null && m.size == 2
+	assert m.keys().toArray() == [null, "a"]
+}
+
+function moveWhileIterating() {
+	const m = new Map[i32, i32]()
+	for (const i of 0 ... 19) {
+		m.set(i, i)
+	}
+	for (const i of 0 ... 15) {
+		m.delete(i)
+	}
+	for (const [k, v] of m) {
+		m.set(100 + k, v)
+	}
+}
+
+/// Deletes every key while iterating, then sets one, or clears first if clear.
+function refillWhileIterating(clear: bool) {
+	const m = new Map[i32, i32]()
+	m.set(1, 1)
+	m.set(2, 2)
+	for (const [k, v] of m) {
+		if (clear) {
+			m.clear()
+		} else {
+			m.delete(1)
+			m.delete(2)
+		}
+		m.set(3, 3)
+	}
+}
+
+test "iterating traps once setting a key moved the keys" {
+	for (const run of [0, 1, 2]) {
+		let caught = ""
+		try {
+			await (if (run == 0) spawn moveWhileIterating() else spawn refillWhileIterating(run == 2))
+		} catch (e: Trap) {
+			caught = e.message
+		}
+		assert caught == "trap: a Map's keys moved while iterated"
+	}
+}
+
+test "deleting the last key ends an iterating, and the map goes on" {
+	const m = new Map[i32, i32]()
+	for (const i of 0 ... 9) {
+		m.set(i, i)
+	}
+	const it = m.keys()
+	assert it.next() && it.current() == 0
+	for (const i of 0 ... 9) {
+		m.delete(i)
+	}
+	assert !it.next() && m.size == 0
+	m.set(5, 50)
+	m.set(3, 30)
+	assert m.keys().toArray() == [5, 3] && m.get(3) == 30 && m.get(0) == null
+}

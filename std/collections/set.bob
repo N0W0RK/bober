@@ -1,42 +1,71 @@
-//! Sets of strings.
+//! Sets of any item type, in the order their items were first added.
 
-import { HashMap } from "./hashmap"
+import { Auto, Hasher } from "../hash"
+import { Cursor } from "./cursor"
+import { Map } from "./map"
 
-export class Set {
-	/// In the order they were added; read-only.
-	items: string[] = []
-	private index = new HashMap[string, bool]()
+/// The keys of a Map, in the order they were first added, iterated as its keys are.
+export class Set[T, H extends Hasher[T] = Auto[T]] {
+	size = 0
+	private m = new Map[T, bool, H]()
 
-	constructor(items: string[] = []) {
-		for (const s of items) {
-			this.add(s)
+	constructor(items: T[] = []) {
+		for (const x of items) {
+			this.add(x)
 		}
 	}
 
-	has(s: string): bool { return this.index.has(s) }
+	has(x: T): bool { return this.m.has(x) }
 
-	add(s: string) {
-		if (!this.has(s)) {
-			this.index.set(s, true)
-			this.items.push(s)
-		}
+	/// Adds x; whether it was new.
+	add(x: T): bool {
+		this.m.set(x, true)
+		const added = this.m.size > this.size
+		this.size = this.m.size
+		return added
 	}
 
-	/// The items in this or other.
-	union(other: Set): Set {
-		const out = new Set(this.items)
-		for (const s of other.items) {
-			out.add(s)
+	/// Deletes x; whether it was there.
+	delete(x: T): bool {
+		const had = this.m.delete(x)
+		this.size = this.m.size
+		return had
+	}
+
+	clear() {
+		this.m.clear()
+		this.size = 0
+	}
+
+	values(): Cursor[T] { return this.m.keys() }
+	iter(): Cursor[T] { return this.m.keys() }
+
+	/// The items in this or other, those of this first.
+	union(other: Set[T, H]): Set[T, H] {
+		const out = new Set[T, H]()
+		for (const s of [this, other]) {
+			const it = s.values()
+			while (it.next()) {
+				out.add(it.current())
+			}
 		}
 		return out
 	}
 
 	/// The items in both this and other.
-	intersection(other: Set): Set {
-		const out = new Set()
-		for (const s of this.items) {
-			if (other.has(s)) {
-				out.add(s)
+	intersection(other: Set[T, H]): Set[T, H] { return this.kept(other, true) }
+
+	/// The items in this but not in other.
+	difference(other: Set[T, H]): Set[T, H] { return this.kept(other, false) }
+
+	/// The items of this that are in other if in, else those that are not.
+	private kept(other: Set[T, H], in: bool): Set[T, H] {
+		const out = new Set[T, H]()
+		const it = this.values()
+		while (it.next()) {
+			const x = it.current()
+			if (other.has(x) == in) {
+				out.add(x)
 			}
 		}
 		return out

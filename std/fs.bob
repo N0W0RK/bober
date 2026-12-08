@@ -121,15 +121,15 @@ export function readDir(path: string): DirEntry[] throws IoError { return sys.re
 /// ?, [ or \ is looked up rather than matched against its directory's, and ** does not follow symlinks to directories.
 export function glob(pattern: string): string[] throws IoError {
 	// A set, as two **s can split a path in more than one way, as a/x/x/f for **/x/**.
-	const found = new Set()
+	const found = new Set[string]()
 	expand(if (isAbs(pattern)) "/" else ".", patternNames(pattern), 0, found)
-	const out = [...found.items]
+	const out = found.values().toArray()
 	sort(out)
 	return out
 }
 
 /// Adds to out the paths in the directory dir that match the pattern's names from i.
-function expand(dir: string, parts: string[], i: i32, out: Set): void throws IoError {
+function expand(dir: string, parts: string[], i: i32, out: Set[string]): void throws IoError {
 	if (i == parts.length) {
 		out.add(dir)
 		return

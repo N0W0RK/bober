@@ -1,0 +1,110 @@
+//! Maps of any key type, in the order their keys were first set.
+
+import { trap } from "../../builtin/mem"
+import { Auto, Hasher } from "../hash"
+import { Cursor } from "./cursor"
+import { Table } from "./table"
+
+/// The keys and values side by side in two arrays, in the order the keys were first set, the keys found through a
+/// Table. Setting a key it has keeps its position. Deleting one marks its position dead, which iterating skips, so
+/// iterating may delete any key. Setting a new key appends it, which iterating reaches, but first moves the live keys
+/// down over the dead if over half are dead, after which an iterating that was under way traps, as it does once a new
+/// key is set after clearing, or deleting the last.
+export class Map[K, V, H extends Hasher[K] = Auto[K]] {
+	size = 0
+	private t: ...Table[K, H]
+	private vs: V[] = []
+	private live: bool[] = []
+	/// How many times the keys were moved down or cleared.
+	private moves = 0
+
+	get(k: K): V | null {
+		const p = this.t.find(k)
+		return if (p < 0) null else this.vs[p]
+	}
+
+	has(k: K): bool { return this.t.find(k) >= 0 }
+
+	set(k: K, v: V) {
+		const h = this.t.hash(k)
+		const i = this.t.slot(k, h)
+		const p = this.t.at(i)
+		if (p >= 0) {
+			this.vs[p] = v
+			return
+		}
+		if (this.t.ks.length > 2 * this.size + 8) {
+			this.compact() // renumbers the slots in place, so i stays the empty one k goes into
+		}
+		this.size++
+		this.t.add(i, k, h, this.size)
+		this.vs.push(v)
+		this.live.push(true)
+	}
+
+	/// Deletes k; whether it was there. Deleting the last clears it, freeing the dead keys and values.
+	delete(k: K): bool {
+		const i = this.t.slot(k, this.t.hash(k))
+		const p = this.t.at(i)
+		if (p < 0) {
+			return false
+		}
+		this.t.remove(i)
+		this.live[p] = false
+		this.size--
+		if (this.size == 0) {
+			this.clear()
+		}
+		return true
+	}
+
+	clear() {
+		this.t.clear()
+		this.vs = []
+		this.live = []
+		this.size = 0
+		this.moves++
+	}
+
+	keys(): Cursor[K] { return new Cursor[K](-1, this.after(), i => this.t.ks[i]) }
+	values(): Cursor[V] { return new Cursor[V](-1, this.after(), i => this.vs[i]) }
+	entries(): Cursor[[K, V]] { return new Cursor[[K, V]](-1, this.after(), i => [this.t.ks[i], this.vs[i]]) }
+	iter(): Cursor[[K, V]] { return this.entries() }
+
+	/// A step to the first live position after i, else -1, which traps once the keys have moved and some are set.
+	private after(): (i: i32) => i32 {
+		const moves = this.moves
+		return i => {
+			if (this.moves != moves && this.size > 0) {
+				trap("a Map's keys moved while iterated")
+			}
+			for (const j of i + 1 ... this.t.ks.length - 1) {
+				if (this.live[j]) {
+					return j
+				}
+			}
+			return -1
+		}
+	}
+
+	/// Moves the live keys and values down over the dead ones, their slots with them.
+	private compact() {
+		const ks = this.t.ks
+		const to = new i32[](ks.length)
+		let n = 0
+		for (const p of 0 ... ks.length - 1) {
+			if (this.live[p]) {
+				ks[n] = ks[p]
+				this.vs[n] = this.vs[p]
+				this.live[n] = true
+				to[p] = n
+				n++
+			}
+		}
+		this.t.renumber(to)
+		this.t.ks = ks.slice(0, n)
+		this.vs = this.vs.slice(0, n)
+		this.live = this.live.slice(0, n)
+		this.moves++
+	}
+}

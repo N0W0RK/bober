@@ -135,7 +135,7 @@ export class Lift {
 	/// current checks those linked.
 	unlinked(): bool {
 		const p = this.prog
-		for (const h of this.heads.values().filter(h => p.module(h.path) < 0)) {
+		for (const h of this.heads.values().toArray().filter(h => p.module(h.path) < 0)) {
 			for (const i of 0 ... h.paths.length - 1) {
 				const m = p.module(h.paths[i])
 				if (m >= 0 && p.modules[m].bc == "" && h.hashes[i] != seen(p, m, h.hidden[i])) {
@@ -344,7 +344,7 @@ export function hashing(path: string, f: () => Program): Program {
 	} finally {
 		since = 0
 		const w = new Writer()
-		for (const [p, stamp, h] of hashes.values()) {
+		for (const [p, stamp, h] of hashes.values().toArray()) {
 			for (const x of [p, stamp]) {
 				w.uleb(x.length as u64)
 				w.raw(x)

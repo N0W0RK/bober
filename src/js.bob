@@ -5,7 +5,6 @@
 import { bits, fromBits } from "../builtin/math"
 import { HashMap } from "../std/collections/hashmap"
 import { formatFloat } from "../std/float"
-import { join } from "../std/fs/path"
 import { split } from "../std/string"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
@@ -18,7 +17,7 @@ import { listed } from "./emit"
 import { specifier } from "./dts"
 import { CompileError } from "./error"
 import { fieldOf, fits } from "./resolve"
-import { builtin, builtinPath, root } from "./root"
+import { builtin, builtinPath } from "./root"
 
 /// Translates p, monomorphized for its module main, into the ES module at path, whose export start($h) runs main, or
 /// with tests its tests, and gives the exit status.
@@ -230,8 +229,6 @@ class Js {
 			this.define(this.fn(d), `d:${d}`, d, code, [], kind.None, false)
 		} else if (x.kind == decl.Function && this.arrayMethod(d)) {
 			this.arrayFn(d)
-		} else if (x.kind == decl.Function && this.mapMethod(d)) {
-			this.mapFn(d)
 		} else if (x.kind == decl.Function && code != null) {
 			this.define(this.fn(d), `d:${d}`, d, code, this.params(d), p.b(x.type), this.closures.has(d))
 		} else if (x.kind == decl.Var && c >= 0 && (x.mods & decl.Static) == 0) {
@@ -347,11 +344,6 @@ class Js {
 		const p = this.p
 		const n = p.type(kind.Named, c, 0)
 		this.emitFn(this.initName(c), `c:${c}`, p.decls[c].module, ["_s"], () => {
-			if (this.jsMap(c)) {
-				this.emit(`_s.f${this.place({ e: "", t: p.type(kind.Named, c, 0) }, p.intern("size")).k} = 0;`)
-				this.emit("_s.$m = new Map();")
-				return
-			}
 			const slots = this.layout(n)
 			for (const k of 0 ... slots.length - 1) {
 				const s = slots[k]
@@ -1003,65 +995,6 @@ class Js {
 		}
 		this.edge(`t:${toNorm}`, node)
 		return `${name}.bind(null, ${f.e})`
-	}
-
-	/// Whether class decl c is std/collections/hashmap's HashMap with Auto hasher and a scalar/string (or nullable) key
-	/// whose equality matches JS Map's SameValueZero exactly.
-	private jsMap(c: i32): bool {
-		const p = this.p
-		const x = p.decls[c]
-		if (x.kind != decl.Class
-			|| this.name(c) != "HashMap"
-			|| x.env == 0
-			|| p.modules[x.module].path != join(root, "std/collections/hashmap.bob")) {
-			return false
-		}
-		const args = p.lists[x.env]
-		if (args.length != 3 || p.kind(args[2]) != kind.Named) {
-			return false
-		}
-		const h = p.decls[p.a(args[2])]
-		if (p.strings[h.name] != "Auto" || p.modules[h.module].path != join(root, "std/hash.bob")) {
-			return false
-		}
-		let k = this.norm(args[0])
-		if (p.kind(k) == kind.Union && !this.boxed(k)) {
-			k = p.members(k).find(m => m != kind.Null)!
-		}
-		const kk = p.kind(k)
-		return kk == kind.String || kk == kind.Bool || kind.isInt(kk)
-	}
-
-	/// Whether d is get, has, set, delete or values of a HashMap that is a JS Map (jsMap).
-	private mapMethod(d: i32): bool {
-		const c = this.p.classOf(d)
-		return c >= 0 && this.jsMap(c) && ["get", "has", "set", "delete", "values"].includes(this.name(d))
-	}
-
-	/// Emits HashMap method d as that of the JS Map in its field $m, its field size kept the Map's.
-	private mapFn(d: i32) {
-		const p = this.p
-		const x = p.decls[d]
-		const c = p.classOf(d)
-		const ps = this.params(d)
-		const vType = this.norm(p.lists[p.decls[c].env][1])
-		const ret = this.norm(p.b(x.type))
-		const size = this.read(this.place({ e: "_p0", t: p.type(kind.Named, c, 0) }, p.intern("size")))
-		this.emitFn(this.fn(d), `d:${d}`, x.module, pnames(ps.length), () => {
-			switch (this.name(d)) {
-				case "get": this.emit(`return _p0.$m.has(_p1) ? _p0.$m.get(_p1) : ${this.zero(ret)};`)
-				case "has": this.emit("return _p0.$m.has(_p1);")
-				case "set":
-					this.emit(`_p0.$m.set(_p1, ${this.put({ e: "_p2", t: vType }, vType)});`)
-					this.emit(`${size} = _p0.$m.size;`)
-					this.emit("return null;")
-				case "delete":
-					this.emit("_p0.$m.delete(_p1);")
-					this.emit(`${size} = _p0.$m.size;`)
-					this.emit("return null;")
-				case "values": this.emit(`return ${this.copies("Array.from(_p0.$m.values())", vType)};`)
-			}
-		})
 	}
 
 	/// Whether d is Array's push, pop or slice, which are JS Array's.

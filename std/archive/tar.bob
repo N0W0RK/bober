@@ -408,7 +408,7 @@ function record(key: string, value: string): string {
 export function extract(src: Reader, dir: string) throws IoError | ParseError {
 	fs.mkdirAll(dir)
 	const r = new Untar(src)
-	const files = new Set()
+	const files = new Set[string]()
 	while (true) {
 		const h = r.next()
 		if (h == null) {

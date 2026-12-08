@@ -1,0 +1,34 @@
+import { HashSet } from "./hashset"
+
+test "add, has, delete and clear" {
+	const s = new HashSet(["b", "a", "b"])
+	assert s.size == 2 && s.has("a") && !s.has("c")
+	assert s.add("c") && !s.add("c") && s.delete("c")
+	assert s.delete("a") && !s.delete("a") && s.size == 1
+	s.clear()
+	assert s.size == 0 && !s.has("b")
+}
+
+test "iterates every item once" {
+	const s = new HashSet[i32]()
+	for (const i of 1 ... 100) {
+		s.add(i)
+	}
+	let sum = 0
+	for (const x of s) {
+		sum += x
+	}
+	assert sum == 5050
+}
+
+test "union, intersection and difference" {
+	const a = new HashSet([1, 2, 3])
+	const b = new HashSet([3, 4])
+	assert b.intersection(a).size == 1
+	const u = a.union(b)
+	assert u.size == 4 && u.has(1) && u.has(4)
+	const i = a.intersection(b)
+	assert i.size == 1 && i.has(3)
+	const d = a.difference(b)
+	assert d.size == 2 && d.has(1) && d.has(2) && !d.has(3)
+}

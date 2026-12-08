@@ -3567,7 +3567,7 @@ class Emitter {
 		this.facts.phase = "learned"
 		this.facts.byValue = this.byValue()
 		this.nothrow()
-		const names = this.facts.classes.values().filter(t => this.inlined(t)).map(t => this.key(t))
+		const names = this.facts.classes.values().toArray().filter(t => this.inlined(t)).map(t => this.key(t))
 		for (const d of 0 ... this.p.decls.length - 1) {
 			if (this.facts.byValue.has(d)) {
 				names.push(this.symbolOf(d))
@@ -3588,7 +3588,7 @@ class Emitter {
 		const r = new HashMap[i32, bool]()
 		const embedded: i32[] = []
 		const all: i32[] = []
-		for (const t of this.facts.classes.values()) {
+		for (const t of this.facts.classes.values().toArray()) {
 			const slots = this.layout(t)
 			for (const s of slots.filter(s => s.embed)) {
 				embedded.push(this.norm(s.t))

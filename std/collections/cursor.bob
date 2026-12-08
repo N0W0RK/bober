@@ -1,0 +1,35 @@
+//! The Iterator the collections give.
+
+/// An Iterator over positions of a collection, from start on: next() moves from position i to step(i), none once that
+/// is negative, and current() reads the item at it. It goes over the items once.
+export class Cursor[T] {
+	private i: i32
+	private done = false
+	private step: (i: i32) => i32
+	private at: (i: i32) => T
+
+	constructor(start: i32, step: (i: i32) => i32, at: (i: i32) => T) {
+		this.i = start
+		this.step = step
+		this.at = at
+	}
+
+	next(): bool {
+		if (!this.done) {
+			this.i = this.step(this.i)
+			this.done = this.i < 0
+		}
+		return !this.done
+	}
+
+	current(): T { return this.at(this.i) }
+
+	/// The items left, in order.
+	toArray(): T[] {
+		const out: T[] = []
+		while (this.next()) {
+			out.push(this.current())
+		}
+		return out
+	}
+}

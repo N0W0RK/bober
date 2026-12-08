@@ -34,7 +34,7 @@ function run(name: string, src: string, lib: string = "", tests: bool = false): 
 	const m = p.module(main)
 	mono(p, m, false, 64) // its small functions copied, as a release build's are
 	const [files, units, strays]: [string[], string[], string[]] = [[], [], []]
-	const [globals, made] = [new Set(), new Set()]
+	const [globals, made] = [new Set[string](), new Set[string]()]
 	for (const i of 0 ... p.modules.length - 1) {
 		const b = new LLVM(p.modules[i].path, 0)
 		const o = { main: m, tests: tests, tune: new Tune() }

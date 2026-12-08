@@ -1473,7 +1473,7 @@ function main() {\n\tprint(\`\${count(P, n)}\`)\n}\n`
 	const run = (files: [string, string][]) => {
 		lastShape = new HashMap[string, string]()
 		apart(files)
-		const closure = lastShape.values().some(s => indexOf(s, ":count{") >= 0 && indexOf(s, "}.0") >= 0)
+		const closure = lastShape.values().toArray().some(s => indexOf(s, ":count{") >= 0 && indexOf(s, "}.0") >= 0)
 		assert process.run(built([]), `${home()}/out`) == 0
 		return `${readFile(`${home()}/out`)!}${closure}`
 	}

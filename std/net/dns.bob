@@ -450,7 +450,7 @@ function answers(m: Message, name: string, t: u16, server: string): [string[], i
 			alias.set(lower(r.name), lower(r.data))
 		}
 	}
-	const chain = new Set()
+	const chain = new Set[string]()
 	let owner: string | null = name
 	while (owner != null && !chain.has(owner)) {
 		chain.add(owner)

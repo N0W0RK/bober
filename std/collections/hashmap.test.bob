@@ -1,4 +1,4 @@
-import { fnv, combine } from "../hash"
+import { combine, fnv, Identity } from "../hash"
 import { lower } from "../string"
 import { HashMap } from "./hashmap"
 
@@ -11,6 +11,12 @@ class Point {
 		this.x = x
 		this.y = y
 	}
+}
+
+/// Every key in one probe chain.
+class Same {
+	static hash(k: i32): u64 { return 7 }
+	static eq(a: i32, b: i32): bool { return a == b }
 }
 
 /// Strings compared without case.
@@ -104,8 +110,133 @@ test "string keys grow, and delete keeps probe chains intact" {
 	}
 }
 
+test "delete tells whether the key was there, and clear empties" {
+	const m = new HashMap[string, i32]()
+	m.set("a", 1)
+	assert m.delete("a") && !m.delete("a") && m.size == 0
+	m.set("b", 2)
+	m.clear()
+	assert m.size == 0 && m.get("b") == null
+	m.set("b", 3)
+	assert m.get("b") == 3
+}
+
+test "a null value is not an empty slot" {
+	const m = new HashMap[string, i32 | null]()
+	m.set("a", null)
+	assert m.has("a") && m.size == 1 && !m.has("b")
+	const n = new HashMap[string | null, i32]()
+	n.set(null, 1)
+	assert n.get(null) == 1 && n.get("") == null
+}
+
+test "keys in one probe chain, deleted from its middle" {
+	const m = new HashMap[i32, i32, Same]()
+	for (const i of 0 ... 19) {
+		m.set(i, i * i)
+	}
+	for (const i of 0 ... 9) {
+		assert m.delete(i * 2)
+	}
+	for (const i of 0 ... 19) {
+		assert m.get(i) == (if (i % 2 == 0) null else i * i)
+	}
+}
+
+test "keys, values and entries each give every entry once" {
+	const m = new HashMap[string, i32]()
+	for (const i of 0 ... 9) {
+		m.set(`k${i}`, i)
+	}
+	let ks = 0
+	for (const k of m.keys()) {
+		ks += m.get(k)!
+	}
+	let vs = 0
+	for (const v of m.values()) {
+		vs += v
+	}
+	let es = 0
+	for (const [k, v] of m) {
+		assert m.get(k) == v
+		es += v
+	}
+	assert ks == 45 && vs == 45 && es == 45
+	assert m.entries().toArray().length == 10
+}
+
+test "iterating may delete the key it is at" {
+	const m = new HashMap[i32, i32]()
+	for (const i of 0 ... 99) {
+		m.set(i, i)
+	}
+	let seen = 0
+	for (const [k, v] of m) {
+		seen++
+		if (v % 3 != 0) {
+			m.delete(k)
+		}
+	}
+	assert seen == 100 && m.size == 34
+	for (const i of 0 ... 99) {
+		assert m.has(i) == (i % 3 == 0)
+	}
+}
+
+test "by identity" {
+	const p = new Point(1, 2)
+	const m = new HashMap[Point, i32, Identity[Point]]()
+	m.set(p, 1)
+	assert m.get(p) == 1 && m.get(new Point(1, 2)) == null
+}
+
+test "sets and deletes at random agree with a list" {
+	const m = new HashMap[u32, u32]()
+	const ks: u32[] = []
+	const vs: u32[] = []
+	let r: u32 = 1
+	for (const step of 0 ... 4999) {
+		r = r * 1664525 + 1013904223
+		const k = (r >> 16) % 300
+		const i = ks.indexOf(k)
+		if (r % 3 == 0) {
+			assert m.delete(k) == (i >= 0)
+			if (i >= 0) {
+				ks[i] = ks[ks.length - 1]
+				vs[i] = vs[vs.length - 1]
+				ks.pop()
+				vs.pop()
+			}
+		} else {
+			m.set(k, r)
+			if (i >= 0) {
+				vs[i] = r
+			} else {
+				ks.push(k)
+				vs.push(r)
+			}
+		}
+		assert m.size == ks.length
+	}
+	for (const i of 0 ... ks.length - 1) {
+		assert m.get(ks[i]) == vs[i]
+	}
+}
+
 test "fnv-1a" {
 	assert fnv("") == 14695981039346656037
 	assert fnv("a") == 0xaf63dc4c8601ec8c
 	assert combine(fnv(""), 0x61) == fnv("a")
+}
+
+test "a cursor made before deletes gives the keys left" {
+	const m = new HashMap[i32, i32]()
+	for (const i of 0 ... 9) {
+		m.set(i, i)
+	}
+	const it = m.keys()
+	for (const i of 0 ... 5) {
+		m.delete(i)
+	}
+	assert it.toArray().length == 4
 }

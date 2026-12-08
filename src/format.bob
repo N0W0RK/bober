@@ -186,7 +186,7 @@ class Formatter {
 	/// The parser, read a construct at a time. The comments left in it are not yet laid out.
 	private p: Parser
 	/// The text of each token outside the imports but a member's name, which are the names the file uses.
-	private used = new Set()
+	private used = new Set[string]()
 	/// Where the names imported but not used are.
 	private unused: Loc[] = []
 

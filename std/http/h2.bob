@@ -304,7 +304,7 @@ export class Conn {
 		while (true) {
 			// A head overdue resets its stream alone, though frames for others keep the connection going.
 			const t0 = monotonic()
-			for (const st of if (this.headTimeout == 0) [] else this.streams.values()) {
+			for (const st of if (this.headTimeout == 0) [] else this.streams.values().toArray()) {
 				if (st.by != 0 && st.by <= t0 && (st.head == null || interim(st.head!))) {
 					this.reset(st, cancel, new IoError("TimedOut", "read", "head"))
 				}
@@ -334,7 +334,7 @@ export class Conn {
 				// its request went whole (a server's stream opens with its head), or with a write parked on a window
 				// still shut, are reset alone, as a late head is; if every stream waits, the peer is gone and the
 				// connection fails. The timeout then counts from the oldest wait left, or afresh if none is.
-				const waiting = this.streams.values().filter(st => st.writes == 0
+				const waiting = this.streams.values().toArray().filter(st => st.writes == 0
 					&& (st.parked && (st.window <= 0 || this.window <= 0)
 					|| !st.ended && st.buf.length == 0 && this.left > 0
 					&& (st.reading || st.sent && (st.head == null || interim(st.head!)))))
@@ -452,7 +452,7 @@ export class Conn {
 					}
 					this.closed = true
 					const kept = num(p, 0, 4) & 0x7fffffff
-					for (const st of this.streams.values()) {
+					for (const st of this.streams.values().toArray()) {
 						if (st.id > kept && !this.server) {
 							this.kill(st, new IoError("ConnectionReset", "write", "goaway"))
 						}
@@ -515,7 +515,7 @@ export class Conn {
 						throw this.fault(flowError, "settings")
 					}
 					// As is a stream window it takes past 2^31-1 (RFC 9113 §6.9.2).
-					for (const st of this.streams.values()) {
+					for (const st of this.streams.values().toArray()) {
 						st.window += v - this.peerWindow
 						if (st.window > 0x7fffffff) {
 							throw this.fault(flowError, "settings")
@@ -550,7 +550,7 @@ export class Conn {
 			return // Else fail() could wait on a stuck write to announce a window no one will use.
 		}
 		let held: i64 = 0
-		for (const st of this.streams.values()) {
+		for (const st of this.streams.values().toArray()) {
 			held += st.buf.length
 		}
 		const room = connWindow - (if (this.server) held else 0)
@@ -560,7 +560,7 @@ export class Conn {
 			try {
 				this.send(frame(update, 0, 0, big(k, 4)))
 				const now = monotonic()
-				for (const st of this.streams.values()) {
+				for (const st of this.streams.values().toArray()) {
 					st.since = now
 				}
 			} catch (e: IoError) {}
@@ -934,7 +934,7 @@ export class Conn {
 	private fail(e: IoError) {
 		this.closed = true
 		this.failed = e
-		for (const st of this.streams.values()) {
+		for (const st of this.streams.values().toArray()) {
 			this.kill(st, e)
 		}
 		this.flow.wake()

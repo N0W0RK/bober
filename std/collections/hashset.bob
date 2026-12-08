@@ -1,0 +1,75 @@
+//! Hash sets of any item type, in no order.
+
+import { Auto, Hasher } from "../hash"
+import { Cursor } from "./cursor"
+import { HashMap } from "./hashmap"
+
+/// The keys of a HashMap, in no order, iterated as its keys are.
+export class HashSet[T, H extends Hasher[T] = Auto[T]] {
+	size = 0
+	private m = new HashMap[T, bool, H]()
+
+	constructor(items: T[] = []) {
+		for (const x of items) {
+			this.add(x)
+		}
+	}
+
+	has(x: T): bool { return this.m.has(x) }
+
+	/// Adds x; whether it was new.
+	add(x: T): bool {
+		this.m.set(x, true)
+		const added = this.m.size > this.size
+		this.size = this.m.size
+		return added
+	}
+
+	/// Deletes x; whether it was there.
+	delete(x: T): bool {
+		const had = this.m.delete(x)
+		this.size = this.m.size
+		return had
+	}
+
+	clear() {
+		this.m.clear()
+		this.size = 0
+	}
+
+	values(): Cursor[T] { return this.m.keys() }
+	iter(): Cursor[T] { return this.m.keys() }
+
+	/// The items in this or other.
+	union(other: HashSet[T, H]): HashSet[T, H] {
+		const out = new HashSet[T, H]()
+		for (const s of [this, other]) {
+			const it = s.values()
+			while (it.next()) {
+				out.add(it.current())
+			}
+		}
+		return out
+	}
+
+	/// The items in both this and other.
+	intersection(other: HashSet[T, H]): HashSet[T, H] {
+		return if (other.size < this.size) other.kept(this, true) else this.kept(other, true)
+	}
+
+	/// The items in this but not in other.
+	difference(other: HashSet[T, H]): HashSet[T, H] { return this.kept(other, false) }
+
+	/// The items of this that are in other if in, else those that are not.
+	private kept(other: HashSet[T, H], in: bool): HashSet[T, H] {
+		const out = new HashSet[T, H]()
+		const it = this.values()
+		while (it.next()) {
+			const x = it.current()
+			if (other.has(x) == in) {
+				out.add(x)
+			}
+		}
+		return out
+	}
+}

@@ -81,7 +81,7 @@ export function precedence(op: Kind): i32 {
 }
 
 /// The hideset of a token that came from no macro.
-const noMacros = new Set()
+const noMacros = new Set[string]()
 const noFile = new File("", "")
 
 export class Tok {

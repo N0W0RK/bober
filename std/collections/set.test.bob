@@ -2,16 +2,29 @@ import { Set } from "./set"
 
 test "add keeps order and drops repeats" {
 	const s = new Set(["b", "a", "b"])
-	s.add("c")
-	s.add("a")
-	assert s.items == ["b", "a", "c"]
-	assert s.has("a") && !s.has("d")
+	assert s.add("c") && !s.add("a")
+	assert s.values().toArray() == ["b", "a", "c"]
+	assert s.size == 3 && s.has("a") && !s.has("d")
 }
 
-test "union and intersection" {
-	const a = new Set(["x", "y"])
-	const b = new Set(["y", "z"])
-	assert a.union(b).items == ["x", "y", "z"]
-	assert a.intersection(b).items == ["y"]
-	assert a.items == ["x", "y"]
+test "delete, and add again goes last" {
+	const s = new Set([1, 2, 3])
+	assert s.delete(1) && !s.delete(1)
+	s.add(1)
+	const xs: i32[] = []
+	for (const x of s) {
+		xs.push(x)
+	}
+	assert xs == [2, 3, 1]
+	s.clear()
+	assert s.size == 0 && !s.has(2)
+}
+
+test "union, intersection and difference keep this set's order" {
+	const a = new Set(["x", "y", "w"])
+	const b = new Set(["z", "y", "x"])
+	assert a.union(b).values().toArray() == ["x", "y", "w", "z"]
+	assert a.intersection(b).values().toArray() == ["x", "y"]
+	assert a.difference(b).values().toArray() == ["w"]
+	assert a.size == 3
 }

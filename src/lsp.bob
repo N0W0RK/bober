@@ -445,7 +445,7 @@ class Server implements Checked {
 							+ `"additionalTextEdits":[${edit(src, f)}]`))
 			}
 		}
-		return items.values()
+		return items.values().toArray()
 	}
 
 	/// The exports of module m, from path, as completion items.
@@ -460,7 +460,7 @@ class Server implements Checked {
 		for (const [n, t] of (this.tops.get(m) ?? []).filter(t => has(t[0], "export"))) {
 			items.set(text(src, t), item(text(src, t), marked(declares(n)[1], "defaultLibrary", library(m)), t.type))
 		}
-		return items.values()
+		return items.values().toArray()
 	}
 
 	/// An export as a completion item, of its type if checked, as near as near, with more fields.
@@ -706,7 +706,7 @@ let bundled: Export[] | null = null
 /// The exports of the bundle's modules, as their index holds them.
 function fromBundle(): Export[] {
 	const p = new Program()
-	const files = stdBundle().values()
+	const files = stdBundle().values().toArray()
 	try {
 		read(p, files, compilerId(), files.map(_ => 0 as u64), root)
 	} catch (e: ParseError | IoError) {}

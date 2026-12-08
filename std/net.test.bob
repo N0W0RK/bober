@@ -251,7 +251,7 @@ test "sockets bound to port 0 get ports of their own" {
 	for (const _ of 1 ... 500) {
 		all.push(listenUdp("127.0.0.1:0"))
 	}
-	assert new Set(all.map(u => `${u.addr.port}`)).items.length == all.length
+	assert new Set(all.map(u => `${u.addr.port}`)).size == all.length
 	for (const u of all) {
 		u.close()
 	}

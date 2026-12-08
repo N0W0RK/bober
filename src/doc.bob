@@ -47,7 +47,7 @@ export function doc(at: string): string throws CompileError | IoError | ParseErr
 function below(dir: string): string[] throws IoError | ParseError {
 	const fs = glob(`${dir}/**/*.bob`).filter(f => !endsWith(f, ".test.bob") && indexOf(f, "builtin/wasm/") < 0)
 	if (fs.length == 0) {
-		const bundled = stdBundle().values().map(f => head(f, root).path)
+		const bundled = stdBundle().values().toArray().map(f => head(f, root).path)
 		fs.push(...bundled.filter(f => startsWith(f, `${clean(dir)}/`) && endsWith(f, ".bob")))
 		sort(fs)
 	}
