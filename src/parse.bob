@@ -498,7 +498,7 @@ export class Parser {
 			case "while":
 				const n = this.next("while")
 				this.paren(n)
-				n.parts!.push(this.block())
+				n.parts!.push(this.body())
 				return n
 			case "break", "continue", "return", "throw", "assert":
 				const n = this.next("jump")
@@ -552,31 +552,72 @@ export class Parser {
 	private ifStmt(): Node {
 		const n = this.next("if")
 		this.paren(n)
-		n.parts!.push(this.block())
+		n.parts!.push(this.body())
 		if (this.opt(n, "else")) {
 			n.parts!.push(if (this.peek().kind == "if") this.ifStmt() else this.block())
 		}
 		return n
 	}
 
-	/// `for (init; cond; step) body` is a while of these four parts.
+	/// `for (init; cond; step) body` is a while of these four parts. Recovering, a head cut short (cut) is taken as
+	/// ended there: of a for of, by a hole for what it iterates; else by the cond `true`, of no position, and an empty
+	/// step.
 	private forStmt(): Node {
 		const n = this.next("for")
 		this.skip("(")
 		const k = this.peek().kind
 		const init = if (k == "let" || k == "const") this.decl([]) else this.simple()
 		if (init.kind == "var" && init.parts!.length == 1 && this.eat("of")) {
-			n.parts = [new Node("token", init.t), init.parts![0], this.range(1)]
+			const xs = if (this.cut()) this.hole(this.peek(), "an expression") else this.range(1)
+			n.parts = [new Node("token", init.t), init.parts![0], xs]
 		} else {
 			n.kind = "while"
 			n.parts!.push(init)
-			this.skip(";")
-			n.parts!.push(this.expr())
-			this.skip(";")
-			n.parts!.push(this.simple())
+			let cond = new Node("token", new Tok("true", Loc.at(this.end, 0)))
+			let step = new Node("block", new Tok("{", Loc.at(this.end, 0)))
+			if (!this.cutting(";") && !this.cut()) {
+				cond = this.expr()
+				if (!this.cutting(";") && !this.cut()) {
+					step = this.simple()
+				}
+			}
+			n.parts!.push(cond)
+			n.parts!.push(step)
 		}
-		this.skip(")")
-		n.parts!.push(this.block())
+		this.closing(")")
+		n.parts!.push(this.body())
+		return n
+	}
+
+	/// Whether, recovering, the head of an if, while or for is cut short before the token ahead, as while it is typed:
+	/// that is a {, ), the end, or on a new line one that begins a statement or ends a block.
+	private cut(): bool {
+		const t = this.peek()
+		return this.recovered != null && (t.kind == "{" || t.kind == ")" || t.kind == "eof" || t.nl && begins(t.kind))
+	}
+
+	/// Takes kind, or if the head of a for is cut short before it (cut), or recovering, it is missing at the end of a
+	/// line, where it is never left out, takes it as there and returns true.
+	private cutting(kind: Kind): bool {
+		const t = this.peek()
+		if (t.kind != kind && (this.cut() || this.recovered != null && t.nl)) {
+			this.tolerate(fail(this.peek(), kind))
+			return true
+		}
+		this.skip(kind)
+		return false
+	}
+
+	/// The block that is the body of an if, while or for; if recovering and its { is missing, the statements up to the
+	/// } that ends the block it is in, as if braced, which that } ends too.
+	private body(): Node {
+		const t = this.peek()
+		if (t.kind == "{" || this.recovered == null) {
+			return this.block()
+		}
+		this.tolerate(fail(t, "{"))
+		const n = new Node("block", new Tok("{", Loc.at(this.end, 0)))
+		this.stmts(n)
 		return n
 	}
 
@@ -908,11 +949,16 @@ export class Parser {
 		return n
 	}
 
-	/// An expression in parentheses, added to n.
+	/// An expression in parentheses, added to n; if recovering, its ) missing before a { or where closing takes it as
+	/// there, as while the head of an if, while or switch is typed.
 	private paren(n: Node) {
 		this.skip("(")
 		n.parts!.push(this.expr())
-		this.closing(")")
+		if (this.recovered != null && this.peek().kind == "{") {
+			this.tolerate(fail(this.peek(), ")"))
+		} else {
+			this.closing(")")
+		}
 	}
 
 	/// Adds to n the items up to close, separated by commas, and takes close.
@@ -1052,6 +1098,13 @@ export class Parser {
 		}
 		this.recovered!.push(e)
 	}
+}
+
+/// Whether a token of kind k on a line of its own begins a statement no expression continues into, or ends a block.
+function begins(k: Kind): bool {
+	return k == "let" || k == "const" || k == "function" || k == "class" || k == "interface" || k == "if" || k == "for"
+		|| k == "while" || k == "switch" || k == "try" || k == "return" || k == "throw" || k == "break"
+		|| k == "continue" || k == "assert" || k == "}"
 }
 
 /// Whether a token of kind k closes what is before it: no expression nor name starts with it.

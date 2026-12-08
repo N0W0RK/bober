@@ -313,6 +313,37 @@ test "a parse that recovers keeps what is half typed, with holes where a name, t
 	assert recovered("const u = `${if (a) `x` else `y\n`}`\n") == "(var:const u = (template:`${ (ifExpr:if a `x` `y\n`) }`))"
 }
 
+test "a parse that recovers completes the head and braces of a for, while or if being typed" {
+	// A ) missing at the end of a line or before a {, a { missing, its block then up to the } ending the one it is in
+	assert recovered("function f(xs: i32[]) {\n\tfor (const x of xs\n\t\tg(x)\n}\n")
+		== "(function f (params (param:xs xs : (index i32))) (block (for const x xs (block: (call g x))))) "
+			+ "| 3: expected ), got ident | 3: expected {, got ident"
+	assert recovered("function f(xs: i32[]) {\n\tfor (const x of xs) {\n\t\tg(x)\n}\n")
+		== "(function f (params (param:xs xs : (index i32))) (block (for const x xs (block (call g x))))) "
+			+ "| 5: expected }, got eof"
+	assert recovered("function f() {\n\twhile (a {\n\t\tg()\n\t}\n}\n")
+		== "(function f (params) (block (while a (block (call g))))) | 2: expected ), got {"
+	assert recovered("function f() {\n\tif (a)\n\t\tg()\n\th()\n}\n")
+		== "(function f (params) (block (if a (block: (call g) (call h))))) | 3: expected {, got ident"
+	// what a for iterates a hole where a statement begins on the next line
+	assert recovered("function f() {\n\tfor (const x of \n\t\tconst y = x\n}\n")
+		== "(function f (params) (block (for const x  (block: (var:const y = x))))) "
+			+ "| 3: expected an expression, got const | 3: expected ), got const | 3: expected {, got const"
+	// a ; missing at the end of a line, and what follows it, the cond true and the step empty
+	assert recovered("function f() {\n\tfor (let i = 0; i < 3\n\t\tg(i)\n}\n")
+		== "(function f (params) (block (while:for (var:let i = 0) (binary:< i 3) (block:) (block: (call g i))))) "
+			+ "| 3: expected ;, got ident | 3: expected ), got ident | 3: expected {, got ident"
+	assert recovered("function f() {\n\tfor (let i = 0\n\t\tg(i)\n}\n")
+		== "(function f (params) (block (while:for (var:let i = 0)  (block:) (block: (call g i))))) "
+			+ "| 3: expected ;, got ident | 3: expected ), got ident | 3: expected {, got ident"
+	assert recovered("function f() {\n\tfor (let i = 0; i < 3; i++)\n\t\tg(i)\n}\n")
+		== "(function f (params) (block (while:for (var:let i = 0) (binary:< i 3) (assign:++ i) (block: (call g i))))) "
+			+ "| 3: expected {, got ident"
+	// but a head of more lines is not
+	assert recovered("function f() {\n\tfor (\n\t\tlet i = 0;\n\t\ti < 3;\n\t\ti++\n\t) {}\n}\n")
+		== "(function f (params) (block (while:for (var:let i = 0) (binary:< i 3) (assign:++ i) (block))))"
+}
+
 test "a pattern holds only names, each maybe with a default, a rest or a property naming it" {
 	const bad = ["{}", "[]", "{ a() {} }", "{ a: 1 }", "{ static a }", "{ type }", "[a + 1]", "[-a]"]
 	assert bad.map(p => error(`const ${p} = o`)).join(" | ")

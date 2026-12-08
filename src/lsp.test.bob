@@ -437,6 +437,16 @@ test "completion ranks a local first, then a name the module declares or imports
 	assert completed("const k = isDg", 0, 14, ["isDigit", "isHexDigit", "isSpace"]) == "isDigit isHexDigit"
 }
 
+test "while the head or braces of a for are typed, its body is checked, of its binding typed" {
+	for (const src of ["function f(xs: i32[]) {\n\tfor (const x of xs\n\t\tconst y: string = x\n}\n",
+		"function f(xs: i32[]) {\n\tfor (const x of xs)\n\t\tconst y: string = x\n}\n",
+		"function f() {\n\tfor (let x = 0; x < 3\n\t\tconst y: string = x\n}\n"]) {
+		const published = opened(src)[1].bodies.pop()!
+		assert indexOf(published, "expected string, got i32") >= 0
+	}
+	assert completed("class P { n = 1 }\nfunction f(ps: P[]) {\n\tfor (const p of ps\n\t\tp.\n}\n", 3, 4, ["n"]) == "n"
+}
+
 test "completion in a destructuring pattern, which a call is not, leaves the server up" {
 	const src = "const o = { a: 1 }\nconst { a } = o\nconst b = o."
 	assert completed(src, 1, 9, ["a", "o"]) + " | " + completed(src, 2, 12, ["a", "o"]) == "a o | a"
