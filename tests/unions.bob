@@ -241,6 +241,9 @@ test "?.[ and ?.(" {
 	assert xs?.[0] == null
 	const ys: i32[] | null = [7]
 	assert ys?.[0] == 7
+	const ts: [string, i32][] = [["a", 1]]
+	assert ts.find(t => t[0] == "a")?.[1] == 1
+	assert ts.find(t => t[0] == "b")?.[1] == null
 	let calls = 0
 	function bump(): i32 {
 		calls += 1

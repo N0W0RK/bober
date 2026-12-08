@@ -2457,8 +2457,8 @@ class Gen {
 					}
 					return this.loadDecl(d, p)
 				}
-				const key = this.fieldKey(i, a.type!)
 				const o = this.promote(this.receiver(p, chain), i)
+				const key = this.fieldKey(i, o)
 				if (key != null) {
 					return this.read(o, key!, p.type!)
 				}
