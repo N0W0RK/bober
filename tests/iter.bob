@@ -1,0 +1,295 @@
+//! for over an Iterator or an Iterable (builtin/iter.bob), by their methods.
+
+/// 1 to n.
+class Count {
+	private i = 0
+	private n: i32
+
+	constructor(n: i32) { this.n = n }
+
+	next(): bool {
+		this.i++
+		return this.i <= this.n
+	}
+
+	current(): i32 { return this.i }
+}
+
+/// An Iterable, a new Count for each for.
+class Upto {
+	n: i32
+	constructor(n: i32) { this.n = n }
+	iter(): Count { return new Count(this.n) }
+}
+
+/// The items of an array, which may be null, by a function field rather than a method, read by a type param whose
+/// default is the class's.
+class Each[T] {
+	private i = -1
+	private xs: T[]
+	next = (): bool => {
+		this.i++
+		return this.i < this.xs.length
+	}
+
+	constructor(xs: T[]) { this.xs = xs }
+
+	current[U extends T = T](): U { return this.xs[this.i] as U }
+}
+
+/// 1 to 3 from start, by optional params, as a direct class, an Iterator and from an Iterable.
+class Steps {
+	private i: i32
+	constructor(start: i32) { this.i = start }
+
+	next(step = 1): bool {
+		this.i += step
+		return this.i <= 3
+	}
+
+	current(scale = 1): i32 { return this.i * scale }
+}
+
+class Stepped {
+	iter(start = 0): Steps { return new Steps(start) }
+}
+
+/// Items by rest params and by type params with defaults, the later of the earlier.
+class Rested {
+	private i = 0
+	next(...steps: i32[]): bool {
+		this.i += 1 + steps.length
+		return this.i <= 3
+	}
+
+	current[U extends i32 = i32, V extends U[] = U[]](): V { return [this.i as U] as V }
+	iter[I extends Rested = Rested](): I { return this as I }
+}
+
+/// Not an Iterable, as its iter() is not an Iterator, but itself an Iterator.
+class Odd {
+	private i = 0
+	iter(): i32 { return 0 }
+	next(): bool {
+		this.i++
+		return this.i <= 2
+	}
+	current(): i32 { return this.i }
+}
+
+function sum[T extends Iterable[i32]](xs: T): i32 {
+	let s = 0
+	for (const x of xs) {
+		s += x
+	}
+	return s
+}
+
+function total(xs: Iterator[i32]): i32 {
+	let s = 0
+	for (const x of xs) {
+		s += x
+	}
+	return s
+}
+
+test "an Iterator, an Iterable, and each anew" {
+	let s = 0
+	for (const x of new Count(4)) {
+		s += x
+	}
+	assert s == 10
+	const u = new Upto(3)
+	let n = 0
+	for (const x of u) {
+		for (const y of u) {
+			n += x * y
+		}
+	}
+	assert n == 36
+	let none = 0
+	for (const x of new Count(0)) {
+		none += x
+	}
+	assert none == 0
+}
+
+test "through a type parameter and an interface" {
+	assert sum(new Upto(4)) == 10
+	assert total(new Count(5)) == 15
+	const it: Iterable[i32] = new Upto(2)
+	assert sum(it) == 3
+}
+
+test "break, continue, return and finally" {
+	let s = 0
+	for (const x of new Count(10)) {
+		if (x % 2 == 0) {
+			continue
+		}
+		if (x > 7) {
+			break
+		}
+		s += x
+	}
+	assert s == 16
+	const first = (n: i32): i32 => {
+		for (const x of new Count(n)) {
+			if (x * x > 10) {
+				return x
+			}
+		}
+		return -1
+	}
+	assert first(10) == 4 && first(3) == -1
+	let left = 0
+	const thrown = (): i32 => {
+		try {
+			for (const x of new Count(5)) {
+				if (x == 3) {
+					throw x
+				}
+			}
+		} catch (e: i32) {
+			return e
+		} finally {
+			left++
+		}
+		return 0
+	}
+	assert thrown() == 3 && left == 1
+}
+
+test "destructuring, nullable items, closures and let" {
+	const ps = new Each[[string, i32]]([["a", 1], ["b", 2]])
+	let keys = ""
+	let vs = 0
+	for (const [k, v] of ps) {
+		keys += k
+		vs += v
+	}
+	assert keys == "ab" && vs == 3
+	let missing = 0
+	for (const x of new Each[i32 | null]([1, null, 3])) {
+		if (x == null) {
+			missing++
+		}
+	}
+	assert missing == 1
+	const fs: (() => i32)[] = []
+	for (const x of new Count(3)) {
+		fs.push(() => x)
+	}
+	assert fs.map(f => f()) == [1, 2, 3]
+	let twice = 0
+	for (let x of new Count(3)) {
+		x *= 2
+		twice += x
+	}
+	assert twice == 12
+}
+
+test "optional and rest params, and type params with defaults" {
+	let s = 0
+	for (const x of new Steps(0)) {
+		s += x
+	}
+	assert s == 6
+	const it: Iterator[i32] = new Steps(1)
+	assert total(it) == 5
+	assert sum(new Stepped()) == 6
+	const ib: Iterable[i32] = new Stepped()
+	assert sum(ib) == 6
+	s = 0
+	for (const [x] of new Rested()) {
+		s += x
+	}
+	assert s == 6
+	s = 0
+	for (const x of new Odd()) {
+		s += x
+	}
+	assert s == 3
+}
+
+test "an object literal of function fields" {
+	let k = 0
+	const o = {
+		next: (): bool => {
+			k++
+			return k <= 2
+		},
+		current: (): i32 => k * 10
+	}
+	let s = 0
+	for (const x of o) {
+		s += x
+	}
+	assert s == 30
+}
+
+class SelfIter {
+	private i = 0
+	private limit: i32
+
+	constructor(limit: i32) { this.limit = limit }
+
+	iter(): SelfIter { return new SelfIter(this.limit) }
+
+	next(): bool {
+		this.i++
+		return this.i <= this.limit
+	}
+
+	current(): i32 { return this.i }
+}
+
+class EmbeddedBase[T] {
+	xs: T[] = []
+	private i = -1
+
+	next(): bool {
+		this.i++
+		return this.i < this.xs.length
+	}
+
+	current[U extends T = T](): U { return this.xs[this.i] as U }
+}
+
+class EmbeddedWrap {
+	...EmbeddedBase[i32]
+
+	constructor(xs: i32[]) { this.xs = xs }
+}
+
+test "iter() returning the receiver's own type is still called" {
+	const r = new SelfIter(3)
+	let a = 0
+	for (const x of r) {
+		a += x
+	}
+	let b = 0
+	for (const x of r) {
+		b += x
+	}
+	assert a == 6 && b == 6
+}
+
+test "defaulted method type param on an embedded generic class" {
+	let s = 0
+	for (const x of new EmbeddedWrap([4, 5, 6])) {
+		s += x
+	}
+	assert s == 15
+}
+
+test "a union of Iterators, each called by name" {
+	const its: (Count | Steps)[] = [new Count(2), new Steps(1)]
+	let s = 0
+	for (const it of its) {
+		for (const x of it) {
+			s += x
+		}
+	}
+	assert s == 8
+}

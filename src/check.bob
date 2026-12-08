@@ -24,17 +24,18 @@ import { treeOf } from "./cache"
 import { graph } from "./graph"
 import { Dir, Identity, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, String, String16, String32, Type, U8,
-	UntypedFloat, UntypedInt, bases, basics, elementOf, erased, fillWith, magnitude, members, membersOf, readonlyOf,
-	setOf, small, spells } from "./type"
+	UntypedFloat, UntypedInt, bases, basics, calledOf, defaults, elementOf, erased, fillWith, itemOf, iterOf, magnitude,
+	members, membersOf, readonlyOf, setOf, small, spells } from "./type"
 
 /// The modules of builtin/ every module outside builtin/ and C's loads first: those declaring the classes of a string's
 /// and an array's methods, then those exporting the prelude's names. A module one of them imports sees only the exports
 /// of those before it, so io.bob, which imports show.bob, comes last.
-let first = ["array", "string", "type", "c", "tag", "error", "mem", "io"].map(builtinPath)
+let first = ["array", "string", "type", "c", "tag", "error", "mem", "iter", "io"].map(builtinPath)
 
 /// The exports of first that every module sees without importing them.
 export const prelude = ["print", "readFile", "writeFile", "args", "targetOs", "targetArch", "now", "random", "idOf",
-	"chr", "String", "fromC", "C", "Deprecated", "Distinct", "Experimental", "Type", "IoError", "Trap", "trap", "void"]
+	"chr", "String", "fromC", "C", "Deprecated", "Distinct", "Experimental", "Type", "IoError", "Trap", "trap",
+	"Iterator", "Iterable", "void"]
 
 /// The constructs a doc comment documents.
 const documented: Syntax[] = ["test", "var", "function", "class", "type", "method", "prop", "param", "typeParam"]
@@ -381,8 +382,9 @@ export class Node {
 	tags: Type[] | null = null
 	/// What it names once checked: of a name, declared, imported or used, or `this`, its binding; of an import's spec
 	/// or namespace, its module's; of a member's declaration or name, or the string of a subscript by one, the member,
-	/// and of a new its constructor if the next stage is told (tellsNames); else null.
-	ref: Binding | Access | null = null
+	/// and of a new its constructor if the next stage is told (tellsNames); of a for over an Iterator or Iterable, the
+	/// calls it makes; else null.
+	ref: Binding | Access | Iteration | null = null
 	/// Of the name of a generic given type args or called, its type args: given, by default or inferred.
 	targs: Type[] | null = null
 
@@ -405,6 +407,21 @@ export class Access {
 		this.member = member
 		this.path = path
 		this.owner = owner
+	}
+}
+
+/// The methods a for over an Iterator, or the one an Iterable's iter() gives, calls without args ([for]): each a token
+/// named as a call's callee is, its ref the method's Access, its targs their defaults, its type the method's as called.
+export class Iteration {
+	/// Of an Iterable, else null.
+	iter: Node | null
+	next: Node
+	current: Node
+
+	constructor(iter: Node | null, next: Node, current: Node) {
+		this.iter = iter
+		this.next = next
+		this.current = current
 	}
 }
 
@@ -3105,7 +3122,7 @@ class Checker {
 				this.locals.enter()
 				const xs = p.parts![2]
 				const mutable = isTok(p.parts![0], "let")
-				const bound = this.bindBy(p.parts![1], () => this.iterated(xs), mutable)
+				const bound = this.bindBy(p.parts![1], () => this.iterated(xs, p), mutable)
 				const unrolled = bound && (xs.type!.kind == "array" || xs.type!.kind == "tuple") && this.isStatic(xs)
 				if (bound) {
 					this.generic(p.parts![1], xs, unrolled && !mutable)
@@ -3303,18 +3320,23 @@ class Checker {
 	/// `for (const x of a ... b)` binds `x` to each integer from `a` to `b` inclusive, none if `b < a`; `a` and `b` are
 	/// evaluated once and have one integer type, `i32` if both are untyped, which `x` takes. `for (const x of xs)`
 	/// iterates the elements of an array, fixed array or tuple, or the code units of a string ([Strings]), in order,
-	/// unrolled if `xs` is a static array or tuple ([Reflection]). The pattern is destructured each iteration; with
-	/// `let` it is assignable. `for (init; cond; step) body` runs init, then body and step while cond is true, a
-	/// continue going to step; init's variables are its own, copied anew for each iteration, which a closure captures.
+	/// unrolled if `xs` is a static array or tuple ([Reflection]). Of any other type, `xs` is an `Iterable[T]` or an
+	/// `Iterator[T]` (builtin/iter.bob), by its methods alone: the iterator its `iter()` gives, else `xs` itself, is
+	/// asked `next()` before each iteration, which ends the loop if false, and `x` binds to its `current()`, of type
+	/// `T`; each a call without args, its params' and type params' defaults filling in. The pattern is destructured
+	/// each iteration; with `let` it is assignable. `for (init; cond; step) body` runs init, then body and step while
+	/// cond is true, a continue going to step; init's variables are its own, copied anew for each iteration, which a
+	/// closure captures.
 	///
 	/// ```
 	/// for (const i of 1 ... 4) { s += i }           // 10
 	/// for (const _ of 4 ... 1) { }                  // never
 	/// for (const [a, b] of [[1, 2], [3, 4]]) { }
 	/// for (const c of "hi") { }                     // c: u8, 104 then 105
+	/// for (const [k, v] of map) { }                 // map.iter(): next() and current(): [K, V]
 	/// for (let i = 0; i < 3; i++) { }
 	/// ```
-	private iterated(p: Node): Type {
+	private iterated(p: Node, of: Node): Type {
 		if (p.kind == "binary" && p.t.kind == "...") {
 			const a = this.expr(p.parts![0], null)
 			const b = this.expr(p.parts![1], null)
@@ -3332,6 +3354,14 @@ class Checker {
 		if (e != null) {
 			return e
 		}
+		const item = itemOf(t)
+		if (item != null) {
+			const via = iterOf(t)
+			const it = via ?? t
+			const iter = if (via == null) null else this.iterates(p, t, "iter")
+			of.ref = new Iteration(iter, this.iterates(p, it, "next"), this.iterates(p, it, "current"))
+			return item!
+		}
 		const es: Type[] = []
 		for (const m of bases(opened(t)).alternatives()) {
 			switch (m.kind) {
@@ -3342,6 +3372,22 @@ class Checker {
 			}
 		}
 		return Type.union(es)
+	}
+
+	/// The callee of the call of method k of t a for over p makes, as Iteration records it, and notes what the call runs
+	/// and may throw.
+	private iterates(p: Node, t: Type, k: string): Node {
+		const g = calledOf(t, k)!
+		const ts = defaults(t, k, g)!
+		const m = t.methods() ?? t
+		const a = about(declarer(m, k, false) ?? m, k, false)
+		const n = new Node("token", p.t)
+		n.ref = new Access(a, promotion(t, k), null)
+		n.targs = if (ts.length > 0) ts else null
+		n.type = if (n.targs == null) g else g.instantiate(ts)
+		this.runs(m, k, false)
+		this.thrown(start(p), called(if (a.method) a.errors else null, n.type!), n.type!.errors)
+		return n
 	}
 
 	/// Checks a switch's subject and case labels, then each case's body narrowed by its type and literal labels, and
@@ -5112,8 +5158,7 @@ class Checker {
 		} else if (isTok(c, "ident")) {
 			e = of(this.find(this.text(c.t))?.decl ?? null)
 		}
-		return if (e != null && !(e.listed && e.types.some(t => t.kind == "param"))) e
-			else new Errors(callee.type!.errors, true)
+		return called(e, callee.type!)
 	}
 
 	/// Notes that the types of from but those of caught may be thrown at at, in the function being checked, and that its
@@ -6233,6 +6278,12 @@ function promotion(t: Type, name: string): Field[] {
 		path.push(f!)
 		o = f!.type
 	}
+}
+
+/// The errors a call of a function of type f may throw: e, those its decl lists or infers, unless it lists a type param;
+/// else those f lists.
+function called(e: Errors | null, f: Type): Errors {
+	return if (e != null && !(e.listed && e.types.some(t => t.kind == "param"))) e else new Errors(f.errors, true)
 }
 
 /// No fields, shared.

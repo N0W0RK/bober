@@ -815,6 +815,36 @@ test "statements" {
 		== ""
 }
 
+test "a for calls iter(), next() and current() as calls without args, which may throw" {
+	assert errors("class C { next(): i32 { return 0 }; current(): i32 { return 0 } }\n"
+		+ "function f() { for (const x of new C()) {} }") == "97: cannot iterate C"
+	assert errors("class C { next(n: i32): bool { return true }; current(): i32 { return 0 } }\n"
+		+ "function f() { for (const x of new C()) {} }") == "107: cannot iterate C"
+	assert errors("class C { next(): bool { return true }; current(): i32 { return 0 } }\n"
+		+ "function f() { for (const x of new C()) { const s: string = x } }") == "130: expected string, got i32"
+	assert errors("class C { iter(): i32 { return 0 }; next(): bool { return true }; current(): i32 { return 0 } }\n"
+		+ "function f() { for (const x of new C()) { const s: string = x } }") == "156: expected string, got i32"
+	assert errors("class C { next(step = 1): bool { return true }; current[U extends i32 = i32](): U { return 0 } }\n"
+		+ "function f() { for (const x of new C()) { const s: string = x } }") == "157: expected string, got i32"
+	assert errors("class C { next(): bool { return true }; current[U](): i32 { return 0 } }\n"
+		+ "function f() { for (const x of new C()) {} }") == "104: cannot iterate C"
+	assert errors("class E {}\nclass C { next(): bool throws E { return false }; current(): i32 { return 0 } }\n"
+		+ "export function f() { for (const x of new C()) {} }") == "129: warning: E is neither caught nor listed"
+	assert errors("class E {}\nclass C { next(): bool { return false }; current(): i32 throws E { return 0 } }\n"
+		+ "export function f() { for (const x of new C()) {} }") == "129: warning: E is neither caught nor listed"
+	assert errors("class E {}\nclass I { next(): bool { return false }; current(): i32 { return 0 } }\n"
+		+ "class C { iter(): I throws E { return new I() } }\nexport function f() { for (const x of new C()) {} }")
+		== "170: warning: E is neither caught nor listed"
+	assert errors("class E {}\ninterface I { next(): bool throws E; current(): i32 }\n"
+		+ "export function f(it: I) { for (const x of it) {} }") == "108: warning: E is neither caught nor listed"
+	assert errors("class E {}\nclass A { next(): bool throws E { return false }; current(): i32 { return 0 } }\n"
+		+ "class B { next(): bool { return false }; current(): i32 { return 0 } }\n"
+		+ "export function f(it: A | B) { it.next() }\nexport function g(it: A | B) { for (const x of it) {} }\n"
+		+ "export function h[T extends A](it: T) { for (const x of it) {} }")
+		== "200: warning: E is neither caught nor listed; 252: warning: E is neither caught nor listed; "
+		+ "317: warning: E is neither caught nor listed"
+}
+
 test "an error a function lists, or shall, but lets escape is warned of once, where it first escapes" {
 	assert errors("class E {}\nfunction f() { throw new E() }\nfunction g() { f() }\nexport function h() {\n\tg()\n\tf()\n}\nexport function k() throws E { h(); g() }")
 		== "26: warning: E declares no toString; `${e}` shows its fields; 87: warning: E is neither caught nor listed"

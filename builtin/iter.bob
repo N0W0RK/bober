@@ -1,0 +1,14 @@
+//! What a for iterates besides ranges, arrays, tuples and strings (src/check.bob, for), which every module sees without
+//! importing it.
+
+/// A cursor over items of T: next() moves to the next item and tells whether there is one, which current() then reads.
+/// Before the first next() there is none.
+export interface Iterator[T] {
+	next(): bool
+	current(): T
+}
+
+/// What gives an Iterator over its items, anew for each for.
+export interface Iterable[T] {
+	iter(): Iterator[T]
+}

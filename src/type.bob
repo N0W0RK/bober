@@ -952,6 +952,69 @@ export function elementOf(t: Type): Type | null {
 	}
 }
 
+/// The Iterator t's iter() gives, else null.
+export function iterOf(t: Type): Type | null {
+	const it = resultOf(t, "iter")
+	return if (it != null && currentOf(it!) != null) it else null
+}
+
+/// The type of the items of t as a for iterates it as an Iterator or Iterable (builtin/iter.bob): currentOf
+/// iterOf(t) ?? t; else null.
+export function itemOf(t: Type): Type | null { return currentOf(iterOf(t) ?? t) }
+
+/// The result of the current() of it, an Iterator, whose next() gives a bool; else null.
+function currentOf(it: Type): Type | null {
+	return if (resultOf(it, "next") == Bool) resultOf(it, "current") else null
+}
+
+/// The result of method name of t called without args, the defaults of its params and type params filling in; else
+/// null.
+function resultOf(t: Type, name: string): Type | null {
+	const f = calledOf(t, name)
+	const ts = if (f?.kind == "function" && f!.n == 0) defaults(t, name, f!) else null
+	return if (ts == null) null else f!.base?.in(f!, ts!)
+}
+
+/// The type of member name of t as a call calls it: of a union, the function type its members' are called as.
+export function calledOf(t: Type, name: string): Type | null {
+	const m = t.member(name)
+	return m?.called() ?? m
+}
+
+/// The defaults of the type params of method name (of type f) of t, of its declaring type's type args and the params
+/// before; null if one has none.
+export function defaults(t: Type, name: string, f: Type): Type[] | null {
+	const o = ownerOf(t, name)
+	const ts: Type[] = []
+	for (const p of f.params) {
+		if (p.fallback == null) {
+			return null
+		}
+		ts.push(p.fallback!.in(o.generic ?? o, o.params).in(f, ts))
+	}
+	return ts
+}
+
+/// The type that declares member name of t: a param's underlying, an embedded mixin, or t itself.
+function ownerOf(t: Type, name: string): Type {
+	switch (t.kind) {
+		case "literal": return ownerOf(t.base!, name)
+		case "string", "array": return t.methods() ?? t
+		case "param": return if (t.underlying() == null) t else ownerOf(t.underlying()!, name)
+		case "object", "class", "interface":
+			const fs = members(t)
+			if (fs.some(e => e.name == name && !e.static)) {
+				return t
+			}
+			for (const e of fs) {
+				if (e.mixin && e.type.member(name) != null) {
+					return ownerOf(e.type, name)
+				}
+			}
+	}
+	return t
+}
+
 /// Integer constant v as an index or a count: an i32 if it is one, not negative.
 export function small(v: string): i32 | null {
 	const m = if (v[0] == minus) null else magnitude(v)
