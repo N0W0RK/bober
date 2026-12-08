@@ -162,6 +162,16 @@ function fixes(src: string, line: i32, character: i32, kind = "quickfix"): strin
 	return out.join(" | ")
 }
 
+test "a code action declares what a class lacks of the interface it implements" {
+	const shape = "interface Shape {\n\tname: string\n\tarea(scale: f64): f64\n\tdraw()\n\tnext(): Shape | null\n}\n"
+	assert fixes(shape + "class S implements Shape {\n\tname = \"s\"\n}", 6, 20)
+		== `"Implement Shape" 8:0 "\\tarea(scale: f64): f64 {\\n\\t\\treturn 0.0\\n\\t}\\n\\tdraw() {}\\n`
+			+ `\\tnext(): Shape | null {\\n\\t\\treturn null\\n\\t}\\n"`
+	assert fixes(shape + "class S implements Shape {}", 6, 20)
+		== `"Implement Shape" 6:26 "\\n\\tname: string\\n\\tarea(scale: f64): f64 {\\n\\t\\treturn 0.0\\n\\t}`
+			+ `\\n\\tdraw() {}\\n\\tnext(): Shape | null {\\n\\t\\treturn null\\n\\t}\\n"`
+}
+
 test "code actions import a name not declared and list an error neither caught nor listed" {
 	assert fixes("const m = new HashMap[string, i32]()", 0, 15)
 		== `"Import HashMap from \\"std/collections/hashmap\\"" 0:0 `

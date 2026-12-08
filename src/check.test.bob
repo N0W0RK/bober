@@ -395,7 +395,23 @@ test "spawn takes a call to a top-level function" {
 test "classes and interfaces" {
 	assert errors("interface Shape {\n\tname: string\n\n\tarea(): f64\n}\n\nclass Square implements Shape {\n\tname = \"square\"\n\tside = 1.0\n\n\tarea(): f64 { return this.side * this.side }\n}\n\nconst s: Shape = new Square()")
 		== ""
-	assert errors("interface I {\n\tf(): void\n}\n\nclass A implements I {}") == "47: A does not implement I"
+	assert errors("interface I {\n\tf(): void\n}\n\nclass A implements I {}")
+		== "47: A does not implement I: it lacks f()"
+	// What it lacks, and what it has of another type, also where that is declared.
+	const shape = "interface Shape {\n\tname: string\n\tarea(scale: f64): f64\n\tgrow(by: i32, ...ns: i32[]): bool\n}\n"
+	assert errors(shape + "class S implements Shape {\n\tname = 1\n\tarea(k: f64): i32 { return 1 }\n}")
+		== "111: S does not implement Shape: it lacks grow(by: i32, ...ns: i32[]): bool; "
+			+ "name: i32 should be name: string; area(k: f64): i32 should be area(scale: f64): f64; "
+			+ "120: Shape wants name: string, not name: i32; "
+			+ "130: Shape wants area(scale: f64): f64, not area(k: f64): i32"
+	// What its fix declares (src/lsp.test.bob) checks.
+	assert errors("interface Shape {\n\tname: string\n\tarea(scale: f64, k: i32 = 1): f64\n\tdraw()\n"
+		+ "\tnext(): Shape | null\n"
+		+ "\tgrow(by: i32, ...ns: i32[]): bool\n}\nclass S implements Shape {\n\tname: string\n"
+		+ "\tarea(scale: f64, k: i32 = 0): f64 {\n\t\treturn 0.0\n\t}\n\tdraw() {}\n"
+		+ "\tnext(): Shape | null {\n\t\treturn null\n\t}\n"
+		+ "\tgrow(by: i32, ...ns: i32[]): bool {\n\t\treturn false\n\t}\n}")
+		== ""
 	assert errors("class A {\n\tx: i32 = 0\n}\n\nconst b = new A().y") == "43: A has no member y"
 	assert errors("class A {}\nclass B {}\n\nconst a: A = new B()") == "36: expected A, got B"
 	assert errors("class A {\n\tx: i32 = \"s\"\n}") == "20: expected i32, got \"s\""

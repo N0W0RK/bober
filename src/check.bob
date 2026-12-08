@@ -2,7 +2,7 @@
 //! handed on typed to src/lower.bob.
 
 import { endsWith, indexOf, lastIndexOf, stableSort, startsWith } from "../std/algo"
-import { minus } from "../std/ascii"
+import { minus, space, tab } from "../std/ascii"
 import { HashMap } from "../std/collections/hashmap"
 import { ScopedMap } from "../std/collections/scopedmap"
 import { Set } from "../std/collections/set"
@@ -217,6 +217,9 @@ export class Member {
 	c = ""
 	/// Where it is declared, as Binding.declared.
 	declared: Origin | null = null
+	/// Of a method, the names of its params, a rest param's without its dots, as a class implementing it is told to
+	/// declare them (classBody).
+	params: string[] | null = null
 	/// Of a class's, its decl in the program being lowered (src/lower.bob), which declares it before it lowers a node
 	/// naming it; -1 if none ever did, and of a kept module, another program's until then.
 	entry = -1
@@ -303,6 +306,9 @@ function inherit(t: Type, st: Type) {
 		for (const f of members(st)) {
 			about(t, f.name, f.static).declared = about(st, f.name, f.static).declared
 		}
+	}
+	for (const f of members(st)) {
+		about(t, f.name, f.static).params = about(st, f.name, f.static).params
 	}
 }
 
@@ -2742,6 +2748,7 @@ class Checker {
 			}), true)[1]
 			const a = about(t, f.name, f.static)
 			a.declared = this.declares(m.t)
+			a.params = if (m.kind == "method") this.paramNames(m) else null
 			m.ref = new Access(a, none, null)
 			const own = cDecl(this.m.path, f.name, false)
 			a.c = if (own != "") own else c
@@ -2990,7 +2997,7 @@ class Checker {
 				this.apart(() => {
 					const i = this.typeExpr(s) // of the class's params, as I[T]
 					if (!this.fits(t, i, start(s)) && !failed(i)) {
-						this.report(start(s), `${show(t)} does not implement ${show(i)}`)
+						this.unimplemented(n, t, i, s)
 					}
 				})
 			}
@@ -6186,6 +6193,77 @@ class Checker {
 		return t
 	}
 
+	/// Of method m, the names of its params, a rest param's without its dots; `p${i}` for one a pattern destructures.
+	private paramNames(m: Node): string[] {
+		const out: string[] = []
+		for (const p of child(m, "params")?.parts ?? []) {
+			const q = p.parts![0]
+			const name = if (q.kind == "unary" && q.parts![0].kind == "token") q.parts![0] else q
+			out.push(if (name.kind == "token" && name.t.kind == "ident") this.text(name.t) else `p${out.length}`)
+		}
+		return out
+	}
+
+	/// Reports that class t of declaration n does not implement i, which s names: which of i's members it lacks and
+	/// which it has of a type not fitting, each of those at its own declaration too. A fix declares the ones it lacks
+	/// at the end of its body, each method of a body that returns a zero value, or none where its type has none.
+	private unimplemented(n: Node, t: Type, i: Type, s: Node) {
+		const lacks: string[] = []
+		const stubs: string[] = []
+		const wrong: string[] = []
+		const ms = child(n, "members")!
+		for (const f of members(i).filter(f => !f.embedded)) {
+			const m = t.member(f.name, f.static)
+			const params = about(i, f.name, f.static).params
+			const want = declaration(f, params)
+			if (m == null) {
+				lacks.push(want)
+				stubs.push(stub(f, params))
+				continue
+			}
+			if (m.fits(f.type)) {
+				continue
+			}
+			const at = ms.parts!.find(p => this.key(p.t) == f.name && has(p, "static") == f.static)
+			const own = if (at != null && at!.kind == "method") this.paramNames(at!) else if (at != null) null
+				else params
+			const got = declaration(new Field(f.name, m, false, f.static), own)
+			wrong.push(`${got} should be ${want}`)
+			if (at != null) {
+				this.report(at!.t.loc, `${show(i)} wants ${want}, not ${got}`)
+			}
+		}
+		const why: string[] = []
+		if (lacks.length > 0) {
+			why.push(`it lacks ${lacks.join(", ")}`)
+		}
+		why.push(...wrong)
+		const msg = `${show(t)} does not implement ${show(i)}${if (why.length > 0) ": " + why.join("; ") else ""}`
+		if (stubs.length == 0) {
+			this.report(start(s), msg)
+			return
+		}
+		const indent = this.indentOf(start(n).pos)
+		const first = if (ms.parts!.length > 0) this.indentOf(start(ms.parts![0]).pos) else ""
+		const inner = if (first.length > indent.length && startsWith(first, indent)) first else indent + "\t"
+		const lines = stubs.map(l => inner + split(l, "\n").join("\n" + inner))
+		const bol = lastIndexOf(this.src.slice(0, ms.end), "\n") + 1 // of the line of the body's }
+		const fix: Fix = if (bol > ms.t.loc.pos && trim(this.src.slice(bol, ms.end)) == "")
+				[`Implement ${show(i)}`, Loc.at(bol, 0), lines.join("\n") + "\n"]
+			else [`Implement ${show(i)}`, Loc.at(ms.end, 0), "\n" + lines.join("\n") + "\n" + indent]
+		this.report(start(s), msg, false, fix)
+	}
+
+	/// The blanks starting the line pos is on.
+	private indentOf(pos: i32): string {
+		const bol = lastIndexOf(this.src.slice(0, pos), "\n") + 1
+		let end = bol
+		while (end < this.src.length && (this.src[end] == space || this.src[end] == tab)) {
+			end++
+		}
+		return this.src.slice(bol, end)
+	}
+
 	/// Reports an error that ends the statement, or the declaration outside one, it is in ([Statements]).
 	private error(at: Loc, msg: string): Failed {
 		this.report(at, msg)
@@ -6713,6 +6791,67 @@ function declaresType(n: Node): bool { return after(n, ":") != null || bodyOf(n)
 export function bodyOf(n: Node): Node | null {
 	const b = n.parts![n.parts!.length - 1]
 	return if (b.kind == "block") b else null
+}
+
+/// How a class declares member f of an interface, a method's of params as named, as messages show it: `area(): f64`,
+/// a field's as `name: string`.
+function declaration(f: Field, params: string[] | null): string {
+	const t = f.type
+	const static = if (f.static) "static " else ""
+	if (params == null || t.kind != "function") {
+		return `${static}${f.name}: ${show(t)}`
+	}
+	const ps = signature(t, params, false)
+	const r = if (t.base == null || t.base == Null) "" else `: ${show(t.base!)}`
+	const es = if (t.errors.length == 0) "" else ` throws ${t.errors.map(show).join(" | ")}`
+	return `${static}${f.name}(${ps})${r}${es}`
+}
+
+/// The params of function type t, named by params or else `p${i}`, each optional one with a default if defaults.
+function signature(t: Type, params: string[], defaults: bool): string {
+	const ps: string[] = []
+	for (const j of 0 ... t.types.length - 1) {
+		const name = if (j < params.length) params[j] else `p${j}`
+		const p = t.types[j]
+		if (t.rest && j == t.types.length - 1) {
+			ps.push(`...${name}: ${show(p)}`)
+		} else if (defaults && j >= t.n) {
+			const z = zeroOf(p)
+			ps.push(if (z != null) `${name}: ${show(p)} = ${z}` else `${name}: ${show(p)} | null = null`)
+		} else {
+			ps.push(`${name}: ${show(p)}`)
+		}
+	}
+	return ps.join(", ")
+}
+
+/// A declaration of member f of an interface, a method's of params as named, for a class implementing it: a method
+/// returns a zero value of its result type, or has an empty body where that has none, which its check then reports.
+function stub(f: Field, params: string[] | null): string {
+	const t = f.type
+	if (params == null || t.kind != "function") {
+		return declaration(f, params)
+	}
+	const static = if (f.static) "static " else ""
+	const r = if (t.base == null || t.base == Null) "" else `: ${show(t.base!)}`
+	const es = if (t.errors.length == 0) "" else ` throws ${t.errors.map(show).join(" | ")}`
+	const z = if (t.base == null || t.base == Null) null else zeroOf(t.base!)
+	const body = if (z == null) "{}" else `{\n\treturn ${z}\n}`
+	return `${static}${f.name}(${signature(t, params, true)})${r}${es} ${body}`
+}
+
+/// The source of the zero value of t, if one is written simply: 0, 0.0, false, "", null or [].
+function zeroOf(t: Type): string | null {
+	return switch (t.kind) {
+		case "int": "0"
+		case "float": "0.0"
+		case "bool": "false"
+		case "string": "\"\""
+		case "array": "[]"
+		case "null": "null"
+		case "union": if (t.hasNull()) "null" else null
+		default: null
+	}
 }
 
 export function start(p: Node): Loc {
