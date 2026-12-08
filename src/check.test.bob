@@ -512,9 +512,9 @@ test "generics" {
 	assert errors("const x: i32[] | [string, string] = [1, 2]\nconst y: i32[] | [i32, i32] = [1, 2, 3]") == ""
 	assert errors(id
 		+ "const h = id\nconst k = id[i32]\nclass C {\n\tg[T](x: T): T { return x }\n}\nconst m = [new C().g, k]")
-		== "47: id needs type arguments; 119: new C().g needs type arguments"
+		== "47: id needs a type argument for T; 119: new C().g needs a type argument for T"
 	assert errors(id + "class C {\n\tg[T](x: T): T { return x }\n}\nconst a = id!(1)\nconst b = new C().g!(1)")
-		== "87: id needs type arguments; 104: new C().g needs type arguments"
+		== "87: id needs a type argument for T; 104: new C().g needs a type argument for T"
 	assert errors("class M[T] {\n\tstatic c = 0\n\tstatic d = M.c\n}\nconst n = M.c")
 		== "57: M needs type arguments for its static c"
 	const mapper = "interface M[A, B] {\n\tmap(a: A): B\n}\nclass L {\n\tmap(a: string): i32 { return 1 }\n}\n"

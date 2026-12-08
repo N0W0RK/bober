@@ -60,6 +60,7 @@ test "whole strings" {
 	assert parseInt("007") == 7
 	assert parseInt("ff", 16) == 255 && parseInt("FF", 16) == 255 && parseInt("-z", 36) == -35
 	assert parseInt("101", 2) == 5 && parseInt("-0") == 0 && parseInt("Zz", 36) == 1295
+	assert split("1,10", ",").map(parseInt) == [1, 10] // of radix 10, not given the index
 }
 
 test "formatInt" {

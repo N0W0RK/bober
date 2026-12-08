@@ -193,6 +193,15 @@ test "generic functions take type arguments, else infer them" {
 	assert typeArg(xs) == "i32[]" && typeArg(1) == "i32" // the instance the checker typed the call with
 }
 
+function listOf[T = i64](x: T): T[] { return [x] }
+
+test "a generic function whose type params all have defaults is a value of them" {
+	const f = listOf
+	const xs: i64[] = []
+	const ys = [1, 2].map(listOf)
+	assert typeof f(1) == typeof xs && typeof ys[0] == typeof xs && ys == [[1], [2]]
+}
+
 function pick[T](a: T, b: T, first: bool): T { return if (first) a else b }
 
 interface Step[T] extends ((x: T) => T) | ((x: T, y: T) => T) {}

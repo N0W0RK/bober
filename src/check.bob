@@ -3874,10 +3874,12 @@ class Checker {
 	/// where it is used decides the conversion it undergoes ([Assignability]).
 	private expr(p: Node, want: Type | null): Type { return this.concrete(p, this.linked(p, want)) }
 
-	/// t, the type of p, which shall not be a generic function's: one is called or instantiated, not otherwise a value.
+	/// t, the type of p, but a generic function's instantiated as one given no type args is, by the defaults of its type
+	/// params; one with a type param of no default is called or instantiated, not otherwise a value.
 	private concrete(p: Node, t: Type): Type {
 		if (t.kind == "function" && t.params.length > 0) {
-			throw this.error(start(p), `${this.source(p)} needs type arguments`)
+			p.type = this.applied(t, t.params, [], p)
+			return p.type!
 		}
 		return t
 	}
