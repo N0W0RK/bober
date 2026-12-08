@@ -47,6 +47,10 @@ export class Node {
 	/// Whether it was checked as a type expression, or the name of one: an annotation, type arg, what as converts to,
 	/// or what a class implements or an interface or type param extends.
 	isType = false
+	/// Of a name checked as a value, also one not declared or a hole, the class whose body it is in, and what `this`
+	/// is there, null in a static member; else both null.
+	host: Type | null = null
+	self: Type | null = null
 
 	/// A construct's parts start empty if not given.
 	constructor(kind: Syntax | "token", t: Tok, parts: Node[] | null = null) {

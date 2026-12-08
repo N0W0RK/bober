@@ -447,6 +447,19 @@ test "while the head or braces of a for are typed, its body is checked, of its b
 	assert completed("class P { n = 1 }\nfunction f(ps: P[]) {\n\tfor (const p of ps\n\t\tp.\n}\n", 3, 4, ["n"]) == "n"
 }
 
+test "completion offers the members of the class it is in, reached on this, or on the class if static" {
+	const c = "class C {\n\tstatic tally = 1\n\tprivate n = 2\n\tgrow() {}\n"
+	const want = ["this.n", "this.grow", "C.tally", "this.tally", "C.n", "n"]
+	assert completed(c + "\tm() {\n\t\tconst k = gr\n\t}\n}\n", 5, 14, want) == "this.n this.grow C.tally"
+	assert completed(c + "\tm() {\n\t\tgr\n\t}\n}\n", 5, 4, want) == "this.n this.grow C.tally"
+	assert completed(c + "\tstatic m() {\n\t\tconst k = ta\n\t}\n}\n", 5, 14, want) == "C.tally"
+	assert completed(c + "}\nfunction f() {\n\tconst k = ta\n}\n", 6, 13, want) == ""
+	// and a name not declared that one of them is gets the fix that reaches it so
+	assert fixes(c + "\tm() {\n\t\tgrow()\n\t\tconst k = tally\n\t}\n}\n", 5, 3)
+		== `"Change to this.grow" 5:2 "this."`
+	assert fixes(c + "\tm() {\n\t\tgrow()\n\t\tconst k = tally\n\t}\n}\n", 6, 13) == `"Change to C.tally" 6:12 "C."`
+}
+
 test "completion in a destructuring pattern, which a call is not, leaves the server up" {
 	const src = "const o = { a: 1 }\nconst { a } = o\nconst b = o."
 	assert completed(src, 1, 9, ["a", "o"]) + " | " + completed(src, 2, 12, ["a", "o"]) == "a o | a"

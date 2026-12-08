@@ -4171,6 +4171,19 @@ class Checker {
 
 	private name(p: Node): Type {
 		const n = p.t
+		p.host = this.host
+		p.self = this.self
+		const k = this.text(n)
+		if (n.loc.len > 0 && this.find(k) == null) {
+			const on = if (this.self?.member(k) != null) "this"
+				else if (this.host?.member(k, true) != null) show(this.host!)
+				else null
+			if (on != null) {
+				const fix: Fix = [`Change to ${on}.${k}`, Loc.at(n.loc.pos, 0), `${on}.`]
+				this.report(n.loc, `${k} is not declared`, false, fix)
+				throw new Failed()
+			}
+		}
 		const b = this.lookup(n)
 		if (b.exports != null) {
 			throw this.error(n.loc, `${this.text(n)} is a namespace, not a value`)
@@ -6574,6 +6587,9 @@ export function selfOf(t: Type): Type {
 
 /// The type of t used as a value ([Reflection]), and of a namespace import's generic, its params.
 function meta(t: Type, ps: Type[] = []): Type { return Type.literal("", Meta, [t, ...ps]) }
+
+/// The static members of class t that its body reaches, as reached.
+export function statics(t: Type): [string, Type][] { return reached(meta(t), t) }
 
 /// The type a Type value of type t stands for, null where t is not that or the type is not known.
 export function standsFor(t: Type): Type | null {
