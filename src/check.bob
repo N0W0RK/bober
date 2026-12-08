@@ -102,6 +102,8 @@ function nameOf(t: Type): string | null {
 
 /// The names of the classes, interfaces and type params declared, as show writes them.
 let names = new HashMap[Type, string, ById]()
+/// The path of the module declaring each class and interface.
+let homes = new HashMap[Type, string, ById]()
 /// What is known of each member of a class, interface or namespace beyond its type, by its id and about's key.
 let info = new HashMap[i32, HashMap[string, Member]]()
 /// The type params of the generics of the modules trusts names, the only ones whose type args hold a Type
@@ -133,6 +135,7 @@ function nominalOf(path: string, name: string, k: TypeKind, ps: () => Type[]): T
 	}
 	const t = new Type(k)
 	names.set(t, name.copy())
+	homes.set(t, path.copy())
 	t.params = nonEmpty(ps())
 	if (builtin(path)) {
 		builtins.set(key, t)
@@ -428,6 +431,9 @@ export class TypeError {
 	warning: bool
 	/// An edit that fixes it, if one is known.
 	fix: Fix | null
+	/// The classes and interfaces the fix names that its module does not, each by the module declaring it and its name,
+	/// for the fix to import too.
+	needs: [string, string][] = []
 
 	constructor(path: string, loc: Loc, msg: string, warning = false, fix: Fix | null = null) {
 		this.path = path
@@ -6205,32 +6211,63 @@ class Checker {
 	}
 
 	/// Reports that class t of declaration n does not implement i, which s names: which of i's members it lacks and
-	/// which it has of a type not fitting, each of those at its own declaration too. A fix declares the ones it lacks
-	/// at the end of its body, each method of a body that returns a zero value, or none where its type has none.
+	/// which it has of a type not fitting, each of those at its own declaration too, with those of the types i embeds;
+	/// and, of a type set i embeds, each field of t not in it. A fix declares the ones it lacks at the end of its body,
+	/// each method of a body that returns a zero value, or none where its type has none; it needs imported the classes
+	/// and interfaces it names that the module does not.
 	private unimplemented(n: Node, t: Type, i: Type, s: Node) {
 		const lacks: string[] = []
 		const stubs: string[] = []
 		const wrong: string[] = []
 		const ms = child(n, "members")!
-		for (const f of members(i).filter(f => !f.embedded)) {
-			const m = t.member(f.name, f.static)
-			const params = about(i, f.name, f.static).params
-			const want = declaration(f, params)
-			if (m == null) {
-				lacks.push(want)
-				stubs.push(stub(f, params))
-				continue
-			}
-			if (m.fits(f.type)) {
-				continue
-			}
-			const at = ms.parts!.find(p => this.key(p.t) == f.name && has(p, "static") == f.static)
-			const own = if (at != null && at!.kind == "method") this.paramNames(at!) else if (at != null) null
-				else params
-			const got = declaration(new Field(f.name, m, false, f.static), own)
-			wrong.push(`${got} should be ${want}`)
-			if (at != null) {
-				this.report(at!.t.loc, `${show(i)} wants ${want}, not ${got}`)
+		const own = (name: string, static: bool) => ms.parts!.find(p => this.key(p.t) == name
+			&& has(p, "static") == static)
+		const seen = new Set()
+		const needs: [string, string][] = []
+		const todo = [i]
+		while (todo.length > 0) {
+			const x = todo.pop()!
+			for (const f of members(x)) {
+				const k = `${if (f.static) ":" else ""}${f.name}`
+				if (seen.has(k)) {
+					continue
+				}
+				seen.add(k)
+				if (f.embedded && setOf(f.type) != null) {
+					const outside = members(t).filter(g => !g.static && g.type.kind != "function"
+						&& !g.type.fits(f.type))
+					for (const g of outside) {
+						wrong.push(`${g.name}: ${show(g.type)} should be of ${show(f.type)}`)
+						const at = own(g.name, false)
+						if (at != null) {
+							this.report(at!.t.loc, `${show(i)} wants ${g.name} of ${show(f.type)}, not ${show(g.type)}`)
+						}
+					}
+					continue
+				}
+				if (f.embedded && (f.type.kind == "interface" || f.type.kind == "object" || f.type.kind == "class")) {
+					todo.push(f.type)
+					continue
+				}
+				const m = t.member(f.name, f.static)
+				const params = about(x, f.name, f.static).params
+				const want = declaration(f, params)
+				if (m == null) {
+					lacks.push(want)
+					stubs.push(stub(f, params))
+					this.needs(f.type, needs)
+					continue
+				}
+				if (m.fits(f.type)) {
+					continue
+				}
+				const at = own(f.name, f.static)
+				const got = declaration(new Field(f.name, m, false, f.static),
+					if (at != null && at!.kind == "method") this.paramNames(at!) else if (at != null) null else params)
+				wrong.push(`${got} should be ${want}`)
+				if (at != null) {
+					this.report(at!.t.loc, `${show(i)} wants ${want}, not ${got}`)
+				}
 			}
 		}
 		const why: string[] = []
@@ -6251,7 +6288,22 @@ class Checker {
 		const fix: Fix = if (bol > ms.t.loc.pos && trim(this.src.slice(bol, ms.end)) == "")
 				[`Implement ${show(i)}`, Loc.at(bol, 0), lines.join("\n") + "\n"]
 			else [`Implement ${show(i)}`, Loc.at(ms.end, 0), "\n" + lines.join("\n") + "\n" + indent]
-		this.report(start(s), msg, false, fix)
+		this.report(start(s), msg, false, fix, needs)
+	}
+
+	/// Adds to needs each class and interface t names, as show does, that is not in scope here, by the module declaring
+	/// it and its name; none of builtin/, whose are, nor one whose name here names another.
+	private needs(t: Type, needs: [string, string][]) {
+		const g = t.generic ?? t
+		const name = names.get(g)
+		const home = homes.get(g)
+		if (name != null && home != null && !builtin(home!) && home != this.m.path && this.find(name!) == null
+			&& !needs.some(e => e[1] == name)) {
+			needs.push([home!, name!])
+		}
+		for (const p of t.parts()) {
+			this.needs(p, needs)
+		}
 	}
 
 	/// The blanks starting the line pos is on.
@@ -6271,11 +6323,13 @@ class Checker {
 	}
 
 	/// Reports each error once, as what is checked when first needed, or stopped by a missing name, is checked again.
-	private report(at: Loc, msg: string, warning = false, fix: Fix | null = null) {
+	private report(at: Loc, msg: string, warning = false, fix: Fix | null = null, needs: [string, string][] = []) {
 		const key = `${at.pos} ${msg}`
 		if (!this.reported.has(key)) {
 			this.reported.add(key)
-			this.errors.push(new TypeError(this.m.path, at, msg, warning, fix))
+			const e = new TypeError(this.m.path, at, msg, warning, fix)
+			e.needs = needs
+			this.errors.push(e)
 			this.modules.failed = this.modules.failed || !warning && !handsOnFailed
 		}
 	}

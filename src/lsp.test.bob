@@ -172,6 +172,26 @@ test "a code action declares what a class lacks of the interface it implements" 
 			+ `\\n\\tdraw() {}\\n\\tnext(): Shape | null {\\n\\t\\treturn null\\n\\t}\\n"`
 }
 
+test "the code action implementing an interface imports the classes and interfaces it names" {
+	handsOnFailed = true
+	tellsNames = true
+	const sent = new Sent()
+	const s = new Server([], sent)
+	s.bundle = stdBundle()
+	const lib = "export class Point {}\nexport interface Shape {\n\tat(): Point\n}\n"
+	const src = "import { Shape } from \"./lib\"\n\nclass S implements Shape {}\n"
+	for (const [uri, text] of [["file:///lib.bob", lib], ["file:///t.bob", src]]) {
+		s.serve(`{"method":"textDocument/didOpen","params":{"textDocument":{"uri":"${uri}","text":${quoted(text)}}}}`)
+	}
+	s.settle()
+	s.serve(`{"id":1,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///t.bob"},`
+		+ `"range":{"start":{"line":2,"character":20},"end":{"line":2,"character":20}}}}`)
+	const out = sent.bodies.pop()!
+	assert indexOf(out, `"title":"Implement Shape"`) >= 0
+	assert indexOf(out, `"newText":"\\n\\tat(): Point {}\\n"`) >= 0
+	assert indexOf(out, `"newText":"Point, "`) >= 0
+}
+
 test "code actions import a name not declared and list an error neither caught nor listed" {
 	assert fixes("const m = new HashMap[string, i32]()", 0, 15)
 		== `"Import HashMap from \\"std/collections/hashmap\\"" 0:0 `

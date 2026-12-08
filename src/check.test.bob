@@ -404,6 +404,18 @@ test "classes and interfaces" {
 			+ "name: i32 should be name: string; area(k: f64): i32 should be area(scale: f64): f64; "
 			+ "120: Shape wants name: string, not name: i32; "
 			+ "130: Shape wants area(scale: f64): f64, not area(k: f64): i32"
+	// Of what it embeds too, and of a type set it embeds, each field not in it.
+	assert errors("interface Named {\n\tname: string\n}\ninterface Shape {\n\t...Named\n\tarea(): f64\n}\n"
+		+ "class S implements Shape {}") == "96: S does not implement Shape: it lacks area(): f64, name: string"
+	assert errors("interface Nums extends i32 | f64 {}\ninterface I {\n\t...Nums\n}\n"
+		+ "class C implements I {\n\ta: i32 = 1\n\tb = \"s\"\n}")
+		== "80: C does not implement I: b: string should be of Nums; 97: I wants b of Nums, not string"
+	// Its fix names classes and interfaces the module does not, which it needs imported, not those of builtin/.
+	const lib = "export class Point {}\nexport interface Shape {\n\tat(): Point\n\tnear(p: Point): Point[]\n"
+		+ "\tsave() throws IoError\n}"
+	const main = "import { Shape } from \"./lib\"\nclass S implements Shape {}"
+	const shaped = check(["main.bob"], [], p => source(p, main, ["lib.bob", lib]))
+	assert shaped.map(e => e.needs.map(x => `${x[0]} ${x[1]}`).join(", ")).join("; ") == "lib.bob Point"
 	// What its fix declares (src/lsp.test.bob) checks.
 	assert errors("interface Shape {\n\tname: string\n\tarea(scale: f64, k: i32 = 1): f64\n\tdraw()\n"
 		+ "\tnext(): Shape | null\n"

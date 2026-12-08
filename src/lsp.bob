@@ -2,7 +2,7 @@
 //! declaration with an error is handed on typed as far as checking got. Positions count utf-16 units, as the protocol
 //! does.
 
-import { endsWith, indexOf, stableSort, startsWith } from "../std/algo"
+import { endsWith, indexOf, stableSort, startsWith, unique } from "../std/algo"
 import { dot, lf, space as blank, tab } from "../std/ascii"
 import { fromCString } from "../std/c"
 import { HashMap } from "../std/collections/hashmap"
@@ -639,11 +639,14 @@ class Server implements Checked {
 		return out
 	}
 
-	/// The fixes of path's errors between from and to, as code actions: the checker's, and for a name not declared an
-	/// import of each module of std or by path that exports it. Then, where it changes them, the organizing of its
-	/// imports (src/format.bob), also as the fix of an import not used there.
+	/// The fixes of path's errors between from and to, as code actions: the checker's, with the imports of the names it
+	/// says they need, and for a name not declared an import of each module of std or by path that exports it. Then,
+	/// where it changes them, the organizing of its imports (src/format.bob), also as the fix of an import not used
+	/// there.
 	private fixes(path: string, from: i32, to: i32): string[] {
 		const src = this.open.get(path) ?? ""
+		const uri = quoted(this.uri(path))
+		const out: string[] = []
 		const fixes: Fix[] = []
 		let exports: Export[] | null = null
 		for (const e of this.errors.filter(e => e.path == path && e.loc.pos <= to && from <= e.loc.end())) {
@@ -656,12 +659,19 @@ class Server implements Checked {
 					}
 				}
 			}
-			if (e.fix != null) {
+			if (e.fix != null && e.needs.length > 0) {
+				const edits = [e.fix!]
+				for (const m of unique(e.needs.map(x => x[0]))) {
+					const ns = e.needs.filter(x => x[0] == m).map(x => x[1])
+					stableSort(ns, (a, b) => a < b)
+					edits.push(this.importing(path, m, ns.join(", ")))
+				}
+				out.push(actionOf(uri, src, e.fix![0], edits, "quickfix"))
+			} else if (e.fix != null) {
 				fixes.push(e.fix!)
 			}
 		}
-		const uri = quoted(this.uri(path))
-		const out = fixes.map(f => action(uri, src, f, "quickfix"))
+		out.push(...fixes.map(f => action(uri, src, f, "quickfix")))
 		const o = organized(src)
 		if (o != null && src.slice(o[0].pos, o[0].end()) != o[1]) {
 			const f: Fix = ["Organize imports", o[0], o[1]]
@@ -901,8 +911,12 @@ function spec(path: string, m: string): string {
 function edit(src: string, f: Fix): string { return `{"range":${range(src, f[1])},"newText":${quoted(f[2])}}` }
 
 /// A fix of the module at uri, of source src, as a code action of a kind.
-function action(uri: string, src: string, f: Fix, kind: string): string {
-	return `{"title":${quoted(f[0])},"kind":"${kind}","edit":{"changes":{${uri}:[${edit(src, f)}]}}}`
+function action(uri: string, src: string, f: Fix, kind: string): string { return actionOf(uri, src, f[0], [f], kind) }
+
+/// Edits fs of the module at uri, of source src, as one code action of a kind, titled title.
+function actionOf(uri: string, src: string, title: string, fs: Fix[], kind: string): string {
+	const edits = fs.map(f => edit(src, f)).join(",")
+	return `{"title":${quoted(title)},"kind":"${kind}","edit":{"changes":{${uri}:[${edits}]}}}`
 }
 
 /// Whether src holds text, not as the start of a longer name.
