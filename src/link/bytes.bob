@@ -1,11 +1,13 @@
 //! The bytes of files, as the formats' readers and writers take them apart and put them together.
 
-import { trap } from "../../builtin/mem"
+import { elements } from "../../builtin/array"
+import { addr, memcpy, trap } from "../../builtin/mem"
+import { bytesAt, copy as copyString } from "../../builtin/string"
 import { isDigit, zero } from "../../std/ascii"
-import { indexOf } from "../../std/algo"
+import { indexOf, sort } from "../../std/algo"
 import { CryptoError } from "../../std/crypto/error"
 import * as hash from "../../std/crypto/hash"
-import { get, set } from "../../std/encoding/binary"
+import { get, put as putInt } from "../../std/encoding/binary"
 import { makeTempDir, mapFile, open, removeAll } from "../../std/fs"
 import { File } from "../../std/io"
 import { min } from "../../std/math"
@@ -34,17 +36,75 @@ export class Bytes {
 	/// The n bytes at at, little-endian.
 	get(at: u64, n: i32): u64 {
 		const end = at + (n as u64) - 1
-		if (at >> 12 == end >> 12 && this.written(at)) {
-			return get(this.pages[(at >> 12) as i32], (at & 0xfff) as i32, n)
-		}
-		if (!this.written(at) && !this.written(end) && end < (this.file.length as u64)) {
-			return u(this.file, at as i32, n)
+		if (at >> 12 == end >> 12) {
+			const p = (at >> 12) as i32
+			if (p < this.pages.length && this.pages[p].length > 0) {
+				const page = this.pages[p]
+				const off = (at & 0xfff) as i32
+				if (n == 8 || n == 4) {
+					let v: u64[1]
+					v[0] = 0
+					memcpy(addr(v), elements(addr(page)) + (off as u64), n as u64)
+					return v[0]
+				}
+				return get(page, off, n)
+			}
+			const flen = this.file.length as u64
+			if (at >= flen) {
+				return 0
+			}
+			if (end < flen) {
+				return u(this.file, at as i32, n)
+			}
+		} else if (!this.written(at) && !this.written(end)) {
+			const flen = this.file.length as u64
+			if (at >= flen) {
+				return 0
+			}
+			if (end < flen) {
+				return u(this.file, at as i32, n)
+			}
 		}
 		return u(this.slice(at, end + 1), 0, n)
 	}
 
 	/// Puts v's low n bytes at at, little-endian, if they are not there.
 	put(at: u64, v: u64, n: i32) {
+		const end = at + (n as u64) - 1
+		if (at >> 12 == end >> 12) {
+			const p = (at >> 12) as i32
+			const off = (at & 0xfff) as i32
+			if (p < this.pages.length && this.pages[p].length > 0) {
+				const page = this.pages[p]
+				if (n == 8 || n == 4) {
+					let x: u64[1] = [v]
+					memcpy(elements(addr(page)) + (off as u64), addr(x), n as u64)
+				} else {
+					putInt(page, off, v, n)
+				}
+				return
+			}
+			const flen = this.file.length as u64
+			if (at >= flen) {
+				if (v == 0) {
+					return
+				}
+			} else if (end < flen) {
+				if (u(this.file, at as i32, n) == v) {
+					return
+				}
+			} else if (this.get(at, n) == v) {
+				return
+			}
+			const page = this.page(at)
+			if (n == 8 || n == 4) {
+				let x: u64[1] = [v]
+				memcpy(elements(addr(page)) + (off as u64), addr(x), n as u64)
+			} else {
+				putInt(page, off, v, n)
+			}
+			return
+		}
 		if (this.get(at, n) != v) {
 			for (const i of 0 ... n - 1) {
 				const a = at + (i as u64)
@@ -56,52 +116,104 @@ export class Bytes {
 	/// Puts the bytes of s at at, on the pages they are not on yet.
 	set(at: u64, s: string) {
 		let i = 0
-		while (i < s.length) {
+		const len = s.length
+		const flen = this.file.length as u64
+		while (i < len) {
 			const a = at + (i as u64)
-			const part = s.slice(i, min(s.length, i + 4096 - ((a & 0xfff) as i32)))
-			if (!this.holds(a, part)) {
-				set(this.page(a), (a & 0xfff) as i32, part)
+			const off = (a & 0xfff) as i32
+			const n = min(len - i, 4096 - off)
+			const p = (a >> 12) as i32
+			if (p < this.pages.length && this.pages[p].length > 0) {
+				const page = this.pages[p]
+				memcpy(elements(addr(page)) + (off as u64), bytesAt(addr(s)) + (i as u64), n as u64)
+			} else if (a >= flen) {
+				let nz = false
+				for (const j of 0 ... n - 1) {
+					if (s[i + j] != 0) {
+						nz = true
+						break
+					}
+				}
+				if (nz) {
+					const page = this.page(a)
+					memcpy(elements(addr(page)) + (off as u64), bytesAt(addr(s)) + (i as u64), n as u64)
+				}
+			} else {
+				const part = s.slice(i, i + n)
+				if (this.under(a, a + (n as u64)) != part) {
+					const page = this.page(a)
+					memcpy(elements(addr(page)) + (off as u64), bytesAt(addr(s)) + (i as u64), n as u64)
+				}
 			}
-			i += part.length
+			i += n
 		}
 	}
 
-	/// Whether the bytes at at, on one page, are s already.
-	private holds(at: u64, s: string): bool {
-		if (!this.written(at)) {
-			return this.under(at, at + (s.length as u64)) == s
-		}
-		const page = this.pages[(at >> 12) as i32]
-		for (const i of 0 ... s.length - 1) {
-			if (page[((at & 0xfff) as i32) + i] != s[i]) {
-				return false
+	/// Zeros n bytes at at without dirtying unwritten pages past file.
+	zero(at: u64, n: u64) {
+		let cur = at
+		const end = at + n
+		const flen = this.file.length as u64
+		while (cur < end) {
+			const off = (cur & 0xfff) as i32
+			const step = min(end - cur, (4096 - off) as u64)
+			const p = (cur >> 12) as i32
+			if (p < this.pages.length && this.pages[p].length > 0) {
+				const page = this.pages[p]
+				memcpy(elements(addr(page)) + (off as u64), bytesAt(addr(zeroPage)), step)
+			} else if (cur < flen) {
+				const part = this.under(cur, cur + step)
+				if (part != zeros(step as i32)) {
+					const page = this.page(cur)
+					memcpy(elements(addr(page)) + (off as u64), bytesAt(addr(zeroPage)), step)
+				}
 			}
+			cur += step
 		}
-		return true
 	}
 
 	/// The bytes from from to to.
 	slice(from: u64, to: u64): string {
-		let s = ""
+		if (from >= to) {
+			return ""
+		}
+		const len = to - from
+		if (from >> 12 == (to - 1) >> 12) {
+			const p = (from >> 12) as i32
+			if (p < this.pages.length && this.pages[p].length > 0) {
+				return copyString(elements(addr(this.pages[p])) + (from & 0xfff), len as i64)
+			}
+			return this.under(from, to)
+		}
+		// If no page in [from, to) is written, share the file's bytes directly.
+		let anyWritten = false
+		const p0 = (from >> 12) as i32
+		const p1 = min(((to - 1) >> 12) as i32, this.pages.length - 1)
+		for (const p of p0 ... p1) {
+			if (this.pages[p].length > 0) {
+				anyWritten = true
+				break
+			}
+		}
+		if (!anyWritten) {
+			return this.under(from, to)
+		}
+		const buf = new u8[](len as i32)
+		const flen = this.file.length as u64
 		let at = from
 		while (at < to) {
-			let end = min(to, (at | 0xfff) + 1)
-			let part = ""
-			if (this.written(at)) {
-				const page = this.pages[(at >> 12) as i32]
-				part = String.fromBytes(if (end - at == 4096) page
-					else page.slice((at & 0xfff) as i32, (end - (at & ~0xfff)) as i32))
-			} else {
-				while (end < to && !this.written(end)) {
-					end = min(to, end + 4096)
-				}
-				part = this.under(at, end)
+			const end = min(to, (at | 0xfff) + 1)
+			const step = end - at
+			const p = (at >> 12) as i32
+			if (p < this.pages.length && this.pages[p].length > 0) {
+				memcpy(elements(addr(buf)) + (at - from), elements(addr(this.pages[p])) + (at & 0xfff), step)
+			} else if (at < flen) {
+				const copyLen = min(end, flen) - at
+				memcpy(elements(addr(buf)) + (at - from), bytesAt(addr(this.file)) + at, copyLen)
 			}
-			// The first part as it is, which of a file's bytes shares them.
-			s = if (at == from) part else s + part
 			at = end
 		}
-		return s
+		return String.fromBytes(buf)
 	}
 
 	/// The file's bytes from from to to.
@@ -121,10 +233,11 @@ export class Bytes {
 		if (this.pages[p].length == 0) {
 			const from = at & ~0xfff
 			const n = this.file.length as u64
-			this.pages[p] = new u8[](4096)
+			const page = new u8[](4096)
+			this.pages[p] = page
 			this.dirty.push(p as u64)
 			if (from < n) {
-				set(this.pages[p], 0, this.file.slice(from as i32, min(n, from + 4096) as i32))
+				memcpy(elements(addr(page)), bytesAt(addr(this.file)) + from, min(n - from, 4096))
 			}
 		}
 		return this.pages[p]
@@ -217,10 +330,35 @@ export function store(f: File, bytes: Bytes) {
 	const first = bytes.slice(0, min(4096, bytes.length)).copy() // not the file's, which this may write
 	f.writeAt(0, zeros(first.length))
 	const end = (bytes.length + 0xfff) >> 12
+	const ps: u64[] = []
 	for (const p of bytes.dirty) {
 		if (p > 0 && p + 1 < end) {
-			f.writeAt(p << 12, bytes.pages[p as i32])
+			ps.push(p)
 		}
+	}
+	sort(ps)
+	const maxPages = 256
+	let buf: u8[] | null = null
+	let i = 0
+	while (i < ps.length) {
+		let j = i + 1
+		while (j < ps.length && j - i < maxPages && ps[j] == ps[j - 1] + 1) {
+			j++
+		}
+		const count = j - i
+		if (count == 1) {
+			f.writeAt(ps[i] << 12, bytes.pages[ps[i] as i32])
+		} else {
+			if (buf == null) {
+				buf = new u8[](maxPages * 4096)
+			}
+			const dst = elements(addr(buf!))
+			for (const k of 0 ... count - 1) {
+				memcpy(dst + ((k * 4096) as u64), elements(addr(bytes.pages[ps[i + k] as i32])), 4096)
+			}
+			f.writeAt(ps[i] << 12, if (count == maxPages) buf! else buf!.slice(0, count * 4096))
+		}
+		i = j
 	}
 	if (end > 1) {
 		f.writeAt((end - 1) << 12, bytes.slice((end - 1) << 12, bytes.length))

@@ -1821,7 +1821,11 @@ export class Linker {
 			name += (n.name.length + 2) as u64
 		}
 		const records = new Writer()
-		for (const u of ks.map(k => this.held(k)).filter(u => u.blocks.length == 0 && u.object.name != "")) {
+		for (const k of ks) {
+			const u = this.held(k)
+			if (u.blocks.length != 0 || u.object.name == "") {
+				continue
+			}
 			const what = u.object.name
 			// Its fixups a later link sets again: of a shared name, or a pointer or Desc, which the image's lists drop with it,
 			// or through a veneer.
@@ -1836,7 +1840,14 @@ export class Linker {
 			for (const i of 0 ... u.at.length - 1) {
 				at.push(if (u.object.sections[i].kind == Debug && u.at[i] != dropped) 0 else u.at[i])
 			}
-			u.encoded = record(records, u.object, at, again, u.names.map(g => if (g < this.shared) g else -1), u.frozen)
+			let sharedNames = u.names
+			for (const g of u.names) {
+				if (g >= this.shared) {
+					sharedNames = u.names.map(x => if (x < this.shared) x else -1)
+					break
+				}
+			}
+			u.encoded = record(records, u.object, at, again, sharedNames, u.frozen)
 			const debug = this.debugBlock(u)
 			u.debug = if (debug == "") [0, 0] else this.block(kept, debug, what)
 			u.blocks = [this.block(kept, u.encoded, what),
@@ -1844,6 +1855,7 @@ export class Linker {
 			// Not those whose address a later link may change: of a thread's copy; nor marks, named `~...`, which no debugger
 			// or profiler has a use for. Each with the index of its shared name, whose name the symbol table's is, else -1.
 			const syms: [Symbol, i32][] = []
+			let hasPrivate = false
 			for (const j of 0 ... u.object.symbols.length - 1) {
 				const x = u.object.symbols[j]
 				const sec = if (x.section >= 0) u.object.sections[x.section] else null
@@ -1854,21 +1866,27 @@ export class Linker {
 					&& u.at[x.section] != dropped
 					&& sec.kind < Kept
 					&& sec.kind != Thread) {
-					syms.push([new Symbol(x.name, x.binding, 0, u.at[x.section] + x.value, x.size),
-						if (u.names[j] < this.shared) u.names[j] else -1])
+					const g = if (u.names[j] < this.shared) u.names[j] else -1
+					if (g < 0) {
+						hasPrivate = true
+					}
+					syms.push([new Symbol(x.name, x.binding, 0, u.at[x.section] + x.value, x.size), g])
 				}
 			}
 			if (syms.length > 0) {
 				const size = this.format.symbol * (syms.length as u64)
 				u.blocks.push([this.room(table, 1, from => from + size, what), size])
-				u.blocks.push(this.block(kept, syms.filter(e => e[1] < 0).map(e => `_${e[0].name}\x00`).join(""), what))
+				const privateNames = if (!hasPrivate) "" else syms.filter(e => e[1] < 0).map(e => `_${e[0].name}\x00`).join("")
+				u.blocks.push(this.block(kept, privateNames, what))
 				const names: u64[] = []
+				const rawSyms: Symbol[] = []
 				let at = u.blocks[3][0]
 				for (const [x, g] of syms) {
+					rawSyms.push(x)
 					names.push(if (g >= 0) this.entry(g).at - 1 else at)
 					at += if (g >= 0) 0 else (x.name.length + 2) as u64
 				}
-				image.symbols.push([syms.map(e => e[0]), u.blocks[2][0], names])
+				image.symbols.push([rawSyms, u.blocks[2][0], names])
 			}
 		}
 		// The table of units, made anew once over half full, of room for 4 times as many: of the slots taken, and the
@@ -1880,9 +1898,14 @@ export class Linker {
 			while (cap < 4 * count) {
 				cap *= 2
 			}
-			const entries = this.bytes.slice(was + 12 * old, was + 12 * old + unitEntry * had)
-			const b = zeros((12 * cap) as i32) + entries + zeros((unitEntry * (cap / 2 - had)) as i32)
-			s.units = [this.block(kept, b, "units")[0], cap, 0]
+			const total = 12 * cap + unitEntry * (cap / 2)
+			const base = this.room(kept, 1, from => from + total, "units")
+			this.bytes.zero(base, 12 * cap)
+			if (had > 0) {
+				this.bytes.set(base + 12 * cap, this.bytes.slice(was + 12 * old, was + 12 * old + unitEntry * had))
+			}
+			this.bytes.zero(base + 12 * cap + unitEntry * had, unitEntry * (cap / 2 - had))
+			s.units = [base, cap, 0]
 			for (const i of 0 ... (old as i32) - 1) {
 				const p = was + 12 * (i as u64)
 				if (this.bytes.get(p + 8, 4) != 0) {
@@ -1899,13 +1922,27 @@ export class Linker {
 			if (k >= this.loaded && k > 0) {
 				// That of a unit of its key unlinked, if any, as a key's chain is as long as it has units.
 				const h = this.hash(key(u.object.name))
-				const p = this.vacant(h, p => {
-					const j = (this.bytes.get(p + 8, 4) as i32) - 1
-					return this.bytes.get(p, 8) == h
-						&& j < this.loaded
-						&& this.units[j] != null
-						&& this.units[j]!.object.name == ""
-				})
+				let p: u64 = 0
+				if (this.loaded == 0) {
+					const uat = s.units[0]
+					const ucap = s.units[1]
+					let idx = (h ^ h >> 32) & (ucap - 1)
+					while (true) {
+						p = uat + 12 * idx
+						if (this.bytes.get(p + 8, 4) == 0) {
+							break
+						}
+						idx = (idx + 1) & (ucap - 1)
+					}
+				} else {
+					p = this.vacant(h, p => {
+						const j = (this.bytes.get(p + 8, 4) as i32) - 1
+						return this.bytes.get(p, 8) == h
+							&& j < this.loaded
+							&& this.units[j] != null
+							&& this.units[j]!.object.name == ""
+					})
+				}
 				this.bytes.put(p, h, 8)
 				this.bytes.put(p + 8, (k + 1) as u64, 4)
 				if (u.object.sections.some(x => x.group != "")) {
@@ -2359,14 +2396,15 @@ export class Linker {
 	/// The index of the shared Name of name, made if there is none.
 	private name(name: string): i32 {
 		const h = this.hash(name)
-		const g = this.id(this.slot(h))
+		let p = this.slot(h)
+		const g = this.id(p)
 		if (g >= 0) {
 			return g
 		}
 		if (2 * ((this.names.length as u64) + 1) > this.cap) {
 			this.grow()
+			p = this.slot(h)
 		}
-		const p = this.slot(h)
 		this.table.put(p, h, 8)
 		this.table.put(p + 8, (this.names.length as u64) + 1, 4)
 		this.touched.push(this.names.length)
@@ -2395,7 +2433,21 @@ export class Linker {
 	}
 
 	/// Where the table's slot of hash h is, of 12 bytes: h and the index of its name plus 1; else the free one it takes.
-	private slot(h: u64): u64 { return this.probe(this.table, this.at, this.cap, h, p => this.table.get(p, 8) == h) }
+	private slot(h: u64): u64 {
+		const b = this.table
+		const at = this.at
+		const cap = this.cap
+		let i = (h ^ h >> 32) & (cap - 1)
+		for (const _ of 1 ... (cap as i32)) {
+			const p = at + 12 * i
+			if (b.get(p + 8, 4) == 0 || b.get(p, 8) == h) {
+				return p
+			}
+			i = (i + 1) & (cap - 1)
+		}
+		this.broken = true
+		return at
+	}
 
 	/// The slot of hash h of the table at at in b, of cap slots of 12 bytes, whose last 4 are 0 if it is free: the first
 	/// from where h starts that is free or stop takes.
@@ -2478,19 +2530,36 @@ export function key(name: string): string {
 /// Orders o's symbols with a name before the local ones, as a kept image's records and links have them; o is the
 /// object as given (Linker.add), which this changes.
 function ordered(o: Object) {
-	const order: i32[] = []
-	for (const local of [false, true]) {
-		for (const j of 0 ... o.symbols.length - 1) {
-			if ((o.symbols[j].binding == Local) == local) {
-				order.push(j)
-			}
+	const syms = o.symbols
+	const n = syms.length
+	let seenLocal = false
+	let need = false
+	for (const j of 0 ... n - 1) {
+		if (syms[j].binding == Local) {
+			seenLocal = true
+		} else if (seenLocal) {
+			need = true
+			break
 		}
 	}
-	const index = new i32[](order.length)
-	for (const i of 0 ... order.length - 1) {
-		index[order[i]] = i
+	if (!need) {
+		return
 	}
-	o.symbols = order.map(j => o.symbols[j])
+	const out: Symbol[] = []
+	const index = new i32[](n)
+	for (const j of 0 ... n - 1) {
+		if (syms[j].binding != Local) {
+			index[j] = out.length
+			out.push(syms[j])
+		}
+	}
+	for (const j of 0 ... n - 1) {
+		if (syms[j].binding == Local) {
+			index[j] = out.length
+			out.push(syms[j])
+		}
+	}
+	o.symbols = out
 	for (const sec of o.sections) {
 		for (const f of sec.fixups) {
 			f.symbol = index[f.symbol]
