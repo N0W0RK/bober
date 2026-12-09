@@ -35,6 +35,18 @@ index 3e8c91b..c3d84e7 100644
  endif()
  
  # GCC silently accepts any -Wno-<foo> option, but warns about those options
+diff --git a/lldb/include/lldb/lldb-enumerations.h b/lldb/include/lldb/lldb-enumerations.h
+index d8c1892..5f4b7d6 100644
+--- a/lldb/include/lldb/lldb-enumerations.h
++++ b/lldb/include/lldb/lldb-enumerations.h
+@@ -667,6 +667,7 @@ enum LanguageType {
+   // be used as indexes into array g_languages.
+   /// Mips_Assembler.
+   eLanguageTypeMipsAssembler,
++  eLanguageTypeBober, ///< DW_LANG 0xb0b0.
+   eNumLanguageTypes
+ };
+ 
 diff --git a/lldb/source/API/CMakeLists.txt b/lldb/source/API/CMakeLists.txt
 index 1ba89da..d2145df 100644
 --- a/lldb/source/API/CMakeLists.txt
@@ -94,6 +106,25 @@ index 030fceb..88d5fe8 100644
 +  # bober's own linker and the older lld that links it synthesize no selector stubs
 +  -fno-objc-msgsend-selector-stubs -fno-objc-msgsend-class-selector-stubs
    -Wno-deprecated-declarations)
+diff --git a/lldb/source/Interpreter/CommandInterpreter.cpp b/lldb/source/Interpreter/CommandInterpreter.cpp
+index 6d36147..68552ce 100644
+--- a/lldb/source/Interpreter/CommandInterpreter.cpp
++++ b/lldb/source/Interpreter/CommandInterpreter.cpp
+@@ -500,13 +500,9 @@ void CommandInterpreter::Initialize() {
+   if (cmd_obj_sp) {
+     alias_arguments_vector_sp = std::make_shared<OptionArgVector>();
+ #if defined(__APPLE__)
+-#if TARGET_OS_IPHONE
++    // arguments not expanded by a shell, as bober ships no lldb-argdumper
+     AddAlias("r", cmd_obj_sp, "--");
+     AddAlias("run", cmd_obj_sp, "--");
+-#else
+-    AddAlias("r", cmd_obj_sp, "--shell-expand-args true --");
+-    AddAlias("run", cmd_obj_sp, "--shell-expand-args true --");
+-#endif
+ #else
+     StreamString defaultshell;
+     defaultshell.Printf("--shell=%s --",
 diff --git a/lldb/source/Plugins/CMakeLists.txt b/lldb/source/Plugins/CMakeLists.txt
 index 7465c22..de661d1 100644
 --- a/lldb/source/Plugins/CMakeLists.txt
@@ -302,17 +333,248 @@ index 1c47ba8..d178930 100644
  add_subdirectory(MainThreadChecker)
  add_subdirectory(TSan)
  add_subdirectory(UBSan)
+diff --git a/lldb/source/Plugins/Language/Bober/BoberLanguage.cpp b/lldb/source/Plugins/Language/Bober/BoberLanguage.cpp
+new file mode 100644
+index 0000000..df20aa9
+--- /dev/null
++++ b/lldb/source/Plugins/Language/Bober/BoberLanguage.cpp
+@@ -0,0 +1,156 @@
++//===-- BoberLanguage.cpp -------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "BoberLanguage.h"
++
++#include "lldb/Core/PluginManager.h"
++#include "lldb/DataFormatters/DataVisualization.h"
++#include "lldb/DataFormatters/FormattersHelpers.h"
++#include "lldb/DataFormatters/StringPrinter.h"
++#include "lldb/Target/Process.h"
++#include "lldb/Target/Target.h"
++#include "lldb/Utility/DataBufferHeap.h"
++#include "lldb/ValueObject/ValueObject.h"
++#include "llvm/Support/ErrorExtras.h"
++
++using namespace lldb;
++using namespace lldb_private;
++using namespace lldb_private::formatters;
++
++LLDB_PLUGIN_DEFINE(BoberLanguage)
++
++void BoberLanguage::Initialize() {
++  PluginManager::RegisterPlugin(GetPluginNameStatic(), "Bober Language",
++                                CreateInstance);
++}
++
++void BoberLanguage::Terminate() {
++  PluginManager::UnregisterPlugin(CreateInstance);
++}
++
++Language *BoberLanguage::CreateInstance(LanguageType language) {
++  return language == eLanguageTypeBober ? new BoberLanguage() : nullptr;
++}
++
++bool BoberLanguage::IsNilReference(ValueObject &valobj) {
++  if (!valobj.GetCompilerType().IsPointerOrReferenceType())
++    return false;
++  bool success = true;
++  return valobj.GetValueAsUnsigned(0, &success) == 0 && success;
++}
++
++/// A string's text: up to 15 bytes in place after a length byte, else after
++/// 0xff and a 7-byte length, the address of its bytes in the buffer the ref
++/// refers to, or of them if the ref is null.
++static bool StringSummaryProvider(ValueObject &valobj, Stream &stream,
++                                  const TypeSummaryOptions &) {
++  DataExtractor data;
++  Status error;
++  if (valobj.GetData(data, error) != 24)
++    return false;
++  offset_t offset = 0;
++  uint64_t head = data.GetU64(&offset);
++  uint64_t bytes = data.GetU64(&offset);
++  uint64_t ref = data.GetU64(&offset);
++  bool in_place = (head & 0xff) != 0xff;
++  uint64_t size = in_place ? head & 0xff : head >> 8;
++  if (in_place && size > 15)
++    return false;
++
++  // Capped always, as a string not yet set may claim any length.
++  StringPrinter::ReadBufferAndDumpToStreamOptions options(valobj);
++  uint64_t max_size = valobj.GetTargetSP()->GetMaximumSizeOfStringSummary();
++  if (size > max_size) {
++    size = max_size;
++    options.SetIsTruncated(true);
++  }
++  if (in_place) {
++    options.SetData(DataExtractor(data, 1, size));
++  } else {
++    ProcessSP process_sp = valobj.GetProcessSP();
++    if (!process_sp)
++      return false;
++    auto buffer_sp = std::make_shared<DataBufferHeap>(size, 0);
++    if (process_sp->ReadMemory(ref + bytes, buffer_sp->GetBytes(), size,
++                               error) != size)
++      return false;
++    options.SetData(DataExtractor(buffer_sp, data.GetByteOrder(),
++                                  data.GetAddressByteSize()));
++  }
++  options.SetStream(&stream);
++  options.SetPrefixToken(nullptr);
++  options.SetQuote('"');
++  options.SetSourceSize(size);
++  options.SetZeroTermination(StringPrinter::ZeroTermination::Ignore);
++  return StringPrinter::ReadBufferAndDumpToStream<
++      StringPrinter::StringElementType::UTF8>(options);
++}
++
++namespace {
++/// An array's elements, the `length` values its member `data` points to.
++class ArrayFrontEnd : public SyntheticChildrenFrontEnd {
++public:
++  ArrayFrontEnd(ValueObject &backend) : SyntheticChildrenFrontEnd(backend) {}
++
++  llvm::Expected<uint32_t> CalculateNumChildren() override { return m_length; }
++
++  ValueObjectSP GetChildAtIndex(uint32_t idx) override {
++    return m_data ? m_data->GetSyntheticArrayMember(idx, true) : nullptr;
++  }
++
++  ChildCacheState Update() override {
++    ValueObjectSP length_sp = m_backend.GetChildMemberWithName("length");
++    m_length = length_sp ? length_sp->GetValueAsUnsigned(0) : 0;
++    // A child lives as long as its parent, the backend.
++    m_data = m_backend.GetChildMemberWithName("data").get();
++    return ChildCacheState::eRefetch;
++  }
++
++  llvm::Expected<size_t>
++  GetIndexOfChildWithName(llvm::StringRef name) override {
++    if (std::optional<size_t> idx = ExtractIndexFromString(name))
++      return *idx;
++    return llvm::createStringErrorV("no child named '{0}'", name);
++  }
++
++private:
++  ValueObject *m_data = nullptr;
++  uint32_t m_length = 0;
++};
++} // namespace
++
++static SyntheticChildrenFrontEnd *
++ArrayFrontEndCreator(CXXSyntheticChildren *, ValueObjectSP valobj_sp) {
++  return valobj_sp ? new ArrayFrontEnd(*valobj_sp) : nullptr;
++}
++
++TypeCategoryImplSP BoberLanguage::GetFormatters() {
++  static llvm::once_flag g_initialize;
++  static TypeCategoryImplSP g_category;
++  llvm::call_once(g_initialize, [this]() {
++    DataVisualization::Categories::GetCategory(GetPluginName(), g_category);
++    if (!g_category)
++      return;
++    TypeSummaryImpl::Flags summary_flags;
++    summary_flags.SetCascades(true).SetSkipPointers(false).SetSkipReferences(
++        false);
++    AddCXXSummary(
++        g_category, StringSummaryProvider, "bober string", "string",
++        TypeSummaryImpl::Flags(summary_flags).SetDontShowChildren(true));
++    AddStringSummary(g_category, "length=${svar%#}", "\\[\\]$", summary_flags,
++                     true);
++    SyntheticChildren::Flags synth_flags;
++    synth_flags.SetCascades(true)
++        .SetSkipPointers(false)
++        .SetSkipReferences(false)
++        .SetFrontEndWantsDereference();
++    AddCXXSynthetic(g_category, ArrayFrontEndCreator, "bober array", "\\[\\]$",
++                    synth_flags, true);
++  });
++  return g_category;
++}
+diff --git a/lldb/source/Plugins/Language/Bober/BoberLanguage.h b/lldb/source/Plugins/Language/Bober/BoberLanguage.h
+new file mode 100644
+index 0000000..a035c4a
+--- /dev/null
++++ b/lldb/source/Plugins/Language/Bober/BoberLanguage.h
+@@ -0,0 +1,47 @@
++//===-- BoberLanguage.h -----------------------------------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLDB_SOURCE_PLUGINS_LANGUAGE_BOBER_BOBERLANGUAGE_H
++#define LLDB_SOURCE_PLUGINS_LANGUAGE_BOBER_BOBERLANGUAGE_H
++
++#include "lldb/Target/Language.h"
++
++namespace lldb_private {
++
++/// Bober's null and its formatters: a string as its text, an array as its
++/// elements.
++class BoberLanguage : public Language {
++public:
++  lldb::LanguageType GetLanguageType() const override {
++    return lldb::eLanguageTypeBober;
++  }
++
++  bool IsSourceFile(llvm::StringRef file_path) const override {
++    return file_path.ends_with(".bob");
++  }
++
++  bool IsNilReference(ValueObject &valobj) override;
++
++  llvm::StringRef GetNilReferenceSummaryString() override { return "null"; }
++
++  lldb::TypeCategoryImplSP GetFormatters() override;
++
++  static void Initialize();
++
++  static void Terminate();
++
++  static Language *CreateInstance(lldb::LanguageType language);
++
++  static llvm::StringRef GetPluginNameStatic() { return "bober"; }
++
++  llvm::StringRef GetPluginName() override { return GetPluginNameStatic(); }
++};
++
++} // namespace lldb_private
++
++#endif // LLDB_SOURCE_PLUGINS_LANGUAGE_BOBER_BOBERLANGUAGE_H
+diff --git a/lldb/source/Plugins/Language/Bober/CMakeLists.txt b/lldb/source/Plugins/Language/Bober/CMakeLists.txt
+new file mode 100644
+index 0000000..21091cb
+--- /dev/null
++++ b/lldb/source/Plugins/Language/Bober/CMakeLists.txt
+@@ -0,0 +1,9 @@
++add_lldb_library(lldbPluginBoberLanguage PLUGIN
++  BoberLanguage.cpp
++
++  LINK_LIBS
++    lldbCore
++    lldbDataFormatters
++    lldbTarget
++    lldbValueObject
++)
 diff --git a/lldb/source/Plugins/Language/CMakeLists.txt b/lldb/source/Plugins/Language/CMakeLists.txt
-index d14564b..b0af3a1 100644
+index d14564b..179a468 100644
 --- a/lldb/source/Plugins/Language/CMakeLists.txt
 +++ b/lldb/source/Plugins/Language/CMakeLists.txt
-@@ -4,9 +4,6 @@ set_property(DIRECTORY PROPERTY LLDB_TOLERATED_PLUGIN_DEPENDENCIES
+@@ -4,9 +4,7 @@ set_property(DIRECTORY PROPERTY LLDB_TOLERATED_PLUGIN_DEPENDENCIES
    TypeSystem
  )
  
 -add_subdirectory(CPlusPlus)
 -add_subdirectory(ObjC)
 -add_subdirectory(ObjCPlusPlus)
++add_subdirectory(Bober)
  add_subdirectory(Fortran)
  add_subdirectory(Rust)
  add_subdirectory(D)
@@ -544,10 +806,10 @@ index 3516528..05405b1 100644
 -add_subdirectory(PDB)
  add_subdirectory(Symtab)
 diff --git a/lldb/source/Plugins/SymbolFile/DWARF/CMakeLists.txt b/lldb/source/Plugins/SymbolFile/DWARF/CMakeLists.txt
-index 7aacc50..7b9c0db 100644
+index 7aacc50..06f8ef9 100644
 --- a/lldb/source/Plugins/SymbolFile/DWARF/CMakeLists.txt
 +++ b/lldb/source/Plugins/SymbolFile/DWARF/CMakeLists.txt
-@@ -10,12 +10,12 @@ lldb_tablegen(SymbolFileDWARFProperties.json -dump-json
+@@ -10,12 +10,13 @@ lldb_tablegen(SymbolFileDWARFProperties.json -dump-json
    SOURCE SymbolFileDWARFProperties.td
    TARGET LLDBPluginSymbolFileDWARFPropertiesJsonGen)
  
@@ -558,10 +820,11 @@ index 7aacc50..7b9c0db 100644
    DIERef.cpp
    DWARFASTParser.cpp
 -  DWARFASTParserClang.cpp
++  DWARFASTParserBober.cpp
    DWARFASTParserFortran.cpp
    DWARFAttribute.cpp
    DWARFBaseDIE.cpp
-@@ -55,13 +55,6 @@ add_lldb_library(lldbPluginSymbolFileDWARF PLUGIN
+@@ -55,13 +56,6 @@ add_lldb_library(lldbPluginSymbolFileDWARF PLUGIN
      lldbTarget
      lldbUtility
      lldbValueObject
@@ -575,6 +838,226 @@ index 7aacc50..7b9c0db 100644
    )
  
  add_dependencies(lldbPluginSymbolFileDWARF
+diff --git a/lldb/source/Plugins/SymbolFile/DWARF/DWARFASTParserBober.cpp b/lldb/source/Plugins/SymbolFile/DWARF/DWARFASTParserBober.cpp
+new file mode 100644
+index 0000000..db01f7a
+--- /dev/null
++++ b/lldb/source/Plugins/SymbolFile/DWARF/DWARFASTParserBober.cpp
+@@ -0,0 +1,134 @@
++//===-- DWARFASTParserBober.cpp -------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "DWARFASTParserBober.h"
++#include "DWARFUnit.h"
++#include "SymbolFileDWARF.h"
++
++#include "lldb/Symbol/CompileUnit.h"
++#include "lldb/Symbol/Function.h"
++
++using namespace lldb;
++using namespace lldb_private;
++using namespace lldb_private::plugin::dwarf;
++using namespace llvm::dwarf;
++
++char DWARFASTParserBober::ID;
++
++/// The type of the DIE's DW_AT_type.
++static CompilerType TargetType(const DWARFDIE &die) {
++  if (DWARFDIE target = die.GetAttributeValueAsReferenceDIE(DW_AT_type))
++    if (Type *type = die.GetDWARF()->ResolveType(target))
++      return type->GetForwardCompilerType();
++  return {};
++}
++
++TypeSP DWARFASTParserBober::ParseTypeFromDWARF(const SymbolContext &sc,
++                                               const DWARFDIE &die,
++                                               bool *type_is_new_ptr) {
++  SymbolFileDWARF *dwarf = die.GetDWARF();
++  if (Type *type = dwarf->GetDIEToType().lookup(die.GetDIE()))
++    return type->shared_from_this();
++
++  ConstString name(die.GetName());
++  uint64_t size = die.GetAttributeValueAsUnsigned(DW_AT_byte_size, 0);
++  CompilerType target = TargetType(die);
++  // Its target may refer to it, and so have made it.
++  if (Type *type = dwarf->GetDIEToType().lookup(die.GetDIE()))
++    return type->shared_from_this();
++  CompilerType type;
++  switch (die.Tag()) {
++  case DW_TAG_base_type:
++    switch (die.GetAttributeValueAsUnsigned(DW_AT_encoding, 0)) {
++    case DW_ATE_signed:
++      type = m_ast.GetBaseType(name, size, eEncodingSint, eFormatDecimal);
++      break;
++    case DW_ATE_unsigned:
++      type = m_ast.GetBaseType(name, size, eEncodingUint, eFormatUnsigned);
++      break;
++    case DW_ATE_float:
++      type = m_ast.GetBaseType(name, size, eEncodingIEEE754, eFormatFloat);
++      break;
++    case DW_ATE_boolean:
++      type = m_ast.GetBaseType(name, size, eEncodingUint, eFormatBoolean);
++      break;
++    }
++    break;
++  case DW_TAG_pointer_type:
++    if (name.IsEmpty())
++      name = ConstString(target ? target.GetTypeName().GetString() + "*"
++                                : "ptr");
++    type = m_ast.CreateType(BoberType::Pointer, name,
++                            die.GetCU()->GetAddressByteSize(), target);
++    break;
++  case DW_TAG_reference_type:
++    // A reference shows as what it refers to.
++    if (name.IsEmpty())
++      name = target.GetTypeName();
++    type = m_ast.CreateType(BoberType::Reference, name,
++                            die.GetCU()->GetAddressByteSize(), target);
++    break;
++  case DW_TAG_typedef:
++    type = m_ast.CreateType(BoberType::Typedef, name, 0, target);
++    break;
++  case DW_TAG_structure_type:
++    type = m_ast.CreateType(BoberType::Struct, name, size, {});
++    break;
++  default:
++    break;
++  }
++  if (!type)
++    return nullptr;
++
++  TypeSP type_sp = dwarf->MakeType(die.GetID(), name, std::nullopt, nullptr,
++                                   LLDB_INVALID_UID, Type::eEncodingIsUID, {},
++                                   type, Type::ResolveState::Full);
++  dwarf->GetDIEToType()[die.GetDIE()] = type_sp.get();
++
++  // The members, which may refer to the type.
++  for (DWARFDIE child : die.children())
++    if (child.Tag() == DW_TAG_member)
++      m_ast.AddMember(
++          type, ConstString(child.GetName()), TargetType(child),
++          child.GetAttributeValueAsUnsigned(DW_AT_data_member_location, 0));
++  if (type_is_new_ptr)
++    *type_is_new_ptr = true;
++  return type_sp;
++}
++
++Function *DWARFASTParserBober::ParseFunctionFromDWARF(CompileUnit &comp_unit,
++                                                      const DWARFDIE &die,
++                                                      AddressRanges ranges) {
++  if (die.Tag() != DW_TAG_subprogram || ranges.empty())
++    return nullptr;
++  const char *name = nullptr;
++  const char *mangled = nullptr;
++  llvm::DWARFAddressRangesVector unused_ranges;
++  std::optional<int> decl_file, decl_line, decl_column, call_file, call_line,
++      call_column;
++  DWARFExpressionList frame_base;
++  if (!die.GetDIENamesAndRanges(name, mangled, unused_ranges, decl_file,
++                                decl_line, decl_column, call_file, call_line,
++                                call_column, &frame_base))
++    return nullptr;
++
++  // The bober name shows, the symbol is not demangled.
++  Mangled func_name;
++  if (mangled)
++    func_name.SetMangledName(ConstString(mangled));
++  if (name)
++    func_name.SetDemangledName(ConstString(name));
++  Address func_addr = ranges[0].GetBaseAddress();
++  auto func_sp = std::make_shared<Function>(
++      &comp_unit, die.GetID(), die.GetID(), func_name, nullptr,
++      std::move(func_addr), std::move(ranges));
++  if (frame_base.IsValid())
++    func_sp->GetFrameBaseExpression() = frame_base;
++  comp_unit.AddFunction(func_sp);
++  return func_sp.get();
++}
+diff --git a/lldb/source/Plugins/SymbolFile/DWARF/DWARFASTParserBober.h b/lldb/source/Plugins/SymbolFile/DWARF/DWARFASTParserBober.h
+new file mode 100644
+index 0000000..37a5af5
+--- /dev/null
++++ b/lldb/source/Plugins/SymbolFile/DWARF/DWARFASTParserBober.h
+@@ -0,0 +1,74 @@
++//===-- DWARFASTParserBober.h -----------------------------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLDB_SOURCE_PLUGINS_SYMBOLFILE_DWARF_DWARFASTPARSERBOBER_H
++#define LLDB_SOURCE_PLUGINS_SYMBOLFILE_DWARF_DWARFASTPARSERBOBER_H
++
++#include "DWARFASTParser.h"
++#include "DWARFDIE.h"
++#include "Plugins/TypeSystem/Bober/TypeSystemBober.h"
++
++/// Makes the types of TypeSystemBober of DWARF, whole: a structure's members
++/// are parsed with it, after it is known, so that they can refer to it.
++class DWARFASTParserBober
++    : public llvm::RTTIExtends<DWARFASTParserBober,
++                               lldb_private::plugin::dwarf::DWARFASTParser> {
++public:
++  static char ID;
++
++  DWARFASTParserBober(lldb_private::TypeSystemBober &ast) : m_ast(ast) {}
++
++  lldb::TypeSP
++  ParseTypeFromDWARF(const lldb_private::SymbolContext &sc,
++                     const lldb_private::plugin::dwarf::DWARFDIE &die,
++                     bool *type_is_new_ptr) override;
++
++  lldb_private::Function *
++  ParseFunctionFromDWARF(lldb_private::CompileUnit &comp_unit,
++                         const lldb_private::plugin::dwarf::DWARFDIE &die,
++                         lldb_private::AddressRanges ranges) override;
++
++  bool CompleteTypeFromDWARF(const lldb_private::plugin::dwarf::DWARFDIE &die,
++                             lldb_private::Type *type,
++                             const lldb_private::CompilerType &type_) override {
++    return true;
++  }
++
++  lldb_private::ConstString ConstructDemangledNameFromDWARF(
++      const lldb_private::plugin::dwarf::DWARFDIE &die) override {
++    return {};
++  }
++
++  lldb_private::CompilerDecl GetDeclForUIDFromDWARF(
++      const lldb_private::plugin::dwarf::DWARFDIE &die) override {
++    return {};
++  }
++
++  lldb_private::CompilerDeclContext GetDeclContextForUIDFromDWARF(
++      const lldb_private::plugin::dwarf::DWARFDIE &die) override {
++    return {};
++  }
++
++  lldb_private::CompilerDeclContext GetDeclContextContainingUIDFromDWARF(
++      const lldb_private::plugin::dwarf::DWARFDIE &die) override {
++    return {};
++  }
++
++  void EnsureAllDIEsInDeclContextHaveBeenParsed(
++      lldb_private::CompilerDeclContext decl_context) override {}
++
++  std::string GetDIEClassTemplateParams(
++      lldb_private::plugin::dwarf::DWARFDIE die) override {
++    return {};
++  }
++
++private:
++  lldb_private::TypeSystemBober &m_ast;
++};
++
++#endif // LLDB_SOURCE_PLUGINS_SYMBOLFILE_DWARF_DWARFASTPARSERBOBER_H
 diff --git a/lldb/source/Plugins/SymbolFile/DWARF/DWARFIndex.cpp b/lldb/source/Plugins/SymbolFile/DWARF/DWARFIndex.cpp
 index c4efc06..dd47acc 100644
 --- a/lldb/source/Plugins/SymbolFile/DWARF/DWARFIndex.cpp
@@ -629,7 +1112,7 @@ index 1dab587..ef95c1c 100644
            // usually the method name without the class or any parameters
            bool is_method = DWARFDIE(&unit, &die).IsMethod();
 diff --git a/lldb/source/Plugins/SymbolFile/DWARF/SymbolFileDWARF.cpp b/lldb/source/Plugins/SymbolFile/DWARF/SymbolFileDWARF.cpp
-index 63f44bf..6c0dca0 100644
+index 63f44bf..f221f82 100644
 --- a/lldb/source/Plugins/SymbolFile/DWARF/SymbolFileDWARF.cpp
 +++ b/lldb/source/Plugins/SymbolFile/DWARF/SymbolFileDWARF.cpp
 @@ -7,7 +7,6 @@
@@ -810,6 +1293,15 @@ index 63f44bf..6c0dca0 100644
  }
  
  lldb_private::ModuleSpecList SymbolFileDWARF::GetSeparateDebugInfoFiles() {
+@@ -4907,6 +4886,8 @@ LanguageType SymbolFileDWARF::LanguageTypeFromDWARF(uint64_t val) {
+   switch (val) {
+   case DW_LANG_Mips_Assembler:
+     return eLanguageTypeMipsAssembler;
++  case 0xb0b0:
++    return eLanguageTypeBober;
+   default:
+     return eLanguageTypeUnknown;
+   }
 diff --git a/lldb/source/Plugins/SystemRuntime/CMakeLists.txt b/lldb/source/Plugins/SystemRuntime/CMakeLists.txt
 index 58fdc06..b43c14b 100644
 --- a/lldb/source/Plugins/SystemRuntime/CMakeLists.txt
@@ -819,17 +1311,990 @@ index 58fdc06..b43c14b 100644
  set_property(DIRECTORY PROPERTY LLDB_TOLERATED_PLUGIN_DEPENDENCIES TypeSystem)
  
 -add_subdirectory(MacOSX)
+diff --git a/lldb/source/Plugins/TypeSystem/Bober/CMakeLists.txt b/lldb/source/Plugins/TypeSystem/Bober/CMakeLists.txt
+new file mode 100644
+index 0000000..1cd1653
+--- /dev/null
++++ b/lldb/source/Plugins/TypeSystem/Bober/CMakeLists.txt
+@@ -0,0 +1,14 @@
++add_lldb_library(lldbPluginTypeSystemBober PLUGIN
++  TypeSystemBober.cpp
++
++  LINK_COMPONENTS
++    Support
++  LINK_LIBS
++    lldbCore
++    lldbExpression
++    lldbSymbol
++    lldbTarget
++    lldbUtility
++    lldbValueObject
++    lldbPluginSymbolFileDWARF
++)
+diff --git a/lldb/source/Plugins/TypeSystem/Bober/TypeSystemBober.cpp b/lldb/source/Plugins/TypeSystem/Bober/TypeSystemBober.cpp
+new file mode 100644
+index 0000000..8169af0
+--- /dev/null
++++ b/lldb/source/Plugins/TypeSystem/Bober/TypeSystemBober.cpp
+@@ -0,0 +1,555 @@
++//===-- TypeSystemBober.cpp -----------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "TypeSystemBober.h"
++
++#include "Plugins/SymbolFile/DWARF/DWARFASTParserBober.h"
++
++#include "lldb/Core/DumpDataExtractor.h"
++#include "lldb/Core/PluginManager.h"
++#include "lldb/Expression/DiagnosticManager.h"
++#include "lldb/Expression/ExpressionVariable.h"
++#include "lldb/Expression/UserExpression.h"
++#include "lldb/Target/StackFrame.h"
++#include "lldb/Target/Target.h"
++#include "lldb/Utility/Stream.h"
++#include "lldb/ValueObject/ValueObject.h"
++#include "llvm/Support/FormatVariadic.h"
++
++using namespace lldb;
++using namespace lldb_private;
++
++LLDB_PLUGIN_DEFINE(TypeSystemBober)
++
++char TypeSystemBober::ID;
++
++TypeSystemBober::TypeSystemBober() = default;
++TypeSystemBober::~TypeSystemBober() = default;
++
++void TypeSystemBober::Initialize() {
++  LanguageSet languages;
++  languages.Insert(eLanguageTypeBober);
++  PluginManager::RegisterPlugin(GetPluginNameStatic(), "bober plug-in",
++                                CreateInstance, languages, languages);
++}
++
++void TypeSystemBober::Terminate() {
++  PluginManager::UnregisterPlugin(CreateInstance);
++}
++
++TypeSystemSP TypeSystemBober::CreateInstance(LanguageType language,
++                                             Module *module, Target *target) {
++  if (language != eLanguageTypeBober)
++    return nullptr;
++  auto ts = std::make_shared<TypeSystemBober>();
++  if (target)
++    ts->m_target_wp = target->shared_from_this();
++  return ts;
++}
++
++plugin::dwarf::DWARFASTParser *TypeSystemBober::GetDWARFParser() {
++  if (!m_dwarf_ast_parser_up)
++    m_dwarf_ast_parser_up = std::make_unique<DWARFASTParserBober>(*this);
++  return m_dwarf_ast_parser_up.get();
++}
++
++/// The type, its typedefs followed.
++static BoberType *Strip(opaque_compiler_type_t type) {
++  auto *t = static_cast<BoberType *>(type);
++  while (t && t->kind == BoberType::Typedef)
++    t = static_cast<BoberType *>(t->target.GetOpaqueQualType());
++  return t;
++}
++
++static bool IsKind(opaque_compiler_type_t type, BoberType::Kind kind) {
++  BoberType *t = Strip(type);
++  return t && t->kind == kind;
++}
++
++CompilerType TypeSystemBober::GetBaseType(ConstString name, uint64_t size,
++                                          Encoding encoding, Format format) {
++  BoberType *&t = m_base_types[name.GetStringRef()];
++  if (!t) {
++    t = m_types
++            .emplace_back(new BoberType{
++                BoberType::Base, name, size, {}, encoding, format})
++            .get();
++  }
++  return Wrap(t);
++}
++
++CompilerType TypeSystemBober::CreateType(BoberType::Kind kind, ConstString name,
++                                         uint64_t size, CompilerType target) {
++  return Wrap(
++      m_types.emplace_back(new BoberType{kind, name, size, target}).get());
++}
++
++void TypeSystemBober::AddMember(const CompilerType &type, ConstString name,
++                                CompilerType member_type, uint64_t offset) {
++  static_cast<BoberType *>(type.GetOpaqueQualType())
++      ->members.push_back({name, member_type, offset});
++}
++
++namespace {
++/// An expression of bober, for now a path to a variable or its parts as
++/// `frame variable` takes it. Compiling bober expressions takes the parsing of
++/// Parse and the running of DoExecute.
++class BoberUserExpression : public UserExpression {
++public:
++  using UserExpression::UserExpression;
++
++  bool Parse(DiagnosticManager &diagnostic_manager, ExecutionContext &exe_ctx,
++             ExecutionPolicy execution_policy, bool keep_result_in_memory,
++             bool generate_debug_info) override {
++    return true;
++  }
++  bool CanInterpret() override { return true; }
++  bool FinalizeJITExecution(DiagnosticManager &diagnostic_manager,
++                            ExecutionContext &exe_ctx,
++                            ExpressionVariableSP &result, addr_t bottom,
++                            addr_t top) override {
++    return true;
++  }
++
++protected:
++  ExpressionResults DoExecute(DiagnosticManager &diagnostic_manager,
++                              ExecutionContext &exe_ctx,
++                              const EvaluateExpressionOptions &options,
++                              UserExpressionSP &shared_ptr_to_me,
++                              ExpressionVariableSP &result) override {
++    StackFrame *frame = exe_ctx.GetFramePtr();
++    if (!frame) {
++      diagnostic_manager.PutString(eSeverityError, "no frame selected");
++      return eExpressionSetupError;
++    }
++    VariableSP var_sp;
++    Status error;
++    ValueObjectSP valobj = frame->GetValueForVariableExpressionPath(
++        m_expr_text, options.GetUseDynamic(),
++        StackFrame::eExpressionPathOptionCheckPtrVsMember, var_sp, error);
++    if (!valobj) {
++      diagnostic_manager.PutString(eSeverityError, error.AsCString());
++      return eExpressionParseError;
++    }
++    result = std::make_shared<ExpressionVariable>();
++    result->m_frozen_sp = valobj;
++    return eExpressionCompleted;
++  }
++};
++} // namespace
++
++UserExpression *TypeSystemBober::GetUserExpression(
++    llvm::StringRef expr, llvm::StringRef prefix, SourceLanguage language,
++    Expression::ResultType desired_type,
++    const EvaluateExpressionOptions &options, ValueObject *ctx_obj) {
++  TargetSP target_sp = m_target_wp.lock();
++  if (!target_sp)
++    return nullptr;
++  return new BoberUserExpression(*target_sp, expr, prefix, language,
++                                 desired_type, options);
++}
++
++bool TypeSystemBober::IsAggregateType(opaque_compiler_type_t type) {
++  return IsKind(type, BoberType::Struct);
++}
++
++bool TypeSystemBober::IsFloatingPointType(opaque_compiler_type_t type) {
++  BoberType *t = Strip(type);
++  return t && t->kind == BoberType::Base && t->encoding == eEncodingIEEE754;
++}
++
++bool TypeSystemBober::IsIntegerType(opaque_compiler_type_t type,
++                                    bool &is_signed) {
++  BoberType *t = Strip(type);
++  if (!t || t->kind != BoberType::Base ||
++      (t->encoding != eEncodingSint && t->encoding != eEncodingUint))
++    return false;
++  is_signed = t->encoding == eEncodingSint;
++  return true;
++}
++
++bool TypeSystemBober::IsPointerType(opaque_compiler_type_t type,
++                                    CompilerType *pointee_type) {
++  if (!IsKind(type, BoberType::Pointer))
++    return false;
++  if (pointee_type)
++    *pointee_type = Strip(type)->target;
++  return true;
++}
++
++bool TypeSystemBober::IsReferenceType(opaque_compiler_type_t type,
++                                      CompilerType *pointee_type,
++                                      bool *is_rvalue) {
++  if (!IsKind(type, BoberType::Reference))
++    return false;
++  if (pointee_type)
++    *pointee_type = Strip(type)->target;
++  if (is_rvalue)
++    *is_rvalue = false;
++  return true;
++}
++
++bool TypeSystemBober::IsPointerOrReferenceType(opaque_compiler_type_t type,
++                                               CompilerType *pointee_type) {
++  return IsPointerType(type, pointee_type) ||
++         IsReferenceType(type, pointee_type, nullptr);
++}
++
++bool TypeSystemBober::IsScalarType(opaque_compiler_type_t type) {
++  return GetTypeInfo(type, nullptr) & eTypeIsScalar;
++}
++
++bool TypeSystemBober::IsTypedefType(opaque_compiler_type_t type) {
++  return type && static_cast<BoberType *>(type)->kind == BoberType::Typedef;
++}
++
++CompilerType TypeSystemBober::GetPointerDiffType(bool is_signed) {
++  return GetBuiltinTypeForEncodingAndBitSize(
++      is_signed ? eEncodingSint : eEncodingUint, 64);
++}
++
++CompilerType TypeSystemBober::GetSizeType() {
++  return GetBuiltinTypeForEncodingAndBitSize(eEncodingUint, 64);
++}
++
++ConstString TypeSystemBober::GetTypeName(opaque_compiler_type_t type,
++                                         bool base_only) {
++  return type ? static_cast<BoberType *>(type)->name : ConstString();
++}
++
++uint32_t TypeSystemBober::GetTypeInfo(opaque_compiler_type_t type,
++                                      CompilerType *pointee_or_element_type) {
++  if (!type)
++    return 0;
++  auto *t = static_cast<BoberType *>(type);
++  if (pointee_or_element_type)
++    *pointee_or_element_type = t->target;
++  switch (t->kind) {
++  case BoberType::Base:
++    switch (t->encoding) {
++    case eEncodingSint:
++      return eTypeIsBuiltIn | eTypeHasValue | eTypeIsScalar | eTypeIsInteger |
++             eTypeIsSigned;
++    case eEncodingIEEE754:
++      return eTypeIsBuiltIn | eTypeHasValue | eTypeIsScalar | eTypeIsFloat;
++    default:
++      return eTypeIsBuiltIn | eTypeHasValue | eTypeIsScalar | eTypeIsInteger;
++    }
++  case BoberType::Struct:
++    return eTypeHasChildren | eTypeIsStructUnion;
++  case BoberType::Pointer:
++    return eTypeHasChildren | eTypeHasValue | eTypeIsPointer;
++  case BoberType::Reference:
++    return eTypeHasChildren | eTypeHasValue | eTypeIsReference;
++  case BoberType::Typedef:
++    return eTypeIsTypedef |
++           GetTypeInfo(t->target.GetOpaqueQualType(), pointee_or_element_type);
++  }
++  return 0;
++}
++
++TypeClass TypeSystemBober::GetTypeClass(opaque_compiler_type_t type) {
++  if (!type)
++    return eTypeClassInvalid;
++  switch (static_cast<BoberType *>(type)->kind) {
++  case BoberType::Base:
++    return eTypeClassBuiltin;
++  case BoberType::Struct:
++    return eTypeClassStruct;
++  case BoberType::Pointer:
++    return eTypeClassPointer;
++  case BoberType::Reference:
++    return eTypeClassReference;
++  case BoberType::Typedef:
++    return eTypeClassTypedef;
++  }
++  return eTypeClassInvalid;
++}
++
++CompilerType TypeSystemBober::GetCanonicalType(opaque_compiler_type_t type) {
++  return type ? Wrap(Strip(type)) : CompilerType();
++}
++
++CompilerType TypeSystemBober::GetPointeeType(opaque_compiler_type_t type) {
++  CompilerType pointee;
++  IsPointerOrReferenceType(type, &pointee);
++  return pointee;
++}
++
++CompilerType TypeSystemBober::GetTypedefedType(opaque_compiler_type_t type) {
++  return IsTypedefType(type) ? static_cast<BoberType *>(type)->target
++                             : CompilerType();
++}
++
++CompilerType TypeSystemBober::GetNonReferenceType(opaque_compiler_type_t type) {
++  CompilerType pointee;
++  if (IsReferenceType(type, &pointee, nullptr))
++    return pointee;
++  return Wrap(static_cast<BoberType *>(type));
++}
++
++CompilerType TypeSystemBober::GetBasicTypeFromAST(BasicType basic_type) {
++  switch (basic_type) {
++  case eBasicTypeBool:
++    return GetBaseType(ConstString("bool"), 1, eEncodingUint, eFormatBoolean);
++  case eBasicTypeInt:
++    return GetBuiltinTypeForEncodingAndBitSize(eEncodingSint, 32);
++  case eBasicTypeUnsignedInt:
++    return GetBuiltinTypeForEncodingAndBitSize(eEncodingUint, 32);
++  case eBasicTypeLong:
++  case eBasicTypeLongLong:
++    return GetBuiltinTypeForEncodingAndBitSize(eEncodingSint, 64);
++  case eBasicTypeUnsignedLong:
++  case eBasicTypeUnsignedLongLong:
++    return GetBuiltinTypeForEncodingAndBitSize(eEncodingUint, 64);
++  case eBasicTypeFloat:
++    return GetBuiltinTypeForEncodingAndBitSize(eEncodingIEEE754, 32);
++  case eBasicTypeDouble:
++    return GetBuiltinTypeForEncodingAndBitSize(eEncodingIEEE754, 64);
++  default:
++    return {};
++  }
++}
++
++CompilerType
++TypeSystemBober::GetBuiltinTypeForEncodingAndBitSize(Encoding encoding,
++                                                     size_t bit_size) {
++  switch (encoding) {
++  case eEncodingSint:
++    return GetBaseType(ConstString(llvm::formatv("i{0}", bit_size).str()),
++                       bit_size / 8, encoding, eFormatDecimal);
++  case eEncodingUint:
++    return GetBaseType(ConstString(llvm::formatv("u{0}", bit_size).str()),
++                       bit_size / 8, encoding, eFormatUnsigned);
++  case eEncodingIEEE754:
++    return GetBaseType(ConstString(llvm::formatv("f{0}", bit_size).str()),
++                       bit_size / 8, encoding, eFormatFloat);
++  default:
++    return {};
++  }
++}
++
++BasicType
++TypeSystemBober::GetBasicTypeEnumeration(opaque_compiler_type_t type) {
++  BoberType *t = Strip(type);
++  if (!t || t->kind != BoberType::Base)
++    return eBasicTypeInvalid;
++  if (t->format == eFormatBoolean)
++    return eBasicTypeBool;
++  if (t->encoding == eEncodingIEEE754)
++    return t->size == 4   ? eBasicTypeFloat
++           : t->size == 8 ? eBasicTypeDouble
++                          : eBasicTypeInvalid;
++  bool is_signed = t->encoding == eEncodingSint;
++  switch (t->size) {
++  case 1:
++    return is_signed ? eBasicTypeSignedChar : eBasicTypeUnsignedChar;
++  case 2:
++    return is_signed ? eBasicTypeShort : eBasicTypeUnsignedShort;
++  case 4:
++    return is_signed ? eBasicTypeInt : eBasicTypeUnsignedInt;
++  case 8:
++    return is_signed ? eBasicTypeLong : eBasicTypeUnsignedLong;
++  }
++  return eBasicTypeInvalid;
++}
++
++const llvm::fltSemantics &
++TypeSystemBober::GetFloatTypeSemantics(size_t byte_size, Format format) {
++  if (byte_size == 4)
++    return llvm::APFloat::IEEEsingle();
++  if (byte_size == 8)
++    return llvm::APFloat::IEEEdouble();
++  return llvm::APFloat::Bogus();
++}
++
++llvm::Expected<uint64_t>
++TypeSystemBober::GetBitSize(opaque_compiler_type_t type,
++                            ExecutionContextScope *exe_scope) {
++  if (BoberType *t = Strip(type))
++    return t->size * 8;
++  return llvm::createStringError("invalid type");
++}
++
++Encoding TypeSystemBober::GetEncoding(opaque_compiler_type_t type) {
++  BoberType *t = Strip(type);
++  if (!t)
++    return eEncodingInvalid;
++  switch (t->kind) {
++  case BoberType::Base:
++    return t->encoding;
++  case BoberType::Pointer:
++  case BoberType::Reference:
++    return eEncodingUint;
++  default:
++    return eEncodingInvalid;
++  }
++}
++
++Format TypeSystemBober::GetFormat(opaque_compiler_type_t type) {
++  BoberType *t = Strip(type);
++  if (!t)
++    return eFormatDefault;
++  switch (t->kind) {
++  case BoberType::Base:
++    return t->format;
++  case BoberType::Pointer:
++  case BoberType::Reference:
++    return eFormatHex;
++  default:
++    return eFormatDefault;
++  }
++}
++
++bool TypeSystemBober::DumpTypeValue(opaque_compiler_type_t type, Stream &s,
++                                    Format format, const DataExtractor &data,
++                                    offset_t data_offset, size_t data_byte_size,
++                                    uint32_t bitfield_bit_size,
++                                    uint32_t bitfield_bit_offset,
++                                    ExecutionContextScope *exe_scope) {
++  if (!Strip(type))
++    return false;
++  DumpDataExtractor(data, &s, data_offset, format, data_byte_size, 1,
++                    UINT32_MAX, LLDB_INVALID_ADDRESS, bitfield_bit_size,
++                    bitfield_bit_offset, exe_scope);
++  return true;
++}
++
++void TypeSystemBober::DumpTypeDescription(opaque_compiler_type_t type,
++                                          Stream &s, DescriptionLevel level) {
++  s << GetTypeName(type, false);
++}
++
++llvm::Expected<uint32_t>
++TypeSystemBober::GetNumChildren(opaque_compiler_type_t type,
++                                bool omit_empty_base_classes,
++                                const ExecutionContext *exe_ctx) {
++  BoberType *t = Strip(type);
++  if (!t)
++    return llvm::createStringError("invalid type");
++  switch (t->kind) {
++  case BoberType::Struct:
++    return t->members.size();
++  case BoberType::Pointer:
++  case BoberType::Reference:
++    if (IsAggregateType(t->target.GetOpaqueQualType()))
++      return t->target.GetNumChildren(omit_empty_base_classes, exe_ctx);
++    return t->target ? 1 : 0;
++  default:
++    return 0;
++  }
++}
++
++uint32_t TypeSystemBober::GetNumFields(opaque_compiler_type_t type) {
++  return IsKind(type, BoberType::Struct) ? Strip(type)->members.size() : 0;
++}
++
++CompilerType TypeSystemBober::GetFieldAtIndex(opaque_compiler_type_t type,
++                                              size_t idx, std::string &name,
++                                              uint64_t *bit_offset_ptr,
++                                              uint32_t *bitfield_bit_size_ptr,
++                                              bool *is_bitfield_ptr) {
++  if (idx >= GetNumFields(type))
++    return {};
++  const BoberType::Member &m = Strip(type)->members[idx];
++  name = m.name.GetString();
++  if (bit_offset_ptr)
++    *bit_offset_ptr = m.offset * 8;
++  if (bitfield_bit_size_ptr)
++    *bitfield_bit_size_ptr = 0;
++  if (is_bitfield_ptr)
++    *is_bitfield_ptr = false;
++  return m.type;
++}
++
++llvm::Expected<CompilerType> TypeSystemBober::GetDereferencedType(
++    opaque_compiler_type_t type, ExecutionContext *exe_ctx,
++    std::string &deref_name, uint32_t &deref_byte_size,
++    int32_t &deref_byte_offset, ValueObject *valobj, uint64_t &language_flags) {
++  if (!IsPointerOrReferenceType(type, nullptr))
++    return llvm::createStringError("not a pointer or reference");
++  llvm::Expected<ChildTypeInfo> child =
++      GetChildAtIndex(type, exe_ctx, 0, /*transparent_pointers=*/false,
++                      /*omit_empty_base_classes=*/true,
++                      /*ignore_array_bounds=*/false, valobj);
++  if (!child)
++    return child.takeError();
++  deref_name = child->name;
++  deref_byte_size = child->byte_size;
++  deref_byte_offset = child->byte_offset;
++  language_flags = 0;
++  return child->type;
++}
++
++llvm::Expected<ChildTypeInfo> TypeSystemBober::GetChildAtIndex(
++    opaque_compiler_type_t type, ExecutionContext *exe_ctx, size_t idx,
++    bool transparent_pointers, bool omit_empty_base_classes,
++    bool ignore_array_bounds, ValueObject *valobj) {
++  BoberType *t = Strip(type);
++  if (!t)
++    return llvm::createStringError("invalid type");
++  ChildTypeInfo child;
++  switch (t->kind) {
++  case BoberType::Struct:
++    if (idx >= t->members.size())
++      break;
++    child.name = t->members[idx].name.GetString();
++    child.type = t->members[idx].type;
++    child.byte_offset = t->members[idx].offset;
++    break;
++  case BoberType::Pointer:
++  case BoberType::Reference:
++    if (transparent_pointers && IsAggregateType(t->target.GetOpaqueQualType()))
++      return t->target.GetChildAtIndex(exe_ctx, idx, transparent_pointers,
++                                       omit_empty_base_classes,
++                                       ignore_array_bounds, valobj);
++    if (idx != 0)
++      break;
++    child.name = "*";
++    if (valobj)
++      child.name += valobj->GetName().GetString();
++    child.type = t->target;
++    child.is_deref_of_parent = true;
++    break;
++  default:
++    break;
++  }
++  if (!child.type)
++    return llvm::createStringError("no child at index %zu", idx);
++  child.byte_size = Strip(child.type.GetOpaqueQualType())->size;
++  return child;
++}
++
++llvm::Expected<uint32_t>
++TypeSystemBober::GetIndexOfChildWithName(opaque_compiler_type_t type,
++                                         llvm::StringRef name,
++                                         bool omit_empty_base_classes) {
++  std::vector<uint32_t> indexes;
++  if (GetIndexOfChildMemberWithName(type, name, omit_empty_base_classes,
++                                    indexes) == 1)
++    return indexes[0];
++  return llvm::createStringError("no child named '%s'", name.str().c_str());
++}
++
++size_t TypeSystemBober::GetIndexOfChildMemberWithName(
++    opaque_compiler_type_t type, llvm::StringRef name,
++    bool omit_empty_base_classes, std::vector<uint32_t> &child_indexes) {
++  BoberType *t = Strip(type);
++  if (t && (t->kind == BoberType::Pointer || t->kind == BoberType::Reference))
++    return GetIndexOfChildMemberWithName(t->target.GetOpaqueQualType(), name,
++                                         omit_empty_base_classes,
++                                         child_indexes);
++  if (!t || t->kind != BoberType::Struct)
++    return 0;
++  for (uint32_t i = 0; i < t->members.size(); ++i)
++    if (t->members[i].name.GetStringRef() == name) {
++      child_indexes.push_back(i);
++      return 1;
++    }
++  return 0;
++}
+diff --git a/lldb/source/Plugins/TypeSystem/Bober/TypeSystemBober.h b/lldb/source/Plugins/TypeSystem/Bober/TypeSystemBober.h
+new file mode 100644
+index 0000000..c1428f5
+--- /dev/null
++++ b/lldb/source/Plugins/TypeSystem/Bober/TypeSystemBober.h
+@@ -0,0 +1,349 @@
++//===-- TypeSystemBober.h ---------------------------------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLDB_SOURCE_PLUGINS_TYPESYSTEM_BOBER_TYPESYSTEMBOBER_H
++#define LLDB_SOURCE_PLUGINS_TYPESYSTEM_BOBER_TYPESYSTEMBOBER_H
++
++#include "lldb/Symbol/CompilerType.h"
++#include "lldb/Symbol/TypeSystem.h"
++#include "llvm/ADT/StringMap.h"
++
++namespace lldb_private {
++
++/// A type of a bober program as its DWARF describes it: the memory layout of
++/// its values, named as bober names it.
++struct BoberType {
++  enum Kind { Base, Struct, Pointer, Reference, Typedef };
++  struct Member {
++    ConstString name;
++    CompilerType type;
++    uint64_t offset; // in bytes
++  };
++  Kind kind;
++  ConstString name;
++  uint64_t size; // in bytes
++  /// The pointee or aliased type.
++  CompilerType target;
++  lldb::Encoding encoding = lldb::eEncodingInvalid; // of a base type
++  lldb::Format format = lldb::eFormatDefault;       // of a base type
++  std::vector<Member> members = {}; // of a structure
++};
++
++/// The types of bober, a garbage collected language whose classes are
++/// references: a reference shows the fields of its object as its children.
++class TypeSystemBober : public TypeSystem {
++  static char ID;
++
++public:
++  bool isA(const void *ClassID) const override { return ClassID == &ID; }
++  static bool classof(const TypeSystem *ts) { return ts->isA(&ID); }
++
++  TypeSystemBober();
++  ~TypeSystemBober() override;
++
++  static void Initialize();
++  static void Terminate();
++  static llvm::StringRef GetPluginNameStatic() { return "bober"; }
++  llvm::StringRef GetPluginName() override { return GetPluginNameStatic(); }
++  static lldb::TypeSystemSP CreateInstance(lldb::LanguageType language,
++                                           Module *module, Target *target);
++
++  plugin::dwarf::DWARFASTParser *GetDWARFParser() override;
++
++  /// The base type named name, made once.
++  CompilerType GetBaseType(ConstString name, uint64_t size,
++                           lldb::Encoding encoding, lldb::Format format);
++  CompilerType CreateType(BoberType::Kind kind, ConstString name, uint64_t size,
++                          CompilerType target);
++  void AddMember(const CompilerType &type, ConstString name,
++                 CompilerType member_type, uint64_t offset);
++
++  UserExpression *GetUserExpression(llvm::StringRef expr,
++                                    llvm::StringRef prefix,
++                                    SourceLanguage language,
++                                    Expression::ResultType desired_type,
++                                    const EvaluateExpressionOptions &options,
++                                    ValueObject *ctx_obj) override;
++
++  // Decls and decl contexts: bober's DWARF has none lldb looks up.
++  ConstString DeclGetName(void *opaque_decl) override { return {}; }
++  CompilerType GetTypeForDecl(void *opaque_decl) override { return {}; }
++  ConstString DeclContextGetName(void *opaque_decl_ctx) override { return {}; }
++  ConstString DeclContextGetScopeQualifiedName(void *opaque_decl_ctx) override {
++    return {};
++  }
++  bool DeclContextIsClassMethod(void *opaque_decl_ctx) override {
++    return false;
++  }
++  bool DeclContextIsContainedInLookup(void *opaque_decl_ctx,
++                                      void *other_opaque_decl_ctx) override {
++    return false;
++  }
++  lldb::LanguageType DeclContextGetLanguage(void *opaque_decl_ctx) override {
++    return lldb::eLanguageTypeBober;
++  }
++
++#ifndef NDEBUG
++  bool Verify(lldb::opaque_compiler_type_t type) override { return true; }
++  LLVM_DUMP_METHOD void dump(lldb::opaque_compiler_type_t type) const override {
++  }
++#endif
++
++  // Tests
++  bool IsArrayType(lldb::opaque_compiler_type_t type,
++                   CompilerType *element_type, uint64_t *size,
++                   bool *is_incomplete) override {
++    return false;
++  }
++  bool IsAggregateType(lldb::opaque_compiler_type_t type) override;
++  bool IsCharType(lldb::opaque_compiler_type_t type) override { return false; }
++  bool IsCompleteType(lldb::opaque_compiler_type_t type) override {
++    return true;
++  }
++  bool IsDefined(lldb::opaque_compiler_type_t type) override { return true; }
++  bool IsFloatingPointType(lldb::opaque_compiler_type_t type) override;
++  bool IsFunctionType(lldb::opaque_compiler_type_t type) override {
++    return false;
++  }
++  size_t
++  GetNumberOfFunctionArguments(lldb::opaque_compiler_type_t type) override {
++    return 0;
++  }
++  CompilerType GetFunctionArgumentAtIndex(lldb::opaque_compiler_type_t type,
++                                          const size_t index) override {
++    return {};
++  }
++  bool IsFunctionPointerType(lldb::opaque_compiler_type_t type) override {
++    return false;
++  }
++  bool IsMemberFunctionPointerType(lldb::opaque_compiler_type_t type) override {
++    return false;
++  }
++  bool IsMemberDataPointerType(lldb::opaque_compiler_type_t type) override {
++    return false;
++  }
++  bool IsBlockPointerType(lldb::opaque_compiler_type_t type,
++                          CompilerType *function_pointer_type_ptr) override {
++    return false;
++  }
++  bool IsIntegerType(lldb::opaque_compiler_type_t type,
++                     bool &is_signed) override;
++  bool IsEnumerationType(lldb::opaque_compiler_type_t type,
++                         bool &is_signed) override {
++    return false;
++  }
++  bool IsScopedEnumerationType(lldb::opaque_compiler_type_t type) override {
++    return false;
++  }
++  bool IsPossibleDynamicType(lldb::opaque_compiler_type_t type,
++                             CompilerType *target_type, bool check_cplusplus,
++                             bool check_objc) override {
++    return false;
++  }
++  bool IsPointerType(lldb::opaque_compiler_type_t type,
++                     CompilerType *pointee_type) override;
++  bool IsReferenceType(lldb::opaque_compiler_type_t type,
++                       CompilerType *pointee_type, bool *is_rvalue) override;
++  bool IsPointerOrReferenceType(lldb::opaque_compiler_type_t type,
++                                CompilerType *pointee_type) override;
++  bool IsScalarType(lldb::opaque_compiler_type_t type) override;
++  bool IsVoidType(lldb::opaque_compiler_type_t type) override { return false; }
++  bool CanPassInRegisters(const CompilerType &type) override { return false; }
++  bool SupportsLanguage(lldb::LanguageType language) override {
++    return language == lldb::eLanguageTypeBober;
++  }
++  bool GetCompleteType(lldb::opaque_compiler_type_t type) override {
++    return true;
++  }
++  bool IsRuntimeGeneratedType(lldb::opaque_compiler_type_t type) override {
++    return false;
++  }
++  bool IsBeingDefined(lldb::opaque_compiler_type_t type) override {
++    return false;
++  }
++  bool IsConst(lldb::opaque_compiler_type_t type) override { return false; }
++  uint32_t IsHomogeneousAggregate(lldb::opaque_compiler_type_t type,
++                                  CompilerType *base_type_ptr) override {
++    return 0;
++  }
++  bool IsPolymorphicClass(lldb::opaque_compiler_type_t type) override {
++    return false;
++  }
++  bool IsTypedefType(lldb::opaque_compiler_type_t type) override;
++  bool IsVectorType(lldb::opaque_compiler_type_t type,
++                    CompilerType *element_type, uint64_t *size) override {
++    return false;
++  }
++
++  // Sizes
++  uint32_t GetPointerByteSize() override { return 8; }
++  CompilerType GetPointerDiffType(bool is_signed) override;
++  CompilerType GetSizeType() override;
++  unsigned GetPtrAuthKey(lldb::opaque_compiler_type_t type) override {
++    return 0;
++  }
++  unsigned GetPtrAuthDiscriminator(lldb::opaque_compiler_type_t type) override {
++    return 0;
++  }
++  bool GetPtrAuthAddressDiversity(lldb::opaque_compiler_type_t type) override {
++    return false;
++  }
++
++  // Accessors
++  ConstString GetTypeName(lldb::opaque_compiler_type_t type,
++                          bool BaseOnly) override;
++  ConstString GetDisplayTypeName(lldb::opaque_compiler_type_t type) override {
++    return GetTypeName(type, false);
++  }
++  uint32_t GetTypeInfo(lldb::opaque_compiler_type_t type,
++                       CompilerType *pointee_or_element_type) override;
++  lldb::LanguageType
++  GetMinimumLanguage(lldb::opaque_compiler_type_t type) override {
++    return lldb::eLanguageTypeBober;
++  }
++  lldb::TypeClass GetTypeClass(lldb::opaque_compiler_type_t type) override;
++
++  // Related types
++  CompilerType GetArrayElementType(lldb::opaque_compiler_type_t type,
++                                   ExecutionContextScope *exe_scope) override {
++    return {};
++  }
++  CompilerType GetCanonicalType(lldb::opaque_compiler_type_t type) override;
++  CompilerType
++  GetFullyUnqualifiedType(lldb::opaque_compiler_type_t type) override {
++    return GetCanonicalType(type);
++  }
++  CompilerType
++  GetEnumerationIntegerType(lldb::opaque_compiler_type_t type) override {
++    return {};
++  }
++  int GetFunctionArgumentCount(lldb::opaque_compiler_type_t type) override {
++    return -1;
++  }
++  CompilerType GetFunctionArgumentTypeAtIndex(lldb::opaque_compiler_type_t type,
++                                              size_t idx) override {
++    return {};
++  }
++  CompilerType
++  GetFunctionReturnType(lldb::opaque_compiler_type_t type) override {
++    return {};
++  }
++  size_t GetNumMemberFunctions(lldb::opaque_compiler_type_t type) override {
++    return 0;
++  }
++  TypeMemberFunctionImpl
++  GetMemberFunctionAtIndex(lldb::opaque_compiler_type_t type,
++                           size_t idx) override {
++    return {};
++  }
++  CompilerType GetPointeeType(lldb::opaque_compiler_type_t type) override;
++  CompilerType GetPointerType(lldb::opaque_compiler_type_t type) override {
++    return {};
++  }
++  CompilerType GetTypedefedType(lldb::opaque_compiler_type_t type) override;
++  CompilerType GetNonReferenceType(lldb::opaque_compiler_type_t type) override;
++  CompilerType GetBasicTypeFromAST(lldb::BasicType basic_type) override;
++  CompilerType GetBuiltinTypeForEncodingAndBitSize(lldb::Encoding encoding,
++                                                   size_t bit_size) override;
++  lldb::BasicType
++  GetBasicTypeEnumeration(lldb::opaque_compiler_type_t type) override;
++  unsigned GetTypeQualifiers(lldb::opaque_compiler_type_t type) override {
++    return 0;
++  }
++
++  // Layout and values
++  const llvm::fltSemantics &GetFloatTypeSemantics(size_t byte_size,
++                                                  lldb::Format format) override;
++  llvm::Expected<uint64_t>
++  GetBitSize(lldb::opaque_compiler_type_t type,
++             ExecutionContextScope *exe_scope) override;
++  std::optional<uint64_t>
++  GetByteStride(lldb::opaque_compiler_type_t type) override {
++    return std::nullopt;
++  }
++  std::optional<size_t>
++  GetTypeBitAlign(lldb::opaque_compiler_type_t type,
++                  ExecutionContextScope *exe_scope) override {
++    return std::nullopt;
++  }
++  lldb::Encoding GetEncoding(lldb::opaque_compiler_type_t type) override;
++  lldb::Format GetFormat(lldb::opaque_compiler_type_t type) override;
++  bool DumpTypeValue(lldb::opaque_compiler_type_t type, Stream &s,
++                     lldb::Format format, const DataExtractor &data,
++                     lldb::offset_t data_offset, size_t data_byte_size,
++                     uint32_t bitfield_bit_size, uint32_t bitfield_bit_offset,
++                     ExecutionContextScope *exe_scope) override;
++  void DumpTypeDescription(
++      lldb::opaque_compiler_type_t type,
++      lldb::DescriptionLevel level = lldb::eDescriptionLevelFull) override {}
++  void DumpTypeDescription(
++      lldb::opaque_compiler_type_t type, Stream &s,
++      lldb::DescriptionLevel level = lldb::eDescriptionLevelFull) override;
++  void Dump(llvm::raw_ostream &output, llvm::StringRef filter,
++            bool show_color) override {}
++
++  // Children
++  llvm::Expected<uint32_t>
++  GetNumChildren(lldb::opaque_compiler_type_t type,
++                 bool omit_empty_base_classes,
++                 const ExecutionContext *exe_ctx) override;
++  uint32_t GetNumFields(lldb::opaque_compiler_type_t type) override;
++  CompilerType GetFieldAtIndex(lldb::opaque_compiler_type_t type, size_t idx,
++                               std::string &name, uint64_t *bit_offset_ptr,
++                               uint32_t *bitfield_bit_size_ptr,
++                               bool *is_bitfield_ptr) override;
++  uint32_t GetNumDirectBaseClasses(lldb::opaque_compiler_type_t type) override {
++    return 0;
++  }
++  uint32_t
++  GetNumVirtualBaseClasses(lldb::opaque_compiler_type_t type) override {
++    return 0;
++  }
++  CompilerType GetDirectBaseClassAtIndex(lldb::opaque_compiler_type_t type,
++                                         size_t idx,
++                                         uint32_t *bit_offset_ptr) override {
++    return {};
++  }
++  CompilerType GetVirtualBaseClassAtIndex(lldb::opaque_compiler_type_t type,
++                                          size_t idx,
++                                          uint32_t *bit_offset_ptr) override {
++    return {};
++  }
++  llvm::Expected<CompilerType>
++  GetDereferencedType(lldb::opaque_compiler_type_t type,
++                      ExecutionContext *exe_ctx, std::string &deref_name,
++                      uint32_t &deref_byte_size, int32_t &deref_byte_offset,
++                      ValueObject *valobj, uint64_t &language_flags) override;
++  llvm::Expected<ChildTypeInfo>
++  GetChildAtIndex(lldb::opaque_compiler_type_t type, ExecutionContext *exe_ctx,
++                  size_t idx, bool transparent_pointers,
++                  bool omit_empty_base_classes, bool ignore_array_bounds,
++                  ValueObject *valobj) override;
++  llvm::Expected<uint32_t>
++  GetIndexOfChildWithName(lldb::opaque_compiler_type_t type,
++                          llvm::StringRef name,
++                          bool omit_empty_base_classes) override;
++  size_t
++  GetIndexOfChildMemberWithName(lldb::opaque_compiler_type_t type,
++                                llvm::StringRef name,
++                                bool omit_empty_base_classes,
++                                std::vector<uint32_t> &child_indexes) override;
++
++private:
++  CompilerType Wrap(BoberType *type) { return {weak_from_this(), type}; }
++
++  /// The target of the scratch type system, which evaluates expressions.
++  lldb::TargetWP m_target_wp;
++  std::vector<std::unique_ptr<BoberType>> m_types;
++  llvm::StringMap<BoberType *> m_base_types;
++  std::unique_ptr<plugin::dwarf::DWARFASTParser> m_dwarf_ast_parser_up;
++};
++
++} // namespace lldb_private
++
++#endif // LLDB_SOURCE_PLUGINS_TYPESYSTEM_BOBER_TYPESYSTEMBOBER_H
 diff --git a/lldb/source/Plugins/TypeSystem/CMakeLists.txt b/lldb/source/Plugins/TypeSystem/CMakeLists.txt
-index b37ae4f..e59cd1a 100644
+index b37ae4f..30179e4 100644
 --- a/lldb/source/Plugins/TypeSystem/CMakeLists.txt
 +++ b/lldb/source/Plugins/TypeSystem/CMakeLists.txt
-@@ -2,6 +2,4 @@ set_property(DIRECTORY PROPERTY LLDB_PLUGIN_KIND TypeSystem)
+@@ -2,6 +2,5 @@ set_property(DIRECTORY PROPERTY LLDB_PLUGIN_KIND TypeSystem)
  # This dependency is part of a loop (TypeSystem<->SymbolFile).
  set_property(DIRECTORY PROPERTY LLDB_TOLERATED_PLUGIN_DEPENDENCIES SymbolFile)
  
 -add_subdirectory(Clang)
++add_subdirectory(Bober)
  add_subdirectory(Fortran)
 -add_subdirectory(Clike)
+diff --git a/lldb/source/Target/Language.cpp b/lldb/source/Target/Language.cpp
+index 99b2643..5359b57 100644
+--- a/lldb/source/Target/Language.cpp
++++ b/lldb/source/Target/Language.cpp
+@@ -272,6 +272,7 @@ struct language_name_pair language_names[] = {
+     {"mojo", eLanguageTypeMojo},
+     // Vendor Extensions
+     {"assembler", eLanguageTypeMipsAssembler},
++    {"bober", eLanguageTypeBober},
+     // Now synonyms, in arbitrary order
+     {"objc", eLanguageTypeObjC},
+     {"objc++", eLanguageTypeObjC_plus_plus},
+@@ -603,7 +604,14 @@ ToDwarfSourceLanguage(lldb::LanguageType language_type) {
+   }
+ }
+ 
++/// Bober's DW_LNAME, as its DW_LANG, in the vendor range of both.
++static constexpr uint16_t g_bober_lname = 0xb0b0;
++
+ SourceLanguage::SourceLanguage(lldb::LanguageType language_type) {
++  if (language_type == eLanguageTypeBober) {
++    name = g_bober_lname;
++    return;
++  }
+   std::optional<llvm::dwarf::SourceLanguage> dwarf_lang =
+       ToDwarfSourceLanguage(language_type);
+   if (!dwarf_lang)
+@@ -617,6 +625,8 @@ SourceLanguage::SourceLanguage(lldb::LanguageType language_type) {
+ }
+ 
+ lldb::LanguageType SourceLanguage::AsLanguageType() const {
++  if (name == g_bober_lname)
++    return lldb::eLanguageTypeBober;
+   if (auto lang = llvm::dwarf::toDW_LANG((llvm::dwarf::SourceLanguageName)name,
+                                          version))
+     return (lldb::LanguageType)*lang;
 diff --git a/lldb/tools/driver/CMakeLists.txt b/lldb/tools/driver/CMakeLists.txt
 index 99d6aca..3663c0d 100644
 --- a/lldb/tools/driver/CMakeLists.txt
@@ -872,6 +2337,71 @@ index 99d6aca..3663c0d 100644
 -    ${CMAKE_CURRENT_BINARY_DIR}/lldb-Info.plist
 -  )
 -  target_link_options(lldb PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_BINARY_DIR}/lldb-Info.plist")
+-endif()
+diff --git a/lldb/tools/lldb-dap/CMakeLists.txt b/lldb/tools/lldb-dap/CMakeLists.txt
+index 0e309d7..e699b4e 100644
+--- a/lldb/tools/lldb-dap/CMakeLists.txt
++++ b/lldb/tools/lldb-dap/CMakeLists.txt
+@@ -1,10 +1,5 @@
+-# lldbDAP is an OBJECT library: a collection of compiled object files that is
+-# shared between the lldb-dap tool and the DAPTests unit test, with no declared
+-# link dependencies of its own. Each consumer lists its own LINK_LIBS and
+-# LINK_COMPONENTS, avoiding transitive propagation of static LLVM components
+-# that would collide with symbols re-exported by liblldb when
+-# LLDB_EXPORT_ALL_SYMBOLS is ON.
+-add_lldb_library(lldbDAP OBJECT
++# lldb-dap but its main, a library as the rest of lldb's.
++add_lldb_library(lldbDAP
+   Breakpoint.cpp
+   BreakpointBase.cpp
+   ClientLauncher.cpp
+diff --git a/lldb/tools/lldb-dap/tool/CMakeLists.txt b/lldb/tools/lldb-dap/tool/CMakeLists.txt
+index 10e7c18..677685a 100644
+--- a/lldb/tools/lldb-dap/tool/CMakeLists.txt
++++ b/lldb/tools/lldb-dap/tool/CMakeLists.txt
+@@ -4,7 +4,8 @@ add_public_tablegen_target(LLDBDAPOptionsTableGen)
+ 
+ set(LLDB_DAP_LINK_LIBS lldbDAP lldbHost lldbUtility liblldb)
+ 
+-add_lldb_tool(lldb-dap
++# lldb-dap as a library, its main lldb_dap_main.
++add_lldb_library(lldbDAPTool
+   lldb-dap.cpp
+ 
+   LINK_COMPONENTS
+@@ -14,31 +15,8 @@ add_lldb_tool(lldb-dap
+     ${LLDB_DAP_LINK_LIBS}
+   )
+ 
+-add_dependencies(lldb-dap
++target_compile_definitions(lldbDAPTool PRIVATE main=lldb_dap_main)
++add_dependencies(lldbDAPTool
+   LLDBDAPOptionsTableGen
+   ${tablegen_deps}
+ )
+-
+-lldb_prevent_liblldb_symbol_interposition(lldb-dap)
+-
+-if(APPLE)
+-  configure_file(
+-    ${CMAKE_CURRENT_SOURCE_DIR}/lldb-dap-Info.plist.in
+-    ${CMAKE_CURRENT_BINARY_DIR}/lldb-dap-Info.plist
+-    )
+-  target_link_options(lldb-dap
+-    PRIVATE LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_BINARY_DIR}/lldb-dap-Info.plist)
+-endif()
+-
+-if(LLDB_BUILD_FRAMEWORK)
+-  # In the build-tree, we know the exact path to the framework directory.
+-  # The installed framework can be in different locations.
+-  lldb_add_rpaths(lldb-dap
+-    BUILD_RPATH
+-      "${LLDB_FRAMEWORK_ABSOLUTE_BUILD_DIR}"
+-    INSTALL_RPATH
+-      "@loader_path/../../../SharedFrameworks"
+-      "@loader_path/../../System/Library/PrivateFrameworks"
+-      "@loader_path/../../Library/PrivateFrameworks"
+-  )
 -endif()
 diff --git a/lldb/tools/lldb-server/CMakeLists.txt b/lldb/tools/lldb-server/CMakeLists.txt
 index 4819c9e..6882f6c 100644

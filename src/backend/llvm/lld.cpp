@@ -10,9 +10,10 @@
 LLD_HAS_DRIVER(elf)
 LLD_HAS_DRIVER(macho)
 
-// The mains of lldb and lldb-server, renamed in their libraries (lldb.patch).
+// The mains of lldb, lldb-server and lldb-dap, renamed in their libraries (lldb.patch).
 int lldb_driver_main(int argc, const char *argv[]);
 int lldb_server_main(int argc, char *argv[]);
+int lldb_dap_main(int argc, char *argv[]);
 
 int bober_lld(int n, const char **args) {
 	std::vector<const char *> argv(args, args + n);
@@ -29,6 +30,8 @@ int bober_lldb_server(int n, const char **args) {
 	return lldb_server_main(n, const_cast<char **>(args));
 #endif
 }
+
+int bober_lldb_dap(int n, const char **args) { return lldb_dap_main(n, const_cast<char **>(args)); }
 
 void bober_first(LLVMValueRef f) {
 	auto *fn = llvm::unwrap<llvm::Function>(f);

@@ -19,6 +19,10 @@ int bober_lldb(int n, const char **args);
 /// returns its exit status. On macOS lldb runs Apple's debugserver instead, and this returns 1.
 int bober_lldb_server(int n, const char **args);
 
+/// Runs lldb-dap, as its main does with the n arguments args, args[0] its name: the Debug Adapter Protocol served on
+/// stdin and stdout, by default; returns its exit status.
+int bober_lldb_dap(int n, const char **args);
+
 /// Moves function f to the front of its module's functions.
 void bober_first(LLVMValueRef f);
 
