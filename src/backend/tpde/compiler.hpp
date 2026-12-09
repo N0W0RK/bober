@@ -88,7 +88,7 @@ struct Record {
 				r.out.insert(r.out.end(), s.data.begin(), zero ? s.data.begin() : s.data.end());
 			}
 		}
-		u32 locals = as.local_symbols.size(), all = locals + as.global_symbols.size();
+		u32 globals = as.global_symbols.size(), all = globals + as.local_symbols.size();
 		for (size_t i = 0; i < as.sections.size(); i++) {
 			if (index[i] >= 0) {
 				auto relocs = as.get_relocs(SecRef(i));
@@ -100,7 +100,7 @@ struct Record {
 					} else if (k != 255) {
 						r.uleb(x.offset);
 						r.out.push_back(k);
-						r.uleb(AssemblerElf::sym_idx(x.symbol) + (AssemblerElf::sym_is_local(x.symbol) ? 0 : locals));
+						r.uleb(AssemblerElf::sym_idx(x.symbol) + (AssemblerElf::sym_is_local(x.symbol) ? globals : 0));
 						r.sleb(x.addend);
 					}
 				}
@@ -108,7 +108,7 @@ struct Record {
 		}
 		r.uleb(all);
 		for (u32 i = 0; i < all; i++) {
-			const Elf64_Sym &s = i < locals ? as.local_symbols[i] : as.global_symbols[i - locals];
+			const Elf64_Sym &s = i < globals ? as.global_symbols[i] : as.local_symbols[i - globals];
 			u32 bind = s.st_info >> 4;
 			i32 sec = s.st_shndx == SHN_UNDEF || s.st_shndx >= SHN_LORESERVE ? -1 : index[s.st_shndx];
 			r.str((s.st_info & 15) == STT_SECTION ? "" : as.strtab.data() + s.st_name);

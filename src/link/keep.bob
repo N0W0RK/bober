@@ -6,7 +6,7 @@ import { Arch } from "../../std/os"
 import { ParseError } from "../../std/types"
 import { CompileError } from "../error"
 import { Bytes, u } from "./bytes"
-import { Fixup, Local, Object, Section, Symbol, Zero, own } from "./object"
+import { Fixup, Global, Local, Object, Section, Symbol, Zero, own } from "./object"
 
 /// What the head starts with, and the version of the encoding.
 const magic = "bober image 25"
@@ -284,10 +284,11 @@ function object(r: Reader, arch: Arch): [Object, u64[]] throws ParseError {
 /// The object of name, of arch, of a unit TPDE made, whose record (src/backend/tpde/compiler.hpp, Record) holds its
 /// sections, their fixups, then its symbols, its strings slices of it; a stack map's fixup is of a symbol of its own
 /// (own).
-export function objectOf(name: string, arch: Arch, record: string): Object throws CompileError {
+export function objectOf(name: string, arch: Arch, record: string, extra: string[] = []): Object throws CompileError {
 	const r = new Reader(record)
 	const str = () => r.raw(r.uleb() as i32)
 	const o = new Object(name, arch)
+	let insertedAt = -1
 	try {
 		o.sections = many(r, () => {
 			const sec = new Section(str(), r.u8())
@@ -299,13 +300,42 @@ export function objectOf(name: string, arch: Arch, record: string): Object throw
 		for (const sec of o.sections) {
 			sec.fixups = many(r, () => new Fixup(r.uleb(), r.u8(), r.uleb() as i32, r.sleb()))
 		}
-		o.symbols = many(r, () => new Symbol(str(), r.u8(), r.sleb() as i32, r.uleb(), r.uleb()))
+		const n = r.uleb() as i32
+		const syms: Symbol[] = []
+		for (const j of 0 ... n - 1) {
+			const s = new Symbol(str(), r.u8(), r.sleb() as i32, r.uleb(), r.uleb())
+			if (insertedAt < 0 && extra.length > 0 && s.binding == Local) {
+				insertedAt = j
+				for (const m of extra) {
+					syms.push(new Symbol(m, Global, -1))
+				}
+			}
+			syms.push(s)
+		}
+		if (insertedAt < 0 && extra.length > 0) {
+			for (const m of extra) {
+				syms.push(new Symbol(m, Global, -1))
+			}
+		}
+		o.symbols = syms
 	} catch (e: ParseError) {
 		throw new CompileError(`${name}: a malformed record`)
 	}
-	for (const sec of o.sections.filter(s => s.name == ".llvm_stackmaps")) {
-		for (const f of sec.fixups) {
-			f.symbol = own(o, f.symbol)
+	if (insertedAt >= 0) {
+		const shift = extra.length
+		for (const sec of o.sections) {
+			for (const f of sec.fixups) {
+				if (f.symbol >= insertedAt) {
+					f.symbol += shift
+				}
+			}
+		}
+	}
+	for (const sec of o.sections) {
+		if (sec.name == ".llvm_stackmaps") {
+			for (const f of sec.fixups) {
+				f.symbol = own(o, f.symbol)
+			}
 		}
 	}
 	return o

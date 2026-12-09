@@ -201,10 +201,22 @@ test "each unit of a module is an object of its own, naming the symbols of the o
 	assert named == ["pick guard keep", "", "pick", "pick persona"]
 	const maps = objects.map(o => o.sections.some(s => s.name == ".llvm_stackmaps"))
 	assert maps == [false, false, true, false]
-	// and their records, as the linker reads them, the same
+	// and their records, as the linker reads them, the same (with shared symbols before local ones)
 	const shape = (o: Object) => [...o.sections.map(s => `${s.name} ${s.kind} ${s.size} ${s.fixups.length}`),
-		...o.symbols.map(s => `${s.name} ${s.binding} ${s.section} ${s.value}`)].join(", ")
-	assert b.objects(4).map(x => shape(objectOf("m.o", objects[0].arch, x))) == objects.map(shape)
+		...o.symbols.filter(s => s.binding != 0).map(s => `${s.name} ${s.binding} ${s.section} ${s.value}`),
+		...o.symbols.filter(s => s.binding == 0).map(s => `${s.name} ${s.binding} ${s.section} ${s.value}`)].join(", ")
+	const recObjs = b.objects(4).map(x => objectOf("m.o", objects[0].arch, x))
+	assert recObjs.map(shape) == objects.map(shape)
+	for (const o of recObjs) {
+		let seenLocal = false
+		for (const s of o.symbols) {
+			if (s.binding == 0) {
+				seenLocal = true
+			} else {
+				assert !seenLocal
+			}
+		}
+	}
 	const out = `/tmp/bober-units${getpid()}`
 	const files = ["0", "1", "2", "3"].map(n => `${out}.${n}.o`)
 	for (const n of 0 ... 3) {

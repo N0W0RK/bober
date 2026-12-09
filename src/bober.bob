@@ -2412,7 +2412,16 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 		if (!made) {
 			continue
 		}
-		const x = if (llvm) format.read(name, objects[i]) else objectOf(name, machine.arch, objects[i])
+		let extra: string[] = []
+		if (!llvm && k != spec) {
+			for (const h of marks) {
+				extra.push(marker(h))
+			}
+			if (home(k) != "") {
+				extra.push(at)
+			}
+		}
+		const x = if (llvm) format.read(name, objects[i]) else objectOf(name, machine.arch, objects[i], extra)
 		// An object file's strings copied, lest they keep all of objects[i] until it is linked.
 		if (llvm) {
 			for (const s of x.sections) {
@@ -2438,7 +2447,7 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 			for (const h of marks) {
 				x.symbols.push(new Symbol(marker(h), Global, -1))
 			}
-		} else {
+		} else if (llvm) {
 			for (const h of marks) {
 				x.symbols.push(new Symbol(marker(h), Global, -1))
 			}
