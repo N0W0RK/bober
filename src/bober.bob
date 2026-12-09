@@ -118,6 +118,8 @@ export class Compile @optarg.Cc {
 	js: bool = false
 	/// -release for the first x86-64 CPUs, not x86-64-v2, those since about 2009
 	baseline: bool @optarg.Verbose = false
+	/// verify emitted LLVM and TPDE backend modules before code generation
+	verify: bool @optarg.Verbose = false
 	/// pass an option to LLVM, as clang's -mllvm
 	mllvm: string[] @optarg.Verbose = []
 	/// set a constant of bober's heuristics, as small=32, one of those under tune
@@ -1661,13 +1663,18 @@ function inspect(path: string, out: string, f: Compile, ir: bool) {
 	if (!f.release && !ir) {
 		const b = new Tpde(path)
 		emit(p, m, b, o)
+		if (f.verify) {
+			b.verify()
+		}
 		b.emit(out, false)
 		return
 	}
 	const b = new LLVM(path, 2, !f.baseline)
 	b.data(bc, "bober_bc")
 	emit(p, m, b, o)
-	b.verify()
+	if (f.verify) {
+		b.verify()
+	}
 	if (ir) {
 		save(out, b.text())
 	} else {
@@ -1687,7 +1694,7 @@ function loweredFor(file: string): string {
 
 /// The object LLVM makes at -O2 of the module of unit, as writeUnit writes it, of the heuristics tuned, for the target
 /// (src/target.bob): another than the unit was lowered for only if it names no C (namesC).
-export function compileUnit(unit: string, tuned = new Tune()): string {
+export function compileUnit(unit: string, tuned = new Tune(), verify = false): string {
 	try {
 		const read = readUnit(unit, compilerId())
 		if (read == null) {
@@ -1701,7 +1708,9 @@ export function compileUnit(unit: string, tuned = new Tune()): string {
 		}
 		const b = new LLVM(p.modules[m].path)
 		emit(p, m, b, { main: -1, tests: false, tune: tuned })
-		b.verify()
+		if (verify) {
+			b.verify()
+		}
 		const object = b.object()
 		b.dispose()
 		return object
@@ -2300,7 +2309,9 @@ function pinned(at: string, tmp: string): string {
 function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: string, f: Compile, facts: Facts): Object {
 	const b = new LLVM(p.modules[m].path, 2, !f.baseline)
 	emit(p, m, b, o, facts)
-	b.verify()
+	if (f.verify) {
+		b.verify()
+	}
 	const bytes = b.object()
 	b.dispose()
 	return cached(new Object(name, machine.arch), bc, bound, "", bytes)
@@ -2351,6 +2362,9 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 		named.set(k, [name, marks, need])
 		return need
 	}, facts)
+	if (f.verify) {
+		b.verify()
+	}
 	const objects = b.objects(us.length as u32)
 	b.dispose()
 	const out: Object[] = []

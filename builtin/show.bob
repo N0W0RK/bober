@@ -64,6 +64,9 @@ export function show[T](x: T): string {
 	return T.kind
 }
 
+/// x, thrown and uncaught, shown as show does (src/emit.bob).
+export function thrown[T](x: T): string { return show[T](x) }
+
 /// x, an object or class instance, as show shows it: `{"k": v}`.
 function fields[T](x: T): string {
 	const fs: string[] = []

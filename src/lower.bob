@@ -164,7 +164,7 @@ export class Lower implements Checked {
 		const file = switch (name) {
 			case "zero", "claim", "subtest", "mark", "taint": "mem"
 			case "equal", "literal": "equal"
-			case "show", "item", "diff": "show"
+			case "show", "item", "diff", "thrown": "show"
 			case "newArray", "pushBytes": "array"
 			case "pow": "math"
 			case "strWord", "strCompare": "string"
@@ -1741,7 +1741,7 @@ class Gen {
 				this.op(op.Return)
 			case "throw":
 				this.expr(x!)
-				this.op(op.Throw, this.ref(this.u.l.builtin("show")), this.u.list([x!.type!], false, this))
+				this.op(op.Throw, this.ref(this.u.l.builtin("thrown")), this.u.list([x!.type!], false, this))
 			case "assert":
 				const was = this.asserting
 				this.asserting = true

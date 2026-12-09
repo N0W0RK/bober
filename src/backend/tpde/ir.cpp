@@ -520,10 +520,12 @@ TpdeValueRef TpdeBuildLandingPad(TpdeModuleRef m, TpdeValueRef typeinfo) {
 	return inst(*m, {.op = Op::LandingPad, .ops = push(m->opList, {u32(typeinfo)})});
 }
 
-const char *TpdeVerifyModule(TpdeModuleRef m) {
-	group(*m);
-	m->msg = m->error;
-	// What the code kept and the constants use, as global initializers do.
+/// Drops unused local functions that compute with long double (as inline C header functions may), and fails on any
+/// kept function that does.
+static void dropLongDoubles(TpdeModuleRef m) {
+	if (!m->hasLongDouble) {
+		return;
+	}
 	std::vector<bool> used(m->vals.size());
 	for (u32 i = 1; i < m->vals.size(); i++) {
 		if (m->vals[i].block == 0 || !m->sym(m->blocks[m->vals[i].block].fn).removed) {
@@ -536,10 +538,29 @@ const char *TpdeVerifyModule(TpdeModuleRef m) {
 		used[s.init] = true;
 	}
 	for (Sym &s : m->syms) {
+		if (s.removed || m->vals[s.val].op != Op::Function) {
+			continue;
+		}
+		bool wide = std::ranges::any_of(m->elems(m->types[s.type]), [&](u32 t) { return longDouble(*m, t); });
+		for (u32 b : m->blocksOf(s)) {
+			for (u32 i : m->insts(b)) {
+				wide |= longDouble(*m, m->vals[i].type);
+			}
+		}
+		if (wide) {
+			s.removed = s.local && !used[s.val];
+			if (!s.removed && m->msg.empty()) {
+				m->msg = "long double is not supported by TPDE in " + s.name;
+			}
+		}
+	}
+}
+
+const char *TpdeVerifyModule(TpdeModuleRef m) {
+	group(*m);
+	m->msg = m->error;
+	for (Sym &s : m->syms) {
 		auto fail = [&](const std::string &what) { m->msg = m->msg.empty() ? what + " in " + s.name : m->msg; };
-		// Whether the function computes with a long double: takes, returns or makes one.
-		bool wide = m->vals[s.val].op == Op::Function
-			&& std::ranges::any_of(m->elems(m->types[s.type]), [&](u32 t) { return longDouble(*m, t); });
 		for (u32 b : s.removed ? std::span<const u32>{} : m->blocksOf(s)) {
 			std::span<const u32> insts = m->insts(b);
 			if (insts.empty() || !terminates(m->vals[insts.back()].op)) {
@@ -547,7 +568,6 @@ const char *TpdeVerifyModule(TpdeModuleRef m) {
 			}
 			for (size_t i = 0; i < insts.size(); i++) {
 				const Value &v = m->vals[insts[i]];
-				wide |= longDouble(*m, v.type);
 				if (i + 1 < insts.size() && terminates(v.op)) {
 					fail("a terminator is not at the end of its block");
 				}
@@ -562,14 +582,8 @@ const char *TpdeVerifyModule(TpdeModuleRef m) {
 				}
 			}
 		}
-		// Unless local and unused, as a header's inline one may be, when it is dropped.
-		if (wide && !s.removed) {
-			s.removed = s.local && !used[s.val];
-			if (!s.removed) {
-				fail("long double is not supported by TPDE");
-			}
-		}
 	}
+	dropLongDoubles(m);
 	return m->msg.empty() ? nullptr : m->msg.c_str();
 }
 
@@ -600,16 +614,11 @@ void TpdeUnit(TpdeModuleRef m, unsigned n) {
 }
 
 const char *TpdeEmit(TpdeModuleRef m, uint8_t **objects, uint64_t *sizes, unsigned n, int records) {
-	if (m->hasLongDouble) {
-		if (const char *err = TpdeVerifyModule(m)) {
-			return err;
-		}
-	} else {
-		group(*m);
-		if (!m->error.empty()) {
-			m->msg = m->error;
-			return m->msg.c_str();
-		}
+	group(*m);
+	m->msg = m->error;
+	dropLongDoubles(m);
+	if (!m->msg.empty()) {
+		return m->msg.c_str();
 	}
 	if (n != m->names.size()) {
 		m->fail(std::to_string(m->names.size()) + " units, not " + std::to_string(n));

@@ -541,6 +541,9 @@ class Emitter {
 			const f = this.callee(d)
 			const ps = [...f.first, ...f.params.map(t => this.ll(t))]
 			this.define(f.fn, f.ret, ps, f.env, code, f.val)
+			if (x.generic >= 0 && builtin(p.modules[x.module].path) && this.name(d) == "thrown") {
+				this.defineShowing(d, f)
+			}
 			if (p.cName(d) != "" && !this.copies.has(d)) {
 				this.cExport(d)
 			}
@@ -1427,10 +1430,10 @@ class Emitter {
 		this.dead = true
 	}
 
-	/// The code showing a thrown value, a union, as `${}` does, by a Throw's instance d of show.
+	/// The code showing a thrown value, a union, as `${}` does, by a Throw's instance d of thrown: defined once in d's
+	/// own unit (defineShowing) and declared here.
 	private showing(d: i32): Value {
-		const f = this.callee(d)
-		const sym = `${f.sym}.shown`
+		const sym = `${this.symbolOf(d)}.shown`
 		if (this.thunks == null) {
 			this.thunks = new HashMap[string, Value]()
 		}
@@ -1439,14 +1442,19 @@ class Emitter {
 		if (have != null) {
 			return have
 		}
+		const thunk = this.b.function(sym, this.b.fn(this.stringTy, [this.unionTy]), this.onlyHere(this.copies.has(d)))
+		thunks.set(sym, thunk)
+		return thunk
+	}
+
+	/// Defines the .shown wrapper of thrown instance d in d's own unit.
+	private defineShowing(d: i32, f: Callee) {
 		const b = this.b
-		const thunk = b.function(sym, b.fn(this.stringTy, [this.unionTy]), true)
+		const thunk = this.showing(d)
 		this.aside(thunk, () => {
 			const u = b.param(thunk, 0)
 			b.ret(this.returning(this.callByValue(f, [this.cast({ v: u, t: this.any }, f.params[0])], false), f.ret))
 		})
-		thunks.set(sym, thunk)
-		return thunk
 	}
 
 	// Calls.
