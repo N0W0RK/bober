@@ -1882,12 +1882,12 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 	const ms = program(p, mains)
 	// It is compiled as tuned; a release build's, <path>^R@..., as its program whole learns, as LLVM is
 	// told, and against builtin/ as it is: of those too.
-	const facts = if (c.release) learn(p, o, m => new LLVM(p.modules[m].path)) else new Facts()
+	let facts: Facts | null = if (c.release) learn(p, o, m => new LLVM(p.modules[m].path)) else new Facts()
 	const learned = encode(c.tuned)
-		+ (if (c.release) `${facts.names}${c.baseline}${c.mllvm}${ms.filter(m => builtin(p.modules[m].path)).map(m => abi(p, m))}`
+		+ (if (c.release) `${facts!.names}${c.baseline}${c.mllvm}${ms.filter(m => builtin(p.modules[m].path)).map(m => abi(p, m))}`
 			else "")
 	const parts: string[] = []
-	const bodies = new Bodies(p)
+	let bodies: Bodies | null = new Bodies(p)
 	const fine = !c.release
 	// Unless -release, the program's module whose glue or unit apart u is, if any.
 	const apartOf = (u: string) => {
@@ -1953,6 +1953,9 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		if ((fine || !ms.includes(m)) && lacks(name)) {
 			l.add(cached(new Object(name, machine.arch), bc, bound.get(path)?.bytes(path) ?? "", ""))
 		}
+		if (old == null && fine) {
+			p.modules[m].bc = ""
+		}
 		// Unless -release, of one monomorphized anew, its record; if not the program's and of another version than the
 		// record held, its glue and LLVM's unit unlinked, being of what it was.
 		const spec = symbolPath(p, m)
@@ -1988,7 +1991,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 			}
 			continue
 		}
-		const version = unitVersion(p, m, bc, `${signatures(p, m, bodies)[0]}${learned}${facts.nounwind.get(m) ?? ""}`)
+		const version = unitVersion(p, m, bc, `${signatures(p, m, bodies!)[0]}${learned}${facts!.nounwind.get(m) ?? ""}`)
 		const opt = `${path}^R${version}`
 		if (lacks(opt, [`${path}^R`])) {
 			made.push(opt)
@@ -2036,7 +2039,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 	if (lacking != null) {
 		throw new Unkept(`the image lacks ${lacking}`)
 	}
-	const copies = new HashMap[string, i32]()
+	let copies: HashMap[string, i32] | null = new HashMap[string, i32]()
 	for (const m of if (fine) ms.filter(m => !p.modules[m].kept) else []) {
 		if (clear != "") {
 			stdout.write(`${clear}[${m + 1}/${p.modules.length}] compiling ${split(p.modules[m].path, ": ")[0]}`)
@@ -2044,10 +2047,10 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
 		const now = new Set[string]()
 		// of its version, at -O2 or -Og its own, else TPDE's or LLVM's
-		for (const x of apart(p, m, o, c, defs[m], marks, bodies, copies, facts, u => {
+		for (const x of apart(p, m, o, c, defs[m], marks, bodies!, copies!, facts!, u => {
 			now.add(key(u))
 			return lacks(u, [key(u)], if (maker(c) != "O1") [u] else [u, madeBy(u, "O2")])
-		})) {
+		}, old == null)) {
 			l.add(x, home(x.name) == "")
 		}
 		// Its units held that it has no more, as of a function deleted, unlinked; a copy no unit names goes as it is.
@@ -2061,7 +2064,21 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		if (clear != "") {
 			stdout.write(`${clear}[${m + 1}/${p.modules.length}] compiling ${split(p.modules[m].path, ": ")[0]}`)
 		}
-		l.add(unit(p, m, u, o, bc, b, c, facts))
+		l.add(unit(p, m, u, o, bc, b, c, facts!))
+	}
+	// Drop compilation caches and bytecode no longer needed once units are handed to the linker.
+	bodies = null
+	facts = null
+	copies = null
+	if (old == null && fine) {
+		for (const m of p.modules) {
+			m.decides = new HashMap[i32, u64[]]()
+			m.facts = []
+			m.copies = []
+			m.newlines = []
+			m.comments = []
+		}
+		p.folded = new HashMap[i32, i32[]]()
 	}
 	// One held that names what none defines would be unlinked: the image is linked anew; one apart of a module kept is
 	// made anew.
@@ -2327,7 +2344,7 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 /// defines, and but the glue or a copy the anchor, so that it goes with the glue of another level or world; a copy goes
 /// once none names it (Linker.add).
 function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: string[], bodies: Bodies,
-	copies: HashMap[string, i32], facts: Facts, lacks: (name: string) => bool): Object[] throws CompileError {
+	copies: HashMap[string, i32], facts: Facts, lacks: (name: string) => bool, drop = false): Object[] throws CompileError {
 	const by = maker(f)
 	const llvm = by != "O1"
 	const b: LLVM | Tpde = if (llvm) new LLVM(p.modules[m].path, if (by == "Og") 0 else 2)
@@ -2362,6 +2379,26 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 		named.set(k, [name, marks, need])
 		return need
 	}, facts)
+	if (drop) {
+		for (const u of us) {
+			for (const d of u[1]) {
+				const x = p.decls[d]
+				if (x.kind == decl.Function || x.kind == decl.Test) {
+					const code = x.code()
+					if (code != null) {
+						if (p.method(d) && code!.locals.length > 0) {
+							facts.selfTypes.set(d, code!.locals[0].type)
+						}
+						if (code!.ops.length >= o.tune.small) {
+							facts.large.set(d, true)
+						}
+						facts.dropped.set(d, true)
+						x.held = null
+					}
+				}
+			}
+		}
+	}
 	if (f.verify) {
 		b.verify()
 	}
@@ -2499,7 +2536,7 @@ function reads(p: Program, ds: i32[], bodies: Bodies): u64[] {
 		if (b != 0) {
 			out.push(b)
 		}
-		if (x.code() != null) {
+		if (x.code() != null || bodies.has(d)) {
 			for (const y of bodies.of(d)[1]) {
 				if (!p.interfaced(y)) {
 					signed(y)

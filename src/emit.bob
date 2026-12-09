@@ -117,6 +117,10 @@ export class Facts {
 	keys = new HashMap[i32, string]()
 	layouts = new HashMap[i32, Slot[]]()
 	symbols = new HashMap[i32, string]()
+	/// Metadata saved before dropping emitted function/test Code: dropped decls, a method's `this` type, and large funcs.
+	dropped = new HashMap[i32, bool]()
+	selfTypes = new HashMap[i32, i32]()
+	large = new HashMap[i32, bool]()
 }
 
 /// An operand: a value and its type, as norm makes it.
@@ -1479,7 +1483,8 @@ class Emitter {
 		if (self) {
 			// A method takes this, as its code types it: a class instance's or array's ref, or a string; a constructor
 			// a ref, of a class held by value too.
-			first.push(if (this.name(d) == "constructor") this.ref else this.ll(x.code()!.locals[0].type))
+			const selfType = x.code()?.locals[0].type ?? this.facts.selfTypes.get(d)!
+			first.push(if (this.name(d) == "constructor") this.ref else this.ll(selfType))
 		}
 		const val = this.facts.byValue.has(d)
 		const ft = this.fnType(ret, first, params, val)
@@ -1527,7 +1532,8 @@ class Emitter {
 		const f = this.b.function(this.symbolOf(d), t, this.onlyHere(this.copies.has(d)) || nested)
 		const code = x.code()
 		if ((x.mods & decl.Outlined) != 0
-			|| this.facts.phase == "none" && code != null && code.ops.length >= this.o.tune.small) {
+			|| this.facts.phase == "none"
+				&& (if (code != null) code.ops.length >= this.o.tune.small else this.facts.large.has(d))) {
 			this.b.attr(f, -1, "noinline", 0)
 		}
 		return this.of(f, d)
@@ -1860,7 +1866,7 @@ class Emitter {
 	private invoke(d: i32, env: i32) {
 		const p = this.p
 		const x = p.decls[d]
-		if (x.code() == null && (x.mods & Extern) == 0) {
+		if (x.code() == null && (x.mods & Extern) == 0 && !this.facts.dropped.has(d)) {
 			this.intrinsic(this.name(d), env, p.subst(p.b(x.type), env))
 			return
 		}

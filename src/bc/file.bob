@@ -293,6 +293,8 @@ export class Bodies {
 
 	constructor(p: Program) { this.abi = new Abi(p, -1, true) }
 
+	has(d: i32): bool { return this.made.has(d) }
+
 	of(d: i32): [u64, i32[]] {
 		const have = this.made.get(d)
 		if (have != null) {
