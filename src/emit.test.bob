@@ -913,3 +913,82 @@ function main(): u8 {
 test "exits" { exit(3) }
 `, "", true), `{"exits":"trap: exit(3) (called at ${dir()}/exits.bob:3)"}\n`)
 }
+
+test "the debugger sees a function by its name, and its params and locals as declared, of types as their memory is" {
+	mkdirAll(dir())
+	const main = `${dir()}/debugged.bob`
+	writeFile(main, `class Point {
+	x = 0
+	next: Point | null = null
+
+	sum(o: Point): i32 {
+		const s = this.x + o.x
+		return s
+	}
+}
+
+function main() {
+	const xs: i32[] = [1]
+	const ys: (i32 | null)[] = [null]
+	print(new Point().sum(new Point()) + xs.length + ys.length)
+}
+`)
+	const p = lower([main])
+	const m = p.module(main)
+	mono(p, m)
+	const b = new LLVM(main, 0) // as -Og makes it
+	emit(p, m, b, { main: m, tests: false, tune: new Tune() })
+	b.verify()
+	const lines = split(b.text(), "\n")
+	const has = (parts: string[]) => lines.some(l => parts.every(x => indexOf(l, x) >= 0))
+	assert has(["!DICompileUnit(language: 45232"]) // DW_LANG 0xb0b0
+	assert has([`!DISubprogram(name: "Point.sum"`, `linkageName: "${main}^`])
+	assert has([`!DILocalVariable(name: "o", arg: 2,`])
+	assert has([`!DILocalVariable(name: "s",`, "line: 6,"])
+	assert has([`!DILocalVariable(name: "xs",`, "line: 12,"])
+	assert has(["DW_TAG_structure_type", `name: "Point"`])
+	assert has(["DW_TAG_member", `name: "next"`, "offset: 64"])
+	assert has(["DW_TAG_typedef", `name: "Point | null"`])
+	assert has(["DW_TAG_structure_type", `name: "i32[]"`, "size: 192"])
+	assert has(["DW_TAG_member", `name: "data"`, "offset: 128"])
+	assert has(["DW_TAG_structure_type", `name: "i32 | null"`, "size: 64"]) // an element, packed
+}
+
+test "a ref local is seen past each call that may collect, as LLVM relocates it" {
+	mkdirAll(dir())
+	const main = `${dir()}/relocated.bob`
+	writeFile(main, `class P { x = 1 }
+
+function sum(ps: P[], extra: [i32, string]): i32 {
+	let t = extra[0]
+	const none: P | null = null
+	for (const p of ps) {
+		print(extra[1])
+		t += p.x
+	}
+	return t + (none?.x ?? 0)
+}
+
+function main() {
+	const probe = new P()
+	print(\`\${probe.x}\`)
+	probe.x = 2
+	print(\`\${sum([probe], [1, "!"])}\`)
+	probe.x = 3
+}
+`)
+	const p = lower([main])
+	const m = p.module(main)
+	mono(p, m)
+	const b = new LLVM(main, 0) // as -Og makes it
+	emit(p, m, b, { main: m, tests: false, tune: new Tune() })
+	b.object() // which relocates the refs live across a call
+	const lines = split(b.text(), "\n")
+	const relocated = lines.filter(l => startsWith(l, "  %") && indexOf(l, "@llvm.experimental.gc.relocate") > 0)
+		.map(l => l.slice(2, indexOf(l, " =")))
+	// of each ref variable, a #dbg_value of its value as relocated
+	for (const v of ["ps", "extra", "p", "probe"]) {
+		const id = split(lines.find(l => indexOf(l, `DILocalVariable(name: "${v}"`) > 0)!, " ")[0]
+		assert lines.some(l => relocated.some(r => indexOf(l, `#dbg_value(ptr addrspace(1) ${r}, ${id},`) > 0))
+	}
+}

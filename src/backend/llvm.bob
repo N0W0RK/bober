@@ -9,7 +9,8 @@ import { dollar, isAlphabetic, isDigit, percent } from "../../std/ascii"
 import { max } from "../../std/math"
 import { arch, os } from "../target"
 import * as c from "../../std/c"
-import { bober_first, bober_part } from "./llvm/lld.h"
+import { bober_compile_unit, bober_first, bober_part, bober_reference, bober_relocated,
+	bober_target_machine } from "./llvm/lld.h"
 import { LLVMAdd, LLVMAddAttributeAtIndex, LLVMAddCallSiteAttribute, LLVMAddCase, LLVMAddClause, LLVMAddDestination,
 	LLVMAddFunction, LLVMAddGlobal, LLVMAddModuleFlag, LLVMAddrSpaceCast, LLVMAnd, LLVMAppendBasicBlockInContext,
 	LLVMAppendModuleInlineAsm, LLVMAppendingLinkage, LLVMArrayType2, LLVMArrayTypeKind, LLVMAShr,
@@ -25,7 +26,7 @@ import { LLVMAdd, LLVMAddAttributeAtIndex, LLVMAddCallSiteAttribute, LLVMAddCase
 	LLVMContextCreate, LLVMCountStructElementTypes, LLVMCreateBuilderInContext, LLVMCreateEnumAttribute,
 	LLVMCreateMemoryBufferWithMemoryRangeCopy, LLVMDisposeMemoryBuffer, LLVMCountParams, LLVMCreateStringAttribute,
 	LLVMCreateTypeAttribute, LLVMDeleteFunction, LLVMDeleteGlobal, LLVMDisposeMessage, LLVMDoubleTypeInContext,
-	LLVMDoubleTypeKind, LLVMX86FP80TypeInContext, LLVMGetDataLayoutStr, LLVMGetEntryBasicBlock, LLVMGetFirstBasicBlock,
+	LLVMX86FP80TypeInContext, LLVMGetDataLayoutStr, LLVMGetEntryBasicBlock, LLVMGetFirstBasicBlock,
 	LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetFirstFunction, LLVMGetFirstGlobal, LLVMGetFirstGlobalAlias,
 	LLVMGetFirstInstruction, LLVMGetFirstUse, LLVMGetNextGlobal, LLVMGetNextGlobalAlias,
 	LLVMGetIncomingBlock, LLVMGetMDKindIDInContext, LLVMGetInstructionOpcode, LLVMGetNextBasicBlock,
@@ -33,12 +34,12 @@ import { LLVMAdd, LLVMAddAttributeAtIndex, LLVMAddCallSiteAttribute, LLVMAddCase
 	LLVMGetAlignment, LLVMGetCalledValue, LLVMGetIntrinsicID, LLVMGetMetadata, LLVMGetStringAttributeAtIndex,
 	LLVMGetNumOperands, LLVMGetOperand, LLVMGetPointerAddressSpace, LLVMGetUser, LLVMCall, LLVMInvoke, LLVMLandingPad,
 	LLVMPHI, LLVMStore, LLVMVectorTypeKind, LLVMPositionBuilderBefore, LLVMSetDataLayout, LLVMSetGC, LLVMSetOperand,
-	LLVMFAdd, LLVMFDiv, LLVMFloatTypeInContext, LLVMFloatTypeKind, LLVMFP128TypeInContext, LLVMFMul, LLVMFPExt,
+	LLVMFAdd, LLVMFDiv, LLVMFloatTypeInContext, LLVMFP128TypeInContext, LLVMFMul, LLVMFPExt,
 	LLVMFPToSI, LLVMFPToUI, LLVMFPTrunc, LLVMFRem, LLVMFSub, LLVMFunctionType, LLVMGetArrayLength2,
 	LLVMGetBasicBlockParent, LLVMGetBasicBlockTerminator, LLVMGetElementType, LLVMGetEnumAttributeKindForName,
 	LLVMGetInlineAsm, LLVMGetInsertBlock, LLVMGetIntrinsicDeclaration, LLVMGetNamedFunction, LLVMGetNamedGlobal,
 	LLVMGetLinkage, LLVMGetParam, LLVMGetPoison, LLVMGetReturnType, LLVMGetTypeKind, LLVMGetValueName2,
-	LLVMGlobalGetValueType, LLVMGlobalUnnamedAddr, LLVMHiddenVisibility, LLVMInlineAsmDialectATT, LLVMIntegerTypeKind,
+	LLVMGlobalGetValueType, LLVMGlobalUnnamedAddr, LLVMHiddenVisibility, LLVMInlineAsmDialectATT,
 	LLVMIntEQ, LLVMInternalLinkage, LLVMIntNE, LLVMIntSGE, LLVMIntSGT, LLVMIntSLE, LLVMIntSLT, LLVMIntToPtr,
 	LLVMIntTypeInContext, LLVMIntUGE, LLVMIntUGT, LLVMInstructionEraseFromParent, LLVMIntULE, LLVMIntULT,
 	LLVMIsAAllocaInst, LLVMIsAFunction, LLVMIsAGetElementPtrInst, LLVMIsAInstruction, LLVMIsConstant, LLVMIsDeclaration,
@@ -71,17 +72,17 @@ import { LLVMInitializeAArch64AsmParser, LLVMInitializeAArch64AsmPrinter, LLVMIn
 	LLVMInitializeWebAssemblyTargetMC, LLVMInitializeX86AsmParser, LLVMInitializeX86AsmPrinter, LLVMInitializeX86Target,
 	LLVMInitializeX86TargetInfo, LLVMInitializeX86TargetMC } from "llvm-c/Target.h"
 // The data layout's functions are Target.h's up to LLVM 19 and Core.h's after; TargetMachine.h includes either.
-import { LLVMABIAlignmentOfType, LLVMABISizeOfType, LLVMAssemblyFile, LLVMCodeModelDefault, LLVMCreateTargetDataLayout,
-	LLVMCreateTargetMachine, LLVMGetTargetFromTriple, LLVMObjectFile, LLVMOffsetOfElement, LLVMRelocPIC,
-	LLVMSetModuleDataLayout, LLVMTargetMachineEmitToFile,
+import { LLVMABISizeOfType, LLVMAssemblyFile, LLVMCreateTargetDataLayout, LLVMGetTargetFromTriple, LLVMObjectFile,
+	LLVMOffsetOfElement, LLVMSetModuleDataLayout, LLVMTargetMachineEmitToFile,
 	LLVMTargetMachineEmitToMemoryBuffer } from "llvm-c/TargetMachine.h"
 import { LLVMCreatePassBuilderOptions, LLVMRunPasses } from "llvm-c/Transforms/PassBuilder.h"
-import { LLVMCreateDIBuilder, LLVMDebugMetadataVersion, LLVMDIBuilderCreateArrayType, LLVMDIBuilderCreateAutoVariable,
-	LLVMDIBuilderCreateBasicType, LLVMDIBuilderCreateCompileUnit, LLVMDIBuilderCreateDebugLocation,
-	LLVMDIBuilderCreateExpression, LLVMDIBuilderCreateFile, LLVMDIBuilderCreateFunction, LLVMDIBuilderCreateMemberType,
-	LLVMDIBuilderCreatePointerType, LLVMDIBuilderCreateStructType, LLVMDIBuilderCreateSubroutineType,
-	LLVMDIBuilderFinalize, LLVMDIBuilderGetOrCreateSubrange, LLVMDIBuilderInsertDeclareRecordAtEnd,
-	LLVMDWARFEmissionFull, LLVMDWARFSourceLanguageC, LLVMGetSubprogram, LLVMSetSubprogram } from "llvm-c/DebugInfo.h"
+import { LLVMCreateDIBuilder, LLVMDebugMetadataVersion, LLVMDIBuilderCreateAutoVariable, LLVMDIBuilderCreateBasicType,
+	LLVMDIBuilderCreateDebugLocation, LLVMDIBuilderCreateExpression, LLVMDIBuilderCreateFile,
+	LLVMDIBuilderCreateFunction, LLVMDIBuilderCreateMemberType,
+	LLVMDIBuilderCreateParameterVariable, LLVMDIBuilderCreatePointerType,
+	LLVMDIBuilderCreateReplaceableCompositeType, LLVMDIBuilderCreateStructType, LLVMDIBuilderCreateSubroutineType,
+	LLVMDIBuilderCreateTypedef, LLVMDIBuilderFinalize, LLVMDIBuilderInsertDeclareRecordAtEnd, LLVMGetSubprogram,
+	LLVMMetadataReplaceAllUsesWith, LLVMSetSubprogram } from "llvm-c/DebugInfo.h"
 
 /// The target triple of the OS and CPU bober compiles for (src/target.bob). macOS is 14.0, the first whose every release has the C++ library tpde
 /// needs, which came with 13.3: as bobcc's link and predefined macros, and the images of src/link, say too.
@@ -106,12 +107,14 @@ export class LLVM implements Backend {
 	private tm: u64
 	private td: u64
 	private level: u32
-	/// The debug info builder, its file, the subprogram of the function being appended to, and the debug types by
-	/// LLVM type, all 0 until source names one.
+	/// The debug info builder, its file and the subprogram of the function being appended to, all 0 until source names
+	/// one.
 	private di: u64 = 0
 	private file: u64 = 0
 	private sp: u64 = 0
-	private debugTypes = new HashMap[Type, u64]()
+	/// The records debugStruct made, whose count is each one's identifier: it keeps LLVM from merging two alike records
+	/// and freeing the one the emitter's debugTypes still holds.
+	private records = 0
 	/// Whether collected was called; the layouts made, by type, and the entries of the roots.
 	private gc = false
 	private layouts = new HashMap[Type, Value]()
@@ -135,8 +138,7 @@ export class LLVM implements Backend {
 		const t = [0 as u64]
 		checked(err => LLVMGetTargetFromTriple(triple, t, err) as u64)
 		const cpu = if (arch != "x86_64") "" else if (v2) "x86-64-v2" else "x86-64"
-		this.tm = LLVMCreateTargetMachine(t[0], triple, cpu, "", level, LLVMRelocPIC as u32,
-			LLVMCodeModelDefault as u32)
+		this.tm = bober_target_machine(t[0], triple, cpu, level)
 		LLVMSetTarget(this.m, triple)
 		this.td = LLVMCreateTargetDataLayout(this.tm)
 		LLVMSetModuleDataLayout(this.m, this.td)
@@ -604,8 +606,7 @@ export class LLVM implements Backend {
 	source(path: string, producer: string) {
 		this.di = LLVMCreateDIBuilder(this.m)
 		this.file = LLVMDIBuilderCreateFile(this.di, path, path.length as u64, "", 0)
-		LLVMDIBuilderCreateCompileUnit(this.di, LLVMDWARFSourceLanguageC as u32, this.file, producer,
-			producer.length as u64, 0, "", 0, 0, "", 0, LLVMDWARFEmissionFull as u32, 0, 0, 0, "", 0, "", 0)
+		bober_compile_unit(this.di, this.file, producer, producer.length as u64)
 		const version = LLVMValueAsMetadata(this.constInt(this.int(32), LLVMDebugMetadataVersion() as i64))
 		LLVMAddModuleFlag(this.m, LLVMModuleFlagBehaviorWarning as u32, "Debug Info Version", 18, version)
 		// DWARF 5, of the index of names (.debug_names) lldb looks names up in, which the image linker keeps.
@@ -615,26 +616,62 @@ export class LLVM implements Backend {
 		LLVMSetIsNewDbgInfoFormat(this.m, 1)
 	}
 
-	debugFunction(fn: Value, path: string, line: u32) {
+	debugFunction(fn: Value, name: string, path: string, line: u32) {
 		this.file = LLVMDIBuilderCreateFile(this.di, path, path.length as u64, "", 0)
 		const t = LLVMDIBuilderCreateSubroutineType(this.di, this.file, 0, 0, 0)
 		const n = [0 as u64]
-		const name = LLVMGetValueName2(fn, n)
-		LLVMSetSubprogram(fn,
-			LLVMDIBuilderCreateFunction(this.di, this.file, name, n[0], name, n[0], this.file, line, t, 0, 1, line, 0,
-				0))
+		const symbol = LLVMGetValueName2(fn, n)
+		LLVMSetSubprogram(fn, LLVMDIBuilderCreateFunction(this.di, this.file, name, name.length as u64, symbol, n[0],
+			this.file, line, t, 0, 1, line, 0, 0))
 	}
 
 	line(n: u32, col: u32) { LLVMSetCurrentDebugLocation2(this.b, this.location(n, col)) }
 
-	debugLocal(name: string, p: Value, t: Type, line: u32) {
+	debugLocal(name: string, p: Value, t: u64, line: u32, arg: u32) {
 		if (this.sp == 0) {
 			return
 		}
-		const v = LLVMDIBuilderCreateAutoVariable(this.di, this.sp, name, name.length as u64, this.file, line,
-			this.debugType(t), 1, 0, 0)
+		const n = name.length as u64
+		const v = if (arg == 0) LLVMDIBuilderCreateAutoVariable(this.di, this.sp, name, n, this.file, line, t, 1, 0, 0)
+			else LLVMDIBuilderCreateParameterVariable(this.di, this.sp, name, n, arg, this.file, line, t, 1, 0)
 		LLVMDIBuilderInsertDeclareRecordAtEnd(this.di, p, v, LLVMDIBuilderCreateExpression(this.di, 0, 0),
 			this.location(line, 0), this.here())
+	}
+
+	debugBasic(name: string, t: Type, enc: u32): u64 {
+		const bits = LLVMABISizeOfType(this.td, t) * 8
+		return LLVMDIBuilderCreateBasicType(this.di, name, name.length as u64, bits, enc, 0)
+	}
+
+	debugStruct(name: string, t: Type, names: string[], fields: (self: u64) => u64[]): u64 {
+		const [di, td, f, n] = [this.di, this.td, this.file, name.length as u64]
+		const w = LLVMABISizeOfType(td, t) * 8
+		// A stand-in its fields may refer to, as clang makes of a record, replaced by it once made; 0x13 is
+		// DW_TAG_structure_type.
+		const self = LLVMDIBuilderCreateReplaceableCompositeType(di, 0x13, name, n, f, f, 0, 0, w, 0, 0, "", 0)
+		const types = fields(self)
+		const ms: u64[] = []
+		for (const i of 0 ... names.length - 1) {
+			const size = LLVMABISizeOfType(td, LLVMStructGetTypeAtIndex(t, i as u32)) * 8
+			ms.push(LLVMDIBuilderCreateMemberType(di, f, names[i], names[i].length as u64, f, 0, size, 0,
+				LLVMOffsetOfElement(td, t, i as u32) * 8, 0, types[i]))
+		}
+		const k = ms.length as u32
+		this.records += 1
+		const id = `${this.records}`
+		const m = id.length as u64
+		const d = LLVMDIBuilderCreateStructType(di, f, name, n, f, 0, w, 0, 0, 0, ms, k, 0, 0, id, m)
+		LLVMMetadataReplaceAllUsesWith(self, d)
+		return d
+	}
+
+	debugPointer(to: u64, ref: bool): u64 {
+		return if (ref) bober_reference(this.di, to)
+			else LLVMDIBuilderCreatePointerType(this.di, to, 64, 0, 0, "", 0)
+	}
+
+	debugNamed(name: string, t: u64): u64 {
+		return LLVMDIBuilderCreateTypedef(this.di, t, name, name.length as u64, this.file, 0, this.file, 0)
 	}
 
 	debugs(): bool { return true }
@@ -642,43 +679,6 @@ export class LLVM implements Backend {
 	/// The place in the function being appended to, or none outside one debugged.
 	private location(line: u32, col: u32): u64 {
 		return if (this.sp == 0) 0 else LLVMDIBuilderCreateDebugLocation(this.ctx, line, col, this.sp, 0)
-	}
-
-	/// The debug type for the LLVM type t: integers signed, pointers to anything, aggregates by their layout.
-	private debugType(t: Type): u64 {
-		const known = this.debugTypes.get(t)
-		if (known != null) {
-			return known
-		}
-		const di = this.di
-		const bits = LLVMABISizeOfType(this.td, t) * 8
-		const align = LLVMABIAlignmentOfType(this.td, t) * 8
-		const kind = LLVMGetTypeKind(t) as i32
-		const basic = (name: string, encoding: u32) => LLVMDIBuilderCreateBasicType(di, name, name.length as u64, bits,
-			encoding, 0)
-		// A struct's members, or an array's one range; its element type.
-		const parts: u64[] = []
-		let elem: u64 = 0
-		if (kind == LLVMStructTypeKind) {
-			for (const i of 0 ... (LLVMCountStructElementTypes(t) as i32) - 1) {
-				const f = LLVMStructGetTypeAtIndex(t, i as u32)
-				const name = `_${i}`
-				parts.push(LLVMDIBuilderCreateMemberType(di, this.file, name, name.length as u64, this.file, 0,
-					LLVMABISizeOfType(this.td, f) * 8, LLVMABIAlignmentOfType(this.td, f) * 8,
-					LLVMOffsetOfElement(this.td, t, i as u32) * 8, 0, this.debugType(f)))
-			}
-		} else if (kind == LLVMArrayTypeKind) {
-			parts.push(LLVMDIBuilderGetOrCreateSubrange(di, 0, LLVMGetArrayLength2(t) as i64))
-			elem = this.debugType(LLVMGetElementType(t))
-		}
-		const d = if (kind == LLVMIntegerTypeKind) basic(`i${bits}`, if (bits == 8) 0x02 else 0x05)
-			else if (kind == LLVMFloatTypeKind || kind == LLVMDoubleTypeKind) basic(`f${bits}`, 0x04)
-			else if (kind == LLVMPointerTypeKind) LLVMDIBuilderCreatePointerType(di, 0, bits, align, 0, "", 0)
-			else if (kind == LLVMArrayTypeKind) LLVMDIBuilderCreateArrayType(di, bits, align, elem, parts, 1)
-			else LLVMDIBuilderCreateStructType(di, this.file, "", 0, this.file, 0, bits, align, 0, 0, parts,
-				parts.length as u32, 0, 0, "", 0)
-		this.debugTypes.set(t, d)
-		return d
 	}
 
 	/// Completes the debug information, after which no more is taken.
@@ -978,6 +978,7 @@ export class LLVM implements Backend {
 		})
 		failed(LLVMRunPasses(this.m, "function(sroa),rewrite-statepoints-for-gc", this.tm,
 			LLVMCreatePassBuilderOptions()))
+		bober_relocated(this.m) // what the debugger sees of a ref past a call
 		LLVMSetModuleDataLayout(this.m, this.td) // the target's, which codegen and LTO take, now no ref is hidden
 		const statepoint = this.named("llvm.experimental.gc.statepoint.p0")
 		if (statepoint != 0) {

@@ -2,7 +2,7 @@
 // server, and LLVM's C++ API that its C API lacks.
 #pragma once
 
-#include "llvm-c/Types.h"
+#include "llvm-c/TargetMachine.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,12 +23,30 @@ int bober_lldb_server(int n, const char **args);
 /// stdin and stdout, by default; returns its exit status.
 int bober_lldb_dap(int n, const char **args);
 
+/// The target machine of t for triple and cpu as LLVMCreateTargetMachine makes it, of position-independent code at
+/// level, but whose DWARF in Mach-O has relocations between its sections, as in ELF, that bober's linker links:
+/// without, each object's is a unit of its own, as dsymutil takes it.
+LLVMTargetMachineRef bober_target_machine(LLVMTargetRef t, const char *triple, const char *cpu,
+	LLVMCodeGenOptLevel level);
+
 /// Moves function f to the front of its module's functions.
 void bober_first(LLVMValueRef f);
+
+/// Has each value rewrite-statepoints-for-gc relocated in m's functions hold the variables the value it relocates held
+/// where it relocates it, as it leaves them to that one, which is dead past the call that may collect.
+void bober_relocated(LLVMModuleRef m);
 
 /// A module, in m's context, of the n globals defs of m, each defined as there, of each other global of m they use a
 /// declaration, and of llvm.compiler.used those of defs it lists.
 LLVMModuleRef bober_part(LLVMModuleRef m, LLVMValueRef *defs, size_t n);
+
+/// The compile unit of di's module, of the file and the n bytes of producer, in Bober, DW_LANG 0xb0b0 of the vendors'
+/// range, which LLVM's C API takes no value outside its list of.
+LLVMMetadataRef bober_compile_unit(LLVMDIBuilderRef di, LLVMMetadataRef file, const char *producer, size_t n);
+
+/// A reference to to, of a pointer's 64 bits, which the C API leaves 0: LLVM then sizes a variable of it by to, and as no
+/// store of a ref covers that, SROA leaves the variable no location.
+LLVMMetadataRef bober_reference(LLVMDIBuilderRef di, LLVMMetadataRef to);
 
 #ifdef __cplusplus
 }

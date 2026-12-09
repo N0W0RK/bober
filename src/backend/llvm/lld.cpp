@@ -1,7 +1,17 @@
 #include "lld.h"
 
 #include "lld/Common/Driver.h"
+#include "llvm/ADT/EquivalenceClasses.h"
+#include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/DIBuilder.h"
+#include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Support/raw_ostream.h"
@@ -33,10 +43,119 @@ int bober_lldb_server(int n, const char **args) {
 
 int bober_lldb_dap(int n, const char **args) { return lldb_dap_main(n, const_cast<char **>(args)); }
 
+LLVMTargetMachineRef bober_target_machine(LLVMTargetRef t, const char *triple, const char *cpu,
+	LLVMCodeGenOptLevel level) {
+	llvm::TargetOptions o;
+	o.MCOptions.MachORelocatableDwarf = true;
+	o.MCOptions.LibraryOptions = &llvm::cl::getCAPILibraryOptions(); // -mllvm's
+	auto *target = reinterpret_cast<llvm::Target *>(t); // as TargetMachineC.cpp unwraps one
+	return reinterpret_cast<LLVMTargetMachineRef>(target->createTargetMachine(llvm::Triple(triple), cpu, "", o,
+		llvm::Reloc::PIC_, std::nullopt, static_cast<llvm::CodeGenOptLevel>(level)));
+}
+
 void bober_first(LLVMValueRef f) {
 	auto *fn = llvm::unwrap<llvm::Function>(f);
 	auto &fs = fn->getParent()->getFunctionList();
 	fs.splice(fs.begin(), fs, fn->getIterator());
+}
+
+void bober_relocated(LLVMModuleRef m) {
+	using namespace llvm;
+	for (Function &f : *unwrap(m)) {
+		if (!f.getSubprogram() || !f.hasGC()) {
+			continue;
+		}
+		// The values of one object: a gc.relocate's and the value it relocates, a phi's and its incoming values if those
+		// but its own are of one.
+		EquivalenceClasses<Value *> same;
+		for (bool changed = true; changed;) {
+			changed = false;
+			for (Instruction &i : instructions(f)) {
+				Value *of = nullptr;
+				if (auto *moved = dyn_cast<GCRelocateInst>(&i)) {
+					of = moved->getDerivedPtr();
+				} else if (auto *phi = dyn_cast<PHINode>(&i)) {
+					for (Value *x : phi->incoming_values()) {
+						if (same.isEquivalent(x, phi)) {
+							continue;
+						} else if (of != nullptr && !same.isEquivalent(of, x)) {
+							of = nullptr;
+							break;
+						}
+						of = x;
+					}
+				}
+				if (of != nullptr && !same.isEquivalent(of, &i)) {
+					same.unionSets(of, &i);
+					changed = true;
+				}
+			}
+		}
+		auto object = [&](Value *v) { return same.getOrInsertLeaderValue(v); };
+		// Of each variable, the object it holds at the end of each block, as its #dbg_values say and its predecessors
+		// agree on, in the order they were set, which the records made follow; and a record of it to copy.
+		using Vars = MapVector<DebugVariable, Value *>;
+		DenseMap<BasicBlock *, Vars> out;
+		DenseMap<DebugVariable, DbgVariableRecord *> records;
+		auto copy = [&](Value *v, const DebugVariable &k) {
+			DbgVariableRecord *r = records[k];
+			return DbgVariableRecord::createDbgVariableRecord(v, r->getVariable(), r->getExpression(),
+				r->getDebugLoc().get());
+		};
+		// The variables at the end of b; if emit, each phi of b and gc.relocate in it made to hold those of its object.
+		auto walk = [&](BasicBlock *b, bool emit) {
+			Vars vars;
+			bool first = true;
+			for (BasicBlock *p : predecessors(b)) {
+				auto at = out.find(p);
+				if (at == out.end()) {
+					continue;
+				} else if (first) {
+					vars = at->second;
+					first = false;
+				} else {
+					vars.remove_if([&](auto &e) { return at->second.lookup(e.first) != e.second; });
+				}
+			}
+			for (PHINode &phi : b->phis()) {
+				for (auto [k, v] : vars) {
+					if (emit && object(&phi) == v) {
+						b->insertDbgRecordBefore(copy(&phi, k), b->getFirstInsertionPt());
+					}
+				}
+			}
+			for (Instruction &i : *b) {
+				for (DbgVariableRecord &r : filterDbgVars(i.getDbgRecordRange())) {
+					if (r.isDbgValue() && !r.hasArgList()) {
+						vars[DebugVariable(&r)] = object(r.getVariableLocationOp(0));
+						records[DebugVariable(&r)] = &r;
+					} else {
+						vars.erase(DebugVariable(&r));
+					}
+				}
+				if (emit && isa<GCRelocateInst>(i)) {
+					for (auto [k, v] : vars) {
+						if (object(&i) == v) {
+							b->insertDbgRecordAfter(copy(&i, k), &i);
+						}
+					}
+				}
+			}
+			return vars;
+		};
+		ReversePostOrderTraversal<Function *> order(&f);
+		for (bool changed = true; changed;) {
+			changed = false;
+			for (BasicBlock *b : order) {
+				Vars vars = walk(b, false);
+				changed |= !out.contains(b) || !equal(vars, out[b]);
+				out[b] = std::move(vars);
+			}
+		}
+		for (BasicBlock *b : order) {
+			walk(b, true);
+		}
+	}
 }
 
 namespace {
@@ -133,4 +252,16 @@ LLVMModuleRef bober_part(LLVMModuleRef m, LLVMValueRef *defs, size_t n) {
 	}
 	appendToCompilerUsed(*part, kept);
 	return wrap(part.release());
+}
+
+LLVMMetadataRef bober_compile_unit(LLVMDIBuilderRef di, LLVMMetadataRef file, const char *producer, size_t n) {
+	using namespace llvm;
+	auto *b = reinterpret_cast<DIBuilder *>(di); // as DebugInfo.cpp unwraps one
+	return wrap(b->createCompileUnit(0xb0b0, unwrap<DIFile>(file), StringRef(producer, n), false, "", 0));
+}
+
+LLVMMetadataRef bober_reference(LLVMDIBuilderRef di, LLVMMetadataRef to) {
+	using namespace llvm;
+	auto *b = reinterpret_cast<DIBuilder *>(di);
+	return wrap(b->createReferenceType(dwarf::DW_TAG_reference_type, unwrap<DIType>(to), 64));
 }

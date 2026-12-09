@@ -1900,6 +1900,28 @@ int bober_lld(int n, const char **args) {
   return bober_io_run(args[0], (char *const *)argv, 0);
 }
 
+void *LLVMCreateTargetMachine(void *, const char *, const char *, const char *, int, int, int);
+
+/// Stands in for lld.cpp's target machine, as for bober_lld: a bootstrap is not debugged, so its DWARF in Mach-O need
+/// not be linked (LLVMRelocPIC, LLVMCodeModelDefault).
+void *bober_target_machine(void *t, const char *triple, const char *cpu, int level) {
+  return LLVMCreateTargetMachine(t, triple, cpu, "", level, 2, 0);
+}
+
+void *LLVMDIBuilderCreateCompileUnit(void *, int, void *, const char *, size_t, int, const char *, size_t, unsigned,
+                                     const char *, size_t, int, unsigned, int, int, const char *, size_t, const char *,
+                                     size_t);
+void *LLVMDIBuilderCreateReferenceType(void *, unsigned, void *);
+
+/// Stand in for lld.cpp's debug info, as for bober_lld: a bootstrap is not debugged, so its compile unit is C's
+/// (LLVMDWARFSourceLanguageC, LLVMDWARFEmissionFull), a ref's type LLVM's DW_TAG_reference_type, and no variable moves
+/// to a relocated value.
+void *bober_compile_unit(void *di, void *file, const char *producer, size_t n) {
+  return LLVMDIBuilderCreateCompileUnit(di, 1, file, producer, n, 0, "", 0, 0, "", 0, 1, 0, 0, 0, "", 0, "", 0);
+}
+void *bober_reference(void *di, void *to) { return LLVMDIBuilderCreateReferenceType(di, 0x10, to); }
+void bober_relocated(void *m) {}
+
 int main(int argc, char **argv) {
   pthread_attr_t attr;
   pthread_t t;

@@ -493,7 +493,7 @@ export class Program {
 	}
 
 	/// How many types t is made of, a part counted each time it occurs, up to 65537.
-	private size(t: i32): i32 {
+	size(t: i32): i32 {
 		while (this.sizes.length <= t) {
 			this.sizes.push(0)
 		}
