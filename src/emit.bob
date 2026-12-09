@@ -273,13 +273,13 @@ class Emitter {
 	/// that this, which it may write.
 	private fnDecl = 0
 	private ctor = false
-	private selves = new HashMap[Value, bool]()
+	private selves: HashMap[Value, bool] | null = null
 	/// The module whose source the code being emitted is of, another than m for a copy; its places are in that.
 	private src: Module
 	/// Per local, the New whose instances it alone holds, as their owner, else -1, as newsOf has them; and the values
 	/// loaded from an owner, by it.
 	private newAt: i32[] = []
-	private owned = new HashMap[Value, i32]()
+	private owned: HashMap[Value, i32] | null = null
 	/// Whether it returns by value, where to, and which locals hold a tuple or object by value.
 	private val = false
 	private out: Value = 0
@@ -296,12 +296,12 @@ class Emitter {
 	private given: Value[] = []
 	/// The place each string loaded from a local in the frame has its first two words kept in, as keep has them: its
 	/// short bytes are read there, not spilled, as only a statement sets the local, after the expression the string is in.
-	private homes = new HashMap[Value, Value]()
+	private homes: HashMap[Value, Value] | null = null
 	/// That place of each string local: by the local's own in the frame, which put keeps up to date, or by its value.
-	private words = new HashMap[Value, Value]()
+	private words: HashMap[Value, Value] | null = null
 	/// The function's free scratch slots by pool and type, and those the ops being emitted hold, each with the list it
 	/// goes back to.
-	private free = [new HashMap[IrType, Value[]](), new HashMap[IrType, Value[]](), new HashMap[IrType, Value[]]()]
+	private free: (HashMap[IrType, Value[]] | null)[] = [null, null, null]
 	private busy: [Value[], Value][] = []
 	private entry: Block = 0
 	private dead = true
@@ -744,8 +744,8 @@ class Emitter {
 		this.val = val
 		this.out = if (val) b.param(f, params.length as u32) else 0
 		this.self = 0
-		this.selves = new HashMap[Value, bool]()
-		this.owned = new HashMap[Value, i32]()
+		this.selves = null
+		this.owned = null
 		this.dead = true
 		this.stack = []
 		this.lits = []
@@ -753,16 +753,17 @@ class Emitter {
 		this.unwind = 0
 		this.locals = []
 		this.given = []
-		this.rooms = c.locals.map(_ => 0 as Value)
-		this.loaded = c.locals.map(_ => 0 as Value)
-		this.homes = new HashMap[Value, Value]()
-		this.words = new HashMap[Value, Value]()
+		const nLocals = c.locals.length
+		this.rooms = new Value[](nLocals)
+		this.loaded = new Value[](nLocals)
+		this.homes = null
+		this.words = null
 		b.personality(f, this.rts.get("personality")!)
 		// Per local, whether a closure captures its cell, whether a Fresh or Each makes that cell anew, and whether what
 		// is stored to it is an Add's or Concat's, as q += e's is.
-		const cells = c.locals.map(_ => false)
-		const fresh = c.locals.map(_ => false)
-		const grown = c.locals.map(_ => false)
+		const cells = new bool[](nLocals)
+		const fresh = new bool[](nLocals)
+		const grown = new bool[](nLocals)
 		// Per local, where it is first set, which the debugger takes for where it is declared.
 		const debugs = b.debugs()
 		const setAt: i32[] = if (debugs) c.locals.map(_ => -1) else []
@@ -876,7 +877,10 @@ class Emitter {
 				}
 				if (!cell && k == kind.String) {
 					const w = b.alloca(this.headTy, 0)
-					this.words.set(l, if (i >= np && sets[i] >= 0) w else this.keep(b.load(mem, l, false), w))
+					if (this.words == null) {
+						this.words = new HashMap[Value, Value]()
+					}
+					this.words!.set(l, if (i >= np && sets[i] >= 0) w else this.keep(b.load(mem, l, false), w))
 					if (grown[i]) {
 						this.rooms[i] = b.alloca(this.i64, 0)
 						b.store(this.i64Const(0), this.rooms[i], false)
@@ -991,14 +995,23 @@ class Emitter {
 					else if (n == 0 && this.self != 0) this.self
 					else if (this.values[n]) at
 					else this.fetch(at, t)
-				const w = this.words.get(at)
+				const w = if (this.words == null) null else this.words!.get(at)
 				if (w != null) {
-					this.homes.set(v, w)
+					if (this.homes == null) {
+						this.homes = new HashMap[Value, Value]()
+					}
+					this.homes!.set(v, w)
 				}
 				if (n == 0 && this.ctor) {
-					this.selves.set(v, true)
+					if (this.selves == null) {
+						this.selves = new HashMap[Value, bool]()
+					}
+					this.selves!.set(v, true)
 				} else if (this.newAt[n] >= 0) {
-					this.owned.set(v, n)
+					if (this.owned == null) {
+						this.owned = new HashMap[Value, i32]()
+					}
+					this.owned!.set(v, n)
 				}
 				this.loaded[n] = v
 				this.push(v, t)
@@ -1028,12 +1041,12 @@ class Emitter {
 				const name = this.fieldName(o, n)
 				const v = this.taken(this.stack.pop())
 				let obj = this.heap(this.stack.pop())
-				const owner = this.owned.get(obj.v)
+				const owner = if (this.owned == null) null else this.owned!.get(obj.v)
 				if (owner != null && this.inlined(obj.t)) {
 					obj = { v: this.locals[owner!], t: obj.t } // in place, as it escapes not
 				} else if (owner != null) {
 					this.use(owner!, obj.t, 2)
-				} else if (!this.selves.has(obj.v)) {
+				} else if (this.selves == null || !this.selves!.has(obj.v)) {
 					this.touch(obj.t) // written after its constructor
 				}
 				const [q, s] = this.place(obj, name)
@@ -2315,9 +2328,12 @@ class Emitter {
 	private readable(v: Value, l: Value, t: i32) {
 		const k = this.kindOf(t)
 		if (k == kind.String) {
-			const w = this.words.get(l)
+			const w = if (this.words == null) null else this.words!.get(l)
 			if (w != null) {
-				this.homes.set(v, w) // not for a cell, which a closure may set
+				if (this.homes == null) {
+					this.homes = new HashMap[Value, Value]()
+				}
+				this.homes!.set(v, w) // not for a cell, which a closure may set
 			}
 			this.b.readable(() => this.strBytes(v), () => this.strLen(v), 1)
 		} else if (k == kind.Array) {
@@ -2331,8 +2347,13 @@ class Emitter {
 	/// variable it was read from keeps them, which may be set again. Once, by the first local it is the value of, whose
 	/// set every later use follows; not a constant, which code that set does not reach may name too.
 	private housed(v: Value, t: i32): Value {
-		if (this.kindOf(t) == kind.String && !this.b.isConstant(v) && !this.words.has(v)) {
-			this.words.set(v, this.keep(v, this.slot(this.headTy)))
+		if (this.kindOf(t) == kind.String && !this.b.isConstant(v)) {
+			if (this.words == null) {
+				this.words = new HashMap[Value, Value]()
+			}
+			if (!this.words!.has(v)) {
+				this.words!.set(v, this.keep(v, this.slot(this.headTy)))
+			}
 		}
 		return v
 	}
@@ -2348,7 +2369,8 @@ class Emitter {
 	/// Where the bytes of string s are: after its length in place if short, else at its second word's offset into its
 	/// third, a buffer, or from 0 if null.
 	private strBytes(s: Value): Value {
-		const at = this.homes.get(s) ?? this.keep(s, this.scratch(this.headTy))
+		const home = if (this.homes == null) null else this.homes!.get(s)
+		const at = home ?? this.keep(s, this.scratch(this.headTy))
 		const here = this.gc(this.ir().gep(this.b.int(8), at, [this.i64Const(1)]))
 		const far = this.ir().gep(this.b.int(8), this.ir().extract(s, 2), [this.ir().extract(s, 1)])
 		return this.ir().select(this.strHead(s)[1], far, here)
@@ -3870,10 +3892,10 @@ class Emitter {
 
 	/// v as anything may take it: the class of a constructor's this it lets escape touched, an instance its owner.
 	private taken(v: V): V {
-		if (this.selves.has(v.v)) {
+		if (this.selves != null && this.selves!.has(v.v)) {
 			this.touch(v.t)
 		}
-		const owner = this.owned.get(v.v)
+		const owner = if (this.owned == null) null else this.owned!.get(v.v)
 		if (owner != null) {
 			this.use(owner!, v.t, 1)
 		}
@@ -4102,7 +4124,7 @@ class Emitter {
 			if (elem) {
 				this.b.aliasing(s, false)
 			}
-			const w = this.words.get(q)
+			const w = if (this.words == null) null else this.words!.get(q)
 			if (w != null) {
 				this.keep(x, w)
 			}
@@ -4190,7 +4212,10 @@ class Emitter {
 	/// sroa promotes, as statepoints relocate no ref in memory, and the results calls return in, which lifetime markers
 	/// bound, from those other uses.
 	private scratch(t: IrType, pool = addressed): Value {
-		const m = this.free[pool]
+		if (this.free[pool] == null) {
+			this.free[pool] = new HashMap[IrType, Value[]]()
+		}
+		const m = this.free[pool]!
 		const free = m.get(t) ?? put(m, t, [])
 		const s = if (free.length > 0) free.pop() else this.slot(t)
 		this.busy.push([free, s])
@@ -4353,7 +4378,7 @@ class Emitter {
 
 	/// Starts the function this.fn: its entry block.
 	private enter() {
-		this.free = [new HashMap[IrType, Value[]](), new HashMap[IrType, Value[]](), new HashMap[IrType, Value[]]()]
+		this.free = [null, null, null]
 		this.busy = []
 		this.entry = this.b.block(this.fn)
 		this.start(this.entry)

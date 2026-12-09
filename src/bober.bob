@@ -2335,15 +2335,21 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 			}
 			copies.set(k, ds[0])
 		}
-		const own = if (k == spec) defs else []
-		const marks = reads(p, ds, bodies).filter(h => !own.includes(h))
+		const glue = k == spec
+		const own = if (glue) defs else noMarks
+		const rawMarks = reads(p, ds, bodies)
+		const marks = if (own.length == 0) rawMarks else rawMarks.filter(h => !own.includes(h))
 		let v = combine(version, content(p, m, ds, bodies))
-		for (const h of [...own, ...marks]) {
+		for (const h of own) {
 			v = combine(v, h)
 		}
-		const name = `${k}${if (k == spec) "^G" else ""}@${if (k == spec) combine(v, glueOf(p, m, names, bodies)) else v}.${by}`
-		named.set(k, [name, marks, lacks(name)])
-		return named.get(k)![2]
+		for (const h of marks) {
+			v = combine(v, h)
+		}
+		const name = `${k}${if (glue) "^G" else ""}@${if (glue) combine(v, glueOf(p, m, names, bodies)) else v}.${by}`
+		const need = lacks(name)
+		named.set(k, [name, marks, need])
+		return need
 	}, facts)
 	const objects = b.objects(us.length as u32)
 	b.dispose()
@@ -2370,11 +2376,24 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 		}
 		if (k == spec) {
 			x.sections.push(new Section(".rodata", Const))
-			x.symbols.append([...defs.map(h => marker(h)), at].map(n => new Symbol(n, Weak, x.sections.length - 1)))
-			x.symbols.append([...names, ...marks.map(h => marker(h))].map(n => new Symbol(n, Global, -1)))
+			const sec = x.sections.length - 1
+			for (const h of defs) {
+				x.symbols.push(new Symbol(marker(h), Weak, sec))
+			}
+			x.symbols.push(new Symbol(at, Weak, sec))
+			for (const n of names) {
+				x.symbols.push(new Symbol(n, Global, -1))
+			}
+			for (const h of marks) {
+				x.symbols.push(new Symbol(marker(h), Global, -1))
+			}
 		} else {
-			const anchored = if (home(k) == "") [] else [at] // a copy's none, of no module
-			x.symbols.append([...marks.map(h => marker(h)), ...anchored].map(n => new Symbol(n, Global, -1)))
+			for (const h of marks) {
+				x.symbols.push(new Symbol(marker(h), Global, -1))
+			}
+			if (home(k) != "") {
+				x.symbols.push(new Symbol(at, Global, -1))
+			}
 		}
 		if (onUnit != null) {
 			onUnit!(x)
@@ -2451,33 +2470,50 @@ function reads(p: Program, ds: i32[], bodies: Bodies): u64[] {
 	const args: i32[] = []
 	const signed = (d: i32) => {
 		const x = p.decls[d]
-		out.push(p.decls[if (x.generic < 0) d else x.generic].sig)
-		args.append(if (x.generic < 0) [] else p.lists[x.env])
+		const sig = p.decls[if (x.generic < 0) d else x.generic].sig
+		if (sig != 0) {
+			out.push(sig)
+		}
+		if (x.generic >= 0) {
+			args.append(p.lists[x.env])
+		}
 	}
 	for (const d of p.taken(ds)) {
 		const x = p.decls[d]
 		signed(d)
-		out.push(if (x.generic >= 0) p.decls[x.generic].body else if (ds.includes(d)) 0 else x.body)
-		for (const y of if (p.decls[d].code() == null) [] else bodies.of(d)[1]) {
-			if (!p.interfaced(y)) {
-				signed(y)
+		const b = if (x.generic >= 0) p.decls[x.generic].body else if (ds.includes(d)) 0 else x.body
+		if (b != 0) {
+			out.push(b)
+		}
+		if (x.code() != null) {
+			for (const y of bodies.of(d)[1]) {
+				if (!p.interfaced(y)) {
+					signed(y)
+				}
 			}
 		}
 	}
-	const seen = new HashMap[i32, bool]()
-	while (args.length > 0) {
-		const t = args.pop()
-		if (!seen.has(t)) {
-			seen.set(t, true)
-			if (p.kind(t) == kind.Named && !p.interfaced(p.a(t))) {
-				signed(p.a(t))
+	if (args.length > 0) {
+		const seen = new HashMap[i32, bool]()
+		while (args.length > 0) {
+			const t = args.pop()
+			if (!seen.has(t)) {
+				seen.set(t, true)
+				if (p.kind(t) == kind.Named && !p.interfaced(p.a(t))) {
+					signed(p.a(t))
+				}
+				args.append(p.parts(t))
 			}
-			args.append(p.parts(t))
 		}
+	}
+	if (out.length <= 1) {
+		return out
 	}
 	sort(out)
-	return unique(out).filter(h => h != 0)
+	return unique(out)
 }
+
+const noMarks: u64[] = []
 
 /// The mark of module m of p that its glue defines and its units apart name (apart).
 function anchor(p: Program, m: i32): u64 { return fnv(`${symbolPath(p, m)}^G`) }

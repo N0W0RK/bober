@@ -769,11 +769,11 @@ class Copy {
 	/// Per local of src, whether its type depends on what locals hold, so that it has a local of dst per type it takes.
 	private vary: bool[] = []
 	/// Per pair(local of src, type), its local of dst.
-	private variants = new HashMap[i64, i32]()
+	private variants: HashMap[i64, i32] | null = null
 	/// Per local of src, its local of dst, but of one that varies.
 	private slots: i32[] = []
 	/// The types depending on what locals hold resolved, while those keep their values.
-	private typed = new HashMap[i32, i32]()
+	private typed: HashMap[i32, i32] | null = null
 	/// Whether its result holds a Type, and whether it has one that is not null.
 	private returnsType: bool
 	private returns: bool
@@ -825,7 +825,10 @@ class Copy {
 		const t = if (fixed || this.vary[l] && !param) kind.None else this.type(x.type)
 		const n = this.dst.local(x.name, t, x.mods)
 		if (this.vary[l] && param) {
-			this.variants.set(pair(l, t), n)
+			if (this.variants == null) {
+				this.variants = new HashMap[i64, i32]()
+			}
+			this.variants!.set(pair(l, t), n)
 		}
 		return n
 	}
@@ -839,15 +842,19 @@ class Copy {
 			this.block(0, n)
 			this.step(n)
 		}
-		const info: i32[] = []
-		this.dst.retain(i => {
-			if (!this.dead[i]) {
-				info.push(this.info[i])
-			}
-			return !this.dead[i]
-		})
+		if (this.dead.includes(true)) {
+			const info: i32[] = []
+			this.dst.retain(i => {
+				if (!this.dead[i]) {
+					info.push(this.info[i])
+				}
+				return !this.dead[i]
+			})
+			this.inst.info = info
+		} else {
+			this.inst.info = this.info
+		}
 		this.inst.code = this.dst
-		this.inst.info = info
 		this.inst.inert = inert(this.dst)
 	}
 
@@ -1281,7 +1288,7 @@ class Copy {
 	private hold(l: i32, v: Known | null) {
 		if (this.values[l] != null || v != null) {
 			this.values[l] = v
-			this.typed = new HashMap[i32, i32]()
+			this.typed = null
 		}
 	}
 
@@ -1665,9 +1672,11 @@ class Copy {
 	/// Type t, which depends on what locals hold, kept while they hold it.
 	private resolve(t: i32): i32 throws CompileError {
 		const p = this.p
-		const found = this.typed.get(t)
-		if (found != null) {
-			return found
+		if (this.typed != null) {
+			const found = this.typed!.get(t)
+			if (found != null) {
+				return found
+			}
 		}
 		let r = 0
 		switch (p.kind(t)) {
@@ -1685,7 +1694,10 @@ class Copy {
 				}
 			default: r = p.map(t, x => this.type(x))
 		}
-		this.typed.set(t, r)
+		if (this.typed == null) {
+			this.typed = new HashMap[i32, i32]()
+		}
+		this.typed!.set(t, r)
 		return r
 	}
 
@@ -1697,12 +1709,16 @@ class Copy {
 			return this.slots[l]
 		}
 		const t = this.type(this.src.locals[l].type)
-		const found = this.variants.get(pair(l, t))
+		if (this.variants == null) {
+			this.variants = new HashMap[i64, i32]()
+		}
+		const variants = this.variants!
+		const found = variants.get(pair(l, t))
 		if (found != null) {
 			return found
 		}
 		const n = this.dst.local(this.src.locals[l].name, t, this.src.locals[l].mods)
-		this.variants.set(pair(l, t), n)
+		variants.set(pair(l, t), n)
 		return n
 	}
 

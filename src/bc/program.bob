@@ -872,6 +872,17 @@ export class Code {
 	/// Immediate j of op i: its a, b or c.
 	imm(i: i32, j: i32): i32 { return this.imms[3 * i + j] }
 
+	/// Replaces op i and its immediates in place.
+	set(i: i32, o: Opcode, a: i32 = 0, b: i32 = 0, c: i32 = 0) {
+		this.ops[i] = o
+		this.imms[3 * i] = a
+		this.imms[3 * i + 1] = b
+		this.imms[3 * i + 2] = c
+	}
+
+	/// Replaces immediate j of op i in place.
+	setImm(i: i32, j: i32, v: i32) { this.imms[3 * i + j] = v }
+
 	/// The code list of xs.
 	list(xs: i32[]): i32 {
 		if (xs.length == 0) {

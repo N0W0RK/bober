@@ -44,8 +44,9 @@ class Mono {
 	private converted = new HashMap[i64, bool]()
 	/// Lowered constant pool ids.
 	private constMap = new HashMap[i32, i32]()
-	/// Per type, as it is at run time.
-	private lows = new HashMap[i32, i32]()
+	/// Per type, as it is at run time plus 1 (0 if not lowered yet); and the unions among them, in order.
+	private lows: i32[] = []
+	private lowUnions: i32[] = []
 	/// Per object type, as conc holds it; 0 while its fields are lowered.
 	private structs = new HashMap[i32, i32]()
 	private main = 0
@@ -77,7 +78,7 @@ class Mono {
 	/// that its lowering lowered (low), as Type facts.
 	private facts = new HashMap[i32, i32[]]()
 	/// Per type lowered, those its lowering lowered; and those of what is being lowered.
-	private under = new HashMap[i32, i32[]]()
+	private under: i32[][] = []
 	/// Per instance but a class, those its type's lowering lowered, which a unit calling or reading it lowers too.
 	private sigs = new HashMap[i32, i32[]]()
 	/// Per decl d, what signed adds of it with none seen, at 2 * d, or with members at 2 * d + 1 (sign).
@@ -248,7 +249,7 @@ class Mono {
 	private number() {
 		const p = this.p
 		const tags = new HashMap[i32, i32]()
-		const us = this.lows.values().toArray().filter(t => p.kind(t) == kind.Union)
+		const us = this.lowUnions.slice(0, this.lowUnions.length)
 		stableSort(us, (a, b) => p.members(a).length > p.members(b).length)
 		for (const u of us) {
 			for (const m of p.members(u).filter(m => !tags.has(m))) {
@@ -584,7 +585,10 @@ class Mono {
 		m.facts = []
 		for (const i of 0 ... keyed.length - 1) {
 			if (i == 0 || keyed[i][0] != keyed[i - 1][0]) {
-				m.facts.append(fs.slice(keyed[i][1], keyed[i][1] + 3))
+				const off = keyed[i][1]
+				m.facts.push(fs[off])
+				m.facts.push(fs[off + 1])
+				m.facts.push(fs[off + 2])
 			}
 		}
 		sortBy(m.uses, (a, b) => p.modules[a].path < p.modules[b].path)
@@ -667,40 +671,60 @@ class Mono {
 		while (i < todo.length) {
 			const d = todo[i]
 			const x = p.decls[d]
-			fs = [...this.facts.get(d) ?? []]
-			const c = x.code() ?? new Code()
+			const origFacts = this.facts.get(d)
+			fs = if (origFacts == null) [] else origFacts!.slice(0, origFacts!.length)
+			const c = x.code()
 			// The classes it fills a literal of or copies by a spread, field by field; all, if one is not a class, but an
 			// array or tuple, which holds a class by its ref.
 			filled = []
-			for (const j of 0 ... c.ops.length - 1) {
-				const k = if (c.ops[j] == op.Object || c.ops[j] == op.Init) p.kind(c.a(j)) else kind.Array
-				if (k == kind.Named && filled != null) {
-					filled = [...filled!, p.a(c.a(j))]
-				} else if (k != kind.Array && k != kind.Tuple) {
-					filled = null
+			if (c != null) {
+				for (const j of 0 ... c!.ops.length - 1) {
+					const opj = c!.ops[j]
+					if (opj == op.Object || opj == op.Init) {
+						const a = c!.a(j)
+						const k = p.kind(a)
+						if (k == kind.Named && filled != null) {
+							filled!.push(p.a(a))
+						} else if (k != kind.Array && k != kind.Tuple) {
+							filled = null
+						}
+					}
 				}
 			}
 			ctor(d)
-			todo.append(x.members.filter(y => !closure(y)))
-			for (const t of [x.type, ...p.lists[x.tags], ...c.locals.map(l => l.type)]) {
+			for (const y of x.members) {
+				if (!closure(y)) {
+					todo.push(y)
+				}
+			}
+			this.named(x.type, types, i, named)
+			for (const t of p.lists[x.tags]) {
 				this.named(t, types, i, named)
 			}
-			for (const j of 0 ... c.ops.length - 1) {
-				const s = op.shape[c.ops[j]]
-				for (const k of 0 ... s.length - 1) {
-					const v = c.imm(j, k)
-					if (s[k] == op.DeclId) {
-						reach(v)
-					} else if (s[k] == op.TypeId || s[k] == op.TypeList) {
-						for (const t of if (s[k] == op.TypeId) [v] else p.lists[v]) {
-							this.named(t, types, i, named)
-						}
-					} else if (s[k] == op.ConstId) {
-						p.walkConst(v, new HashMap[i32, bool](), id => this.named(p.consts[id].type, types, i, named))
-					}
+			if (c != null) {
+				for (const l of c!.locals) {
+					this.named(l.type, types, i, named)
 				}
-				if (c.ops[j] == op.CallRef && c.b(j) > 0) {
-					reach(c.b(j) - 1)
+				for (const j of 0 ... c!.ops.length - 1) {
+					const opj = c!.ops[j]
+					const s = op.shape[opj]
+					for (const k of 0 ... s.length - 1) {
+						const sk = s[k]
+						if (sk == op.DeclId) {
+							reach(c!.imm(j, k))
+						} else if (sk == op.TypeId) {
+							this.named(c!.imm(j, k), types, i, named)
+						} else if (sk == op.TypeList) {
+							for (const t of p.lists[c!.imm(j, k)]) {
+								this.named(t, types, i, named)
+							}
+						} else if (sk == op.ConstId) {
+							p.walkConst(c!.imm(j, k), new HashMap[i32, bool](), id => this.named(p.consts[id].type, types, i, named))
+						}
+					}
+					if (opj == op.CallRef && c!.b(j) > 0) {
+						reach(c!.b(j) - 1)
+					}
 				}
 			}
 			if (p.folded.has(d)) {
@@ -710,30 +734,38 @@ class Mono {
 					}
 				}
 			}
-			const hs: u64[] = []
-			for (const j of 0 ... fs.length / 3 - 1) {
-				// of m, each Type once
-				const t = fs[3 * j + 1]
-				if (fs[3 * j] != op.Type) {
-					m.facts.push(fs[3 * j])
-					m.facts.push(t)
-					m.facts.push(fs[3 * j + 2])
-				} else if (!all.has(t)) {
-					all.set(t, true)
-					m.facts.push(op.Type)
-					m.facts.push(t)
-					m.facts.push(0)
+			if (fs.length == 0) {
+				m.decides.set(d, [])
+			} else {
+				const hs: u64[] = []
+				for (const j of 0 ... fs.length / 3 - 1) {
+					// of m, each Type once
+					const o = fs[3 * j]
+					const t = fs[3 * j + 1]
+					if (o != op.Type) {
+						m.facts.push(o)
+						m.facts.push(t)
+						m.facts.push(fs[3 * j + 2])
+					} else if (!all.has(t)) {
+						all.set(t, true)
+						m.facts.push(op.Type)
+						m.facts.push(t)
+						m.facts.push(0)
+					}
+					if (o == op.Type || o == op.Member) {
+						hs.push(this.mark(t, o))
+					}
 				}
-				if (fs[3 * j] == op.Type || fs[3 * j] == op.Member) {
-					hs.push(this.mark(t, fs[3 * j]))
-				}
+				sort(hs)
+				m.decides.set(d, unique(hs))
 			}
-			sort(hs)
-			m.decides.set(d, unique(hs))
 			i++
 		}
 		for (const d of todo) {
-			p.decls[d].members = p.decls[d].members.filter(y => !closure(y) || seen.has(y))
+			const ms = p.decls[d].members
+			if (ms.length > 0 && ms.some(y => closure(y) && !seen.has(y))) {
+				p.decls[d].members = ms.filter(y => !closure(y) || seen.has(y))
+			}
 		}
 		return out
 	}
@@ -755,10 +787,12 @@ class Mono {
 	/// Type t as it is at run time: an interface or object type as the union it holds, a class by its instance.
 	private low(t: i32): i32 throws CompileError {
 		const p = this.p
-		const found = this.lows.get(t)
-		if (found != null) {
-			this.note(this.under.get(t)!)
-			return found
+		if (t < this.lows.length && this.lows[t] > 0) {
+			const u = this.under[t]
+			if (u.length > 0) {
+				this.note(u)
+			}
+			return this.lows[t] - 1
 		}
 		const outer = this.lowered
 		this.lowered = []
@@ -771,18 +805,34 @@ class Mono {
 		} else if (k == kind.Union || k == kind.Literal || this.ins.abstract(t)) {
 			r = p.union(this.ins.flat(t).map(m => this.conc(m)))
 			if (k != kind.Literal) {
-				this.note([t, ...p.parts(t)].filter(x => this.ins.abstract(x)))
+				if (this.ins.abstract(t) && !this.lowered.includes(t)) {
+					this.lowered.push(t)
+				}
+				for (const x of p.parts(t)) {
+					if (this.ins.abstract(x) && !this.lowered.includes(x)) {
+						this.lowered.push(x)
+					}
+				}
 			}
 		} else if (k == kind.Func && runtime(p, t) != t) {
 			r = this.low(runtime(p, t))
 		} else {
 			r = p.map(t, x => this.low(x))
 		}
-		this.lows.set(t, r)
-		this.under.set(t, this.lowered)
+		while (this.lows.length <= t) {
+			this.lows.push(0)
+			this.under.push(noTypes)
+		}
+		this.lows[t] = r + 1
+		if (p.kind(r) == kind.Union) {
+			this.lowUnions.push(r)
+		}
 		const mine = this.lowered
+		this.under[t] = if (mine.length == 0) noTypes else mine
 		this.lowered = outer
-		this.note(mine)
+		if (mine.length > 0) {
+			this.note(mine)
+		}
 		return r
 	}
 
@@ -791,19 +841,24 @@ class Mono {
 	private sign(d: i32, seen: HashMap[i32, i32], i: i32, fs: i32[], filled: i32[] | null) {
 		const members = filled != null && !filled!.includes(d)
 		const key = 2 * d + (if (members) 1 else 0)
-		if (!this.signs.has(key)) {
-			const all: i32[] = []
-			this.signed(d, new HashMap[i32, i32](), 0, all, members)
-			this.signs.set(key, all)
+		let all = this.signs.get(key)
+		if (all == null) {
+			all = []
+			this.signed(d, new HashMap[i32, i32](), 0, all!, members)
+			this.signs.set(key, all!)
 		}
-		const all = this.signs.get(key)!
-		for (const j of 0 ... all.length / 3 - 1) {
-			const x = all[3 * j + 1]
-			if (all[3 * j] == op.Member) {
-				fs.append([op.Member, x, 0])
+		for (const j of 0 ... all!.length / 3 - 1) {
+			const o = all![3 * j]
+			const x = all![3 * j + 1]
+			if (o == op.Member) {
+				fs.push(op.Member)
+				fs.push(x)
+				fs.push(0)
 			} else if (seen.get(x) != i) {
 				seen.set(x, i)
-				fs.append([op.Type, x, 0])
+				fs.push(op.Type)
+				fs.push(x)
+				fs.push(0)
 			}
 		}
 	}
@@ -823,7 +878,7 @@ class Mono {
 			fs.push(x)
 			fs.push(0)
 			// held as one class, whose fields are read at their offsets
-			const one = this.lows.get(x) ?? 0
+			const one = if (x < this.lows.length && this.lows[x] > 0) this.lows[x] - 1 else 0
 			if (p.kind(one) == kind.Named) {
 				this.signed(p.a(one), seen, i, fs)
 			}
@@ -837,7 +892,9 @@ class Mono {
 					&& p.members(t).length <= 256
 					&& p.members(t).every(m => m == kind.Null || this.ins.nominal(m) == decl.Class)) {
 					for (const x of this.sigs.get(f) ?? []) {
-						fs.append([op.Member, x, 0])
+						fs.push(op.Member)
+						fs.push(x)
+						fs.push(0)
 					}
 				} else {
 					this.signed(f, seen, i, fs)
@@ -851,16 +908,23 @@ class Mono {
 
 	/// Notes interface and object types xs lowered.
 	private note(xs: i32[]) {
-		for (const x of xs.filter(x => !this.lowered.includes(x))) {
-			this.lowered.push(x)
+		for (const x of xs) {
+			if (!this.lowered.includes(x)) {
+				this.lowered.push(x)
+			}
 		}
 	}
 
 	/// Adds to instance k's facts a Type of each interface and object type its lowering lowered.
 	private typeFacts(k: i32) {
+		if (this.lowered.length == 0) {
+			return
+		}
 		const fs = this.facts.get(k) ?? []
 		for (const x of this.lowered) {
-			fs.append([op.Type, x, 0])
+			fs.push(op.Type)
+			fs.push(x)
+			fs.push(0)
 		}
 		this.facts.set(k, fs)
 	}
@@ -901,62 +965,124 @@ class Mono {
 		}
 		const fs = p.decls[p.a(c)].members
 		for (const i of 0 ... fs.length - 1) {
+			const ft = p.items(t)[i]
 			p.decls[fs[i]].type = p.items(r)[i]
-			this.sigs.set(fs[i], this.under.get(p.items(t)[i]) ?? [])
+			this.sigs.set(fs[i], if (ft < this.under.length) this.under[ft] else noTypes)
 		}
 		return c
 	}
 
-	/// Code c of module m lowered, info per op as src/resolve.bob's Inst has it.
+	/// Code c of module m lowered, info per op as src/resolve.bob's Inst has it: mutates c in place unless an op
+	/// widens a concrete object literal and needs a Cast inserted after it.
 	private lower(m: i32, c: Code, info: i32[]): Code throws CompileError {
 		const p = this.p
-		const to = new Code()
-		for (const l of c.locals) {
-			to.local(l.name, this.low(l.type), l.mods)
+		for (const i of 0 ... c.locals.length - 1) {
+			const l = c.locals[i]
+			const lt = this.low(l.type)
+			if (lt != l.type) {
+				c.locals[i] = { name: l.name, type: lt, mods: l.mods }
+			}
 		}
-		to.captures = c.captures
+		let to: Code | null = null
 		for (const j of 0 ... c.ops.length - 1) {
 			const o = c.ops[j]
 			const r = info[j]
-			to.at = c.pos[j]
 			this.ins.pos = c.pos[j]
+			if (to != null) {
+				to!.at = c.pos[j]
+			}
 			if (o == op.CallMethod && r >= 0) {
-				to.add(op.Call, this.dispatch(m, r, c.a(j), "()"))
+				const fn = this.dispatch(m, r, c.a(j), "()")
+				if (to == null) {
+					c.set(j, op.Call, fn)
+				} else {
+					to!.add(op.Call, fn)
+				}
 			} else if ((o == op.Field || o == op.SetField)
 				&& r >= 0
 				&& (p.kind(this.low(r)) == kind.Union || o == op.Field && this.ins.methodType(r, c.a(j)) >= 0)) {
 				// A method read too where one class is held, as the dispatch binds it by its decl, which copies reaches.
-				to.add(op.Call, this.dispatch(m, r, c.a(j), if (o == op.Field) "" else "="))
+				const fn = this.dispatch(m, r, c.a(j), if (o == op.Field) "" else "=")
+				if (to == null) {
+					c.set(j, op.Call, fn)
+				} else {
+					to!.add(op.Call, fn)
+				}
 			} else {
 				const s = op.shape[o]
-				const imm = [c.a(j), c.b(j), c.c(j)]
-				for (const i of 0 ... s.length - 1) {
-					imm[i] = this.imm(s[i], imm[i], c, to)
+				const rawA = c.a(j)
+				const made = o == op.Object || o == op.New && p.kind(rawA) == kind.Object
+				let a = rawA
+				let b = c.b(j)
+				let cc = c.c(j)
+				if (s.length > 0) {
+					a = this.lowerImm(s[0], a)
 				}
-				const made = o == op.Object || o == op.New && p.kind(c.a(j)) == kind.Object
+				if (s.length > 1) {
+					b = this.lowerImm(s[1], b)
+				}
+				if (s.length > 2) {
+					cc = this.lowerImm(s[2], cc)
+				}
+				let castTo = -1
 				if (made || o == op.Init) {
-					imm[0] = this.conc(c.a(j))
+					const ct = this.conc(rawA)
+					if (made && ct != a) {
+						castTo = a
+					}
+					a = ct
 				}
 				if (o == op.Const) {
-					imm[0] = this.lowerConst(c.a(j))
+					a = this.lowerConst(rawA)
 				}
-				to.add(o, imm[0], imm[1], imm[2])
-				if (made && imm[0] != this.low(c.a(j))) {
-					to.add(op.Cast, this.low(c.a(j)))
+				if (castTo >= 0 && to == null) {
+					to = new Code()
+					to!.locals = c.locals
+					to!.captures = c.captures
+					to!.lists = c.lists
+					for (const k of 0 ... j - 1) {
+						to!.at = c.pos[k]
+						to!.add(c.ops[k], c.a(k), c.b(k), c.c(k))
+					}
+					to!.at = c.pos[j]
+				}
+				if (to == null) {
+					if (a != rawA) {
+						c.setImm(j, 0, a)
+					}
+					if (s.length > 1 && b != c.b(j)) {
+						c.setImm(j, 1, b)
+					}
+					if (s.length > 2 && cc != c.c(j)) {
+						c.setImm(j, 2, cc)
+					}
+				} else {
+					to!.add(o, a, b, cc)
+					if (castTo >= 0) {
+						to!.add(op.Cast, castTo)
+					}
 				}
 			}
 		}
-		return to
+		return to ?? c
 	}
 
-	/// Immediate x of kind k of an op of code c lowered into code to.
-	private imm(k: Imm, x: i32, c: Code, to: Code): i32 throws CompileError {
-		return switch (k) {
-			case op.TypeId: this.low(x)
-			case op.TypeList: this.p.list(this.p.lists[x].map(t => this.low(t)))
-			case op.LocalList, op.NumList: to.list(c.items(x))
-			default: x
+	/// Immediate x of kind k lowered in place.
+	private lowerImm(k: Imm, x: i32): i32 throws CompileError {
+		if (k == op.TypeId) {
+			return this.low(x)
 		}
+		if (k == op.TypeList) {
+			const xs = this.p.lists[x]
+			let changed = false
+			for (const t of xs) {
+				if (this.low(t) != t) {
+					changed = true
+				}
+			}
+			return if (!changed) x else this.p.list(xs.map(t => this.low(t)))
+		}
+		return x
 	}
 
 	/// Lowers the types of constant pool entry id for monomorphized code.
@@ -1132,3 +1258,5 @@ function add(m: HashMap[i32, i32[]], k: i32, v: i32) {
 function shape(p: Program, how: string, ft: i32): [i32[], i32] {
 	return if (how == "") [[], ft] else if (how == "=") [[ft], kind.None] else [p.items(ft), p.b(ft)]
 }
+
+const noTypes: i32[] = []
