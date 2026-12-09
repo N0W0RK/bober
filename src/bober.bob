@@ -107,6 +107,9 @@ export class Compile @optarg.Cc {
 	/// each function by LLVM: runs fastest but release, slow to compile; with no level given where CI is not set, those
 	/// of a module once a command finds it unchanged
 	O2: bool @optarg.Verbose = false
+	/// each function by LLVM unoptimized, for a debugger, its lines and locals kept: slower to compile than -O1, quicker
+	/// than -O2; counts over both
+	Og: bool @optarg.Verbose = false
 	/// compile to WebAssembly GC, run by node
 	wasm: bool = false
 	/// compile to JavaScript, run by node
@@ -933,11 +936,11 @@ function hasTests(path: string): bool {
 }
 
 /// Compiles the program of main into the image, each module monomorphized of its package, by TPDE at -O1, by LLVM at
-/// -O2, and with no level given by TPDE, by LLVM once unchanged (image); -O2 counts over -O1. If release, each so by
-/// LLVM, optimized, and of the objects of these the executable build/<name>, or with tests build/<name>.test, is linked
-/// (executable). Returns the command that runs it, or its tests: the executable, or the launcher on the image's entry,
-/// named with the program's version, run by the C library's loader where it is the sysroot's, the image as image has it
-/// if pin. Throws the errors, or what failed, as a CompileError or IoError.
+/// -O2 or -Og, and with no level given by TPDE, by LLVM once unchanged (image); -O2 counts over -O1, -Og over both. If
+/// release, each so by LLVM, optimized, and of the objects of these the executable build/<name>, or with tests
+/// build/<name>.test, is linked (executable). Returns the command that runs it, or its tests: the executable, or the
+/// launcher on the image's entry, named with the program's version, run by the C library's loader where it is the
+/// sysroot's, the image as image has it if pin. Throws the errors, or what failed, as a CompileError or IoError.
 export function build(main: string, tests: bool, f: Compile, pin: bool): string[] {
 	return if (f.wasm || f.js) toTarget(main, tests, f) else programs([main], tests, f, pin)(main)
 }
@@ -1111,8 +1114,10 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 	try {
 		// Of the modules of another version, the units held and the marks their decls define now.
 		const old = gone(p, l)
-		const held = if (f.O2) byHome(l) else new HashMap[string, string[]]()
-		const copying = tpdeCopies(l, held.get("") ?? [], p.world)
+		const held = if (f.O2 || f.Og) byHome(l) else new HashMap[string, string[]]()
+		// the makers whose units the level does not link: at -O1 -Og's, unoptimized
+		const others = if (f.O2 || f.Og) ["O1", "O2", "Og"].filter(by => by != maker(f)) else ["Og"]
+		const copying = copiesBy(l, held.get("") ?? [], p.world, others)
 		const defined = new Set[string]()
 		const tuned = encode(f.tuned)
 		for (const m of 0 ... p.modules.length - 1) {
@@ -1130,8 +1135,12 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 					defined.add(marker(h))
 				}
 			} else if (!stale.includes(x.path)) {
-				// its glue of the version its record has, at -O2 with none of its units, nor copies it names, TPDE's
-				units[m] = alone && l.holds(`${spec}^G`).length > 0 && !tpde(held.get(x.path) ?? [], spec)
+				// its glue of the version its record has, with none of its units, nor copies it names, of others; at
+				// -O1 its glue, which a build makes with its units, stands for them
+				const glue = l.holds(`${spec}^G`)
+				units[m] = alone
+					&& glue.length > 0
+					&& !madeAt(held.get(x.path) ?? glue, spec, others)
 					&& !copying.has(x.path)
 				x.kept = units[m] || alone
 			}
@@ -1231,12 +1240,12 @@ function namers(l: Linker, n: string, seen: Set[string]): string[] throws Compil
 	return out
 }
 
-/// The paths of the modules whose units l holds name a copy of world TPDE made of units, which then is to be made by
-/// LLVM.
-function tpdeCopies(l: Linker, units: string[], world: u64): Set[string] throws CompileError {
+/// The paths of the modules whose units l holds name a copy of world a maker of by made of units, which then is to be
+/// made again.
+function copiesBy(l: Linker, units: string[], world: u64, by: string[]): Set[string] throws CompileError {
 	const out = new Set[string]()
 	const seen = new Set[string]()
-	for (const u of units.filter(u => endsWith(u, ".O1") && indexOf(u, `^${world}:`) > 0)) {
+	for (const u of units.filter(u => by.some(x => endsWith(u, `.${x}`)) && indexOf(u, `^${world}:`) > 0)) {
 		for (const n of l.defines(u, "")) {
 			for (const v of namers(l, n, seen)) {
 				out.add(home(v))
@@ -1440,7 +1449,7 @@ export function ignored(c: Run | Test | Build): string | null {
 	const f = c.compile
 	const build = c instanceof Build
 	const ir = c instanceof Build && c.emitLLVM
-	const levels: [string, bool][] = [["-O1", f.O1 != new Compile().O1], ["-O2", f.O2]]
+	const levels: [string, bool][] = [["-O1", f.O1 != new Compile().O1], ["-O2", f.O2], ["-Og", f.Og]]
 	const mllvm: [string, bool] = ["-mllvm", f.mllvm.length > 0]
 	if (c instanceof Build && c.args.length == 0) {
 		return first("build of the package",
@@ -1723,10 +1732,11 @@ let compiles = [0, 0]
 /// and its Bound, its units, `<path>^<world>...`, by its bytecode as monomorphized too, so that programs share them,
 /// -tune specs of those per module, and the copies of what they instance, `^<symbol>`, one per world, which its
 /// modules share; a file, and an archive, which is linked for good, by its size and when it was written.
-/// A module is compiled into units apart (apart), by LLVM at -O2, else by TPDE, those of a key either makes alike but
-/// for the maker its name ends in, so that an edit compiles but what it changed, and any level but -O2 links a unit of
-/// the same version whichever made it. With no level given, once a build found a module unchanged that has a unit TPDE
-/// made, reconcile has LLVM make it, which replaces it. A release build's is the object LLVM makes of it, `<path>^R@`,
+/// A module is compiled into units apart (apart), by LLVM at -O2, by LLVM for a debugger at -Og, else by TPDE, those of
+/// a key each makes alike but for the maker its name ends in, so that an edit compiles but what it changed; -O2 and -Og
+/// link only their own, another level a unit of the same version whichever made it. With no level given, once a build
+/// found a module unchanged that has a unit TPDE made, reconcile has LLVM make it, which replaces it. A release build's
+/// is the object LLVM makes of it, `<path>^R@`,
 /// held as it is for executable, not linked, nor any file: compiled as its program whole learns (learn), on x86-64 for
 /// x86-64-v2 unless baseline, and against builtin/ as it is, its version of those too. An image that holds all and
 /// exports the entries is left as it is. Where the image cannot take the link, or an archive it holds changed, all is
@@ -1786,10 +1796,10 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		return held!.get(home(name)) ?? []
 	}
 	const has = (name: string) => l.holds(key(name)).includes(name)
-	// The modules naming a copy TPDE made (tpdeCopies), once found looks.
+	// The modules naming a copy TPDE made (copiesBy), once found looks.
 	let copied: Set[string] | null = null
 	const copying = () => {
-		copied ??= tpdeCopies(l, of("^"), p.world)
+		copied ??= copiesBy(l, of("^"), p.world, ["O1"])
 		return copied!
 	}
 	// Whether the image lacks each of the objects names, by default name; the others of keys, by default another
@@ -1918,7 +1928,11 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 			if (p.modules[m].kept && l.holds(glue).length == 0) {
 				throw new Unkept(`the image lacks ${glue}`) // which only a module not kept makes
 			}
-			if (p.modules[m].kept && !c.O1 && !c.O2 && (tpde(of(`${path}^`), spec) || copying().has(path))) {
+			if (p.modules[m].kept
+				&& !c.O1
+				&& !c.O2
+				&& !c.Og
+				&& (madeAt(of(`${path}^`), spec, ["O1"]) || copying().has(path))) {
 				found.push(path)
 			}
 			continue
@@ -1978,10 +1992,10 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		}
 		const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
 		const now = new Set[string]()
-		// of its version, at -O2 LLVM's, else either
-		for (const x of apart(p, m, o, c, defs[m], marks, bodies, c.O2, copies, u => {
+		// of its version, at -O2 or -Og its own, else TPDE's or LLVM's
+		for (const x of apart(p, m, o, c, defs[m], marks, bodies, copies, u => {
 			now.add(key(u))
-			return lacks(u, [key(u)], if (c.O2) [u] else [u, madeBy(u, "O2")])
+			return lacks(u, [key(u)], if (maker(c) != "O1") [u] else [u, madeBy(u, "O2")])
 		})) {
 			l.add(x, home(x.name) == "")
 		}
@@ -2089,7 +2103,7 @@ export function reconcile(r: Reconcile) {
 		for (const m of r.unchanged.map(u => p.module(u)).filter(m => m >= 0 && !p.modules[m].kept)) {
 			const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
 			const of: [string, Object][] = []
-			for (const x of apart(p, m, o, f, defs[m], marks, bodies, true, copies, u => held.has(madeBy(u, "O1")))) {
+			for (const x of apart(p, m, o, f, defs[m], marks, bodies, copies, u => held.has(madeBy(u, "O1")))) {
 				of.push([madeBy(x.name, "O1"), x])
 			}
 			xs.push(of)
@@ -2249,19 +2263,21 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 	return cached(new Object(name, machine.arch), bc, bound, "", bytes)
 }
 
-/// Module m of p, compiled into units apart (emitUnits) by LLVM if llvm, else TPDE, but those lacks finds held, asked
+/// Module m of p, compiled into units apart (emitUnits) by the maker of f's level, but those lacks finds held, asked
 /// once each: its glue, <path>^<world>^G@<version>.<maker>, which defines defs, the marks of its decls, and its anchor;
 /// one of each function or class, <key>@<version>.<maker>; and one of each copy, ^<symbol>@<version>.<maker>, of no
 /// module, the same whichever module of the world makes it, so but those of the keys copies has, with the decl each is
 /// of, as a module before made them or found them held; each of what it holds (content, glueOf), the marks it defines
 /// or names, and the mark of builtin/'s signatures, first of names, the marks of those and of what mono decides,
-/// whichever makes it; the maker O1 if TPDE, else O2. The glue names names, each unit the marks of what its decls
-/// are made of (reads) but those it defines, and but the glue or a copy the anchor, so that it goes with the glue of
-/// another level or world; a copy goes once none names it (Linker.add).
-function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: string[], bodies: Bodies, llvm: bool,
+/// whichever makes it. The glue names names, each unit the marks of what its decls are made of (reads) but those it
+/// defines, and but the glue or a copy the anchor, so that it goes with the glue of another level or world; a copy goes
+/// once none names it (Linker.add).
+function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: string[], bodies: Bodies,
 	copies: HashMap[string, i32], lacks: (name: string) => bool): Object[] throws CompileError {
-	const b: LLVM | Tpde = if (llvm) new LLVM(p.modules[m].path, 2) else new Tpde(p.modules[m].path)
-	const by = if (llvm) "O2" else "O1"
+	const by = maker(f)
+	const llvm = by != "O1"
+	const b: LLVM | Tpde = if (llvm) new LLVM(p.modules[m].path, if (by == "Og") 0 else 2)
+		else new Tpde(p.modules[m].path)
 	const version = fnv(`${compilerId()}${encode(f.tuned)}${names[0]}`) // names[0] of builtin/'s signatures
 	const spec = symbolPath(p, m)
 	// of each key, the unit's name, the marks it names and whether it is made
@@ -2341,10 +2357,14 @@ function byHome(l: Linker): HashMap[string, string[]] {
 	return held
 }
 
-/// Whether of units, of a module, one TPDE made is of its monomorphization spec (apart).
-function tpde(units: string[], spec: string): bool {
-	return units.some(h => endsWith(h, ".O1") && (startsWith(h, `${spec}^`) || startsWith(h, `${spec}:`)))
+/// Whether of units, of a module, one a maker of by made is of its monomorphization spec (apart).
+function madeAt(units: string[], spec: string, by: string[]): bool {
+	return units.some(h => by.some(x => endsWith(h, `.${x}`))
+		&& (startsWith(h, `${spec}^`) || startsWith(h, `${spec}:`)))
 }
+
+/// The maker of the units a build at f's level makes (apart): TPDE, O1; LLVM, O2; or LLVM for a debugger, Og.
+function maker(f: Compile): string { return if (f.Og) "Og" else if (f.O2) "O2" else "O1" }
 
 /// The hash of what decls ds of module m's unit are as mono made them: of each, its type, mods, code as emit reads it
 /// and what mono decides of the types it reaches (Module.decides).
