@@ -60,8 +60,9 @@ export function emit(p: Program, m: i32, b: Backend, o: Options, facts: Facts = 
 /// Emits module m of a program into b as units (Emitter.to), of those of its decls the ones want takes by key and the
 /// decls each holds, and gives their keys, in the order of b's objects, with the decls each holds.
 export function emitUnits(p: Program, m: i32, b: Backend, o: Options,
-	want: (key: string, ds: i32[]) => bool throws CompileError = (_, __) => true): [string, i32[]][] throws CompileError {
-	const e = new Emitter(p, m, b, o, new Facts())
+	want: (key: string, ds: i32[]) => bool throws CompileError = (_, __) => true,
+	facts: Facts = new Facts()): [string, i32[]][] throws CompileError {
+	const e = new Emitter(p, m, b, o, facts)
 	e.to(e.named)
 	e.plan(want)
 	e.run()
@@ -215,13 +216,13 @@ class Emitter {
 	private shapes = new HashMap[i32, [i32, i32, i32, i32]]()
 	private debugTypes = new HashMap[i32, u64]()
 	/// The module's string constants, by text and whether a C string, and the function values made.
-	private strs = new HashMap[string, Value]()
-	private cstrs = new HashMap[string, Value]()
+	private strs: HashMap[string, Value] | null = null
+	private cstrs: HashMap[string, Value] | null = null
 	/// The globals holding the positions of the decls sites are relative to, by decl.
 	private poses = new HashMap[i32, Value]()
-	private thunks = new HashMap[string, Value]()
+	private thunks: HashMap[string, Value] | null = null
 	/// Static read-only globals emitted for constant pool entries, by ConstId.
-	private constGlobals = new HashMap[i32, Value]()
+	private constGlobals: HashMap[i32, Value] | null = null
 	/// The capture counts of the module's closures' functions, by decl, and once learned which captures each one's env
 	/// holds by value.
 	private copied = new HashMap[i32, bool[]]()
@@ -229,7 +230,7 @@ class Emitter {
 	private siblings = new HashMap[i64, bool[]]()
 	/// The decls by source and owner: of a closure, its instances, sharing one env.
 	private kins = new HashMap[i64, i32[]]()
-	private callees = new HashMap[i32, Callee]()
+	private callees: HashMap[i32, Callee] | null = null
 	/// With units, the key of each, the glue's first, the unit being emitted, the units by key, and those left of
 	/// what each holds of its own: its strings, C strings, thunks and callees.
 	keys: string[] = []
@@ -242,8 +243,8 @@ class Emitter {
 	private units = new HashMap[string, i32]()
 
 	private owns = new HashMap[i32,
-		[HashMap[string, Value], HashMap[string, Value], HashMap[string, Value], HashMap[i32, Callee],
-			HashMap[i32, Value]]]()
+		[HashMap[string, Value] | null, HashMap[string, Value] | null, HashMap[string, Value] | null,
+			HashMap[i32, Callee] | null, HashMap[i32, Value] | null]]()
 
 	/// The union of any type, the empty one (see above).
 	private any: i32
@@ -474,8 +475,7 @@ class Emitter {
 		this.spawned()
 		this.owns.set(this.unit, [this.strs, this.cstrs, this.thunks, this.callees, this.constGlobals])
 		const [strs, cstrs, thunks, callees, constGlobals] = this.owns.get(n)
-			?? [new HashMap[string, Value](), new HashMap[string, Value](), new HashMap[string, Value](),
-				new HashMap[i32, Callee](), new HashMap[i32, Value]()]
+			?? [null, null, null, null, null]
 		this.strs = strs
 		this.cstrs = cstrs
 		this.thunks = thunks
@@ -1418,7 +1418,11 @@ class Emitter {
 	private showing(d: i32): Value {
 		const f = this.callee(d)
 		const sym = `${f.sym}.shown`
-		const have = this.thunks.get(sym)
+		if (this.thunks == null) {
+			this.thunks = new HashMap[string, Value]()
+		}
+		const thunks = this.thunks!
+		const have = thunks.get(sym)
 		if (have != null) {
 			return have
 		}
@@ -1428,13 +1432,19 @@ class Emitter {
 			const u = b.param(thunk, 0)
 			b.ret(this.returning(this.callByValue(f, [this.cast({ v: u, t: this.any }, f.params[0])], false), f.ret))
 		})
-		this.thunks.set(sym, thunk)
+		thunks.set(sym, thunk)
 		return thunk
 	}
 
 	// Calls.
 	/// The callee of Function decl d, declared if of another module.
-	private callee(d: i32): Callee { return this.callees.get(d) ?? put(this.callees, d, this.calleeOf(d)) }
+	private callee(d: i32): Callee {
+		if (this.callees == null) {
+			this.callees = new HashMap[i32, Callee]()
+		}
+		const callees = this.callees!
+		return callees.get(d) ?? put(callees, d, this.calleeOf(d))
+	}
 
 	/// callee's, made.
 	private calleeOf(d: i32): Callee {
@@ -2360,7 +2370,11 @@ class Emitter {
 		const b = this.b
 		const f = this.callee(d)
 		const sym = f.sym + (if (bound) ".bound" else ".value")
-		const have = this.thunks.get(sym)
+		if (this.thunks == null) {
+			this.thunks = new HashMap[string, Value]()
+		}
+		const thunks = this.thunks!
+		const have = thunks.get(sym)
 		if (have != null) {
 			return have
 		}
@@ -2378,7 +2392,7 @@ class Emitter {
 			}
 		})
 		const v = if (bound) thunk else this.closure(thunk, [])
-		this.thunks.set(sym, v)
+		thunks.set(sym, v)
 		return v
 	}
 
@@ -2388,7 +2402,11 @@ class Emitter {
 		const b = this.b
 		const p = this.p
 		const sym = `adapt.${this.key(from)}.${this.key(to)}`
-		const have = this.thunks.get(sym)
+		if (this.thunks == null) {
+			this.thunks = new HashMap[string, Value]()
+		}
+		const thunks = this.thunks!
+		const have = thunks.get(sym)
 		if (have != null) {
 			return have
 		}
@@ -2397,7 +2415,7 @@ class Emitter {
 		const fr = p.b(from)
 		const tr = p.b(to)
 		const code = b.function(sym, this.codeType(tr, tps), true)
-		this.thunks.set(sym, code)
+		thunks.set(sym, code)
 		this.aside(code, () => {
 			const g = this.captured(b.param(code, 0), 1, this.ref)
 			const start = this.label()
@@ -2809,12 +2827,16 @@ class Emitter {
 
 	/// A private read-only global in .rodata / .data.rel.ro for constant pool entry id, memoized.
 	private constGlobal[E](id: i32, init: () => Value throws E, align: u32): Value throws E {
-		const have = this.constGlobals.get(id)
+		if (this.constGlobals == null) {
+			this.constGlobals = new HashMap[i32, Value]()
+		}
+		const constGlobals = this.constGlobals!
+		const have = constGlobals.get(id)
 		if (have != null) {
 			return have!
 		}
 		const g = this.b.constant(init(), align)
-		this.constGlobals.set(id, g)
+		constGlobals.set(id, g)
 		return g
 	}
 
@@ -4300,7 +4322,11 @@ class Emitter {
 	/// bytes by their SHA-256, so that equal literals are one value, whose words Same compares ([Literal types]); ""
 	/// all zeros, as the zero string.
 	private long(s: string): Value {
-		const have = this.strs.get(s)
+		if (this.strs == null) {
+			this.strs = new HashMap[string, Value]()
+		}
+		const strs = this.strs!
+		const have = strs.get(s)
 		if (have != null) {
 			return have
 		}
@@ -4312,13 +4338,17 @@ class Emitter {
 			bytes = b.constCast("ptrtoint", b.literal(`bober.str.${name}`, b.constBytes(s)), this.i64)
 		}
 		const v = b.constStruct([head, bytes, b.constZero(this.ref)])
-		this.strs.set(s, v)
+		strs.set(s, v)
 		return v
 	}
 
 	/// The C string of s, made once.
 	private cstr(s: string): Value {
-		return this.cstrs.get(s) ?? put(this.cstrs, s, this.b.constant(this.b.constBytes(s + "\0")))
+		if (this.cstrs == null) {
+			this.cstrs = new HashMap[string, Value]()
+		}
+		const cstrs = this.cstrs!
+		return cstrs.get(s) ?? put(cstrs, s, this.b.constant(this.b.constBytes(s + "\0")))
 	}
 
 	/// Starts the function this.fn: its entry block.

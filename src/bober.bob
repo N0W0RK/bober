@@ -2035,7 +2035,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
 		const now = new Set[string]()
 		// of its version, at -O2 or -Og its own, else TPDE's or LLVM's
-		for (const x of apart(p, m, o, c, defs[m], marks, bodies, copies, u => {
+		for (const x of apart(p, m, o, c, defs[m], marks, bodies, copies, facts, u => {
 			now.add(key(u))
 			return lacks(u, [key(u)], if (maker(c) != "O1") [u] else [u, madeBy(u, "O2")])
 		})) {
@@ -2141,11 +2141,12 @@ export function reconcile(r: Reconcile) {
 		const [defs, lang] = p.marks
 		const held = new Set[string](heldNow())
 		const copies = new HashMap[string, i32]()
+		const facts = new Facts()
 		const xs: [string, Object][][] = [] // of each module
 		for (const m of r.unchanged.map(u => p.module(u)).filter(m => m >= 0 && !p.modules[m].kept)) {
 			const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
 			const of: [string, Object][] = []
-			for (const x of apart(p, m, o, f, defs[m], marks, bodies, copies, u => held.has(madeBy(u, "O1")))) {
+			for (const x of apart(p, m, o, f, defs[m], marks, bodies, copies, facts, u => held.has(madeBy(u, "O1")))) {
 				of.push([madeBy(x.name, "O1"), x])
 			}
 			xs.push(of)
@@ -2315,7 +2316,7 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 /// defines, and but the glue or a copy the anchor, so that it goes with the glue of another level or world; a copy goes
 /// once none names it (Linker.add).
 function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: string[], bodies: Bodies,
-	copies: HashMap[string, i32], lacks: (name: string) => bool): Object[] throws CompileError {
+	copies: HashMap[string, i32], facts: Facts, lacks: (name: string) => bool): Object[] throws CompileError {
 	const by = maker(f)
 	const llvm = by != "O1"
 	const b: LLVM | Tpde = if (llvm) new LLVM(p.modules[m].path, if (by == "Og") 0 else 2)
@@ -2343,7 +2344,7 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 		const name = `${k}${if (k == spec) "^G" else ""}@${if (k == spec) combine(v, glueOf(p, m, names, bodies)) else v}.${by}`
 		named.set(k, [name, marks, lacks(name)])
 		return named.get(k)![2]
-	})
+	}, facts)
 	const objects = b.objects(us.length as u32)
 	b.dispose()
 	const out: Object[] = []

@@ -180,6 +180,10 @@ void home(Module &m, u32 v) {
 } // namespace
 
 void bober::group(Module &m) {
+	if (m.grouped) {
+		return;
+	}
+	m.grouped = true;
 	// Counting sorts: count each run's length, give each run its start, then fill them in the order built.
 	for (Block &b : m.blocks) {
 		b.insts = {};
@@ -228,7 +232,10 @@ TpdeTypeRef TpdeVoidType(TpdeModuleRef m) { return type(*m, Type::Void); }
 TpdeTypeRef TpdeIntType(TpdeModuleRef m, unsigned bits) { return type(*m, Type::Int, bits); }
 TpdeTypeRef TpdeFloatType(TpdeModuleRef m) { return type(*m, Type::F32); }
 TpdeTypeRef TpdeDoubleType(TpdeModuleRef m) { return type(*m, Type::F64); }
-TpdeTypeRef TpdeLongDoubleType(TpdeModuleRef m) { return type(*m, Type::LongDouble); }
+TpdeTypeRef TpdeLongDoubleType(TpdeModuleRef m) {
+	m->hasLongDouble = true;
+	return type(*m, Type::LongDouble);
+}
 TpdeTypeRef TpdePointerType(TpdeModuleRef m) { return type(*m, Type::Ptr); }
 TpdeTypeRef TpdeRefType(TpdeModuleRef m) { return type(*m, Type::Ptr, 1); }
 TpdeTypeRef TpdeFunctionType(TpdeModuleRef m, TpdeTypeRef result, TpdeTypeRef *params, unsigned n, int variadic) {
@@ -593,8 +600,16 @@ void TpdeUnit(TpdeModuleRef m, unsigned n) {
 }
 
 const char *TpdeEmit(TpdeModuleRef m, uint8_t **objects, uint64_t *sizes, unsigned n, int records) {
-	if (const char *err = TpdeVerifyModule(m)) {
-		return err;
+	if (m->hasLongDouble) {
+		if (const char *err = TpdeVerifyModule(m)) {
+			return err;
+		}
+	} else {
+		group(*m);
+		if (!m->error.empty()) {
+			m->msg = m->error;
+			return m->msg.c_str();
+		}
 	}
 	if (n != m->names.size()) {
 		m->fail(std::to_string(m->names.size()) + " units, not " + std::to_string(n));

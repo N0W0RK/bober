@@ -2,7 +2,7 @@
 //! cannot do is thrown as a string, by verify and emit if not at once.
 
 import { CompileError } from "../error"
-import { Backend, Binary, Block, Cast, Cmp, FCmp, Operand, Rmw, Type, Unary, Value, codes } from "./backend"
+import { Backend, Binary, Block, Cast, Cmp, FCmp, Operand, Rmw, Type, Unary, Value } from "./backend"
 import * as c from "../../std/c"
 import { TpdeABISizeOfType, TpdeAShr, TpdeAdd, TpdeAddAttributeAtIndex, TpdeAddExternal, TpdeAddFunction, TpdeAddGlobal,
 	TpdeAnd, TpdeAppendBasicBlock, TpdeArrayType, TpdeBSwap, TpdeBitCast, TpdeBuildAlloca, TpdeBuildAtomicLoad,
@@ -60,7 +60,7 @@ export class Tpde implements Backend {
 	sizeOf(t: Type): Value { return TpdeSizeOf(this.m, t) }
 	bytes(t: Type): u64 { return TpdeABISizeOfType(this.m, t) }
 	constOffset(p: Value, bytes: i64): Value { return TpdeConstGEP(this.m, p, bytes) }
-	constCast(op: Cast, v: Value, to: Type): Value { return TpdeConstCast(this.m, casts.get(op)! as u32, v, to) }
+	constCast(op: Cast, v: Value, to: Type): Value { return TpdeConstCast(this.m, castCode(op), v, to) }
 
 	function(name: string, t: Type, local: bool): Value {
 		const f = this.named(name)
@@ -129,16 +129,16 @@ export class Tpde implements Backend {
 	/// fpow as a call of C's pow or powf.
 	binary(op: Binary, a: Value, b: Value): Value {
 		if (op != "fpow") {
-			return TpdeBuildBinOp(this.m, binaries.get(op)! as u32, a, b)
+			return TpdeBuildBinOp(this.m, binCode(op), a, b)
 		}
 		const t = this.typeOf(a)
 		const f = this.fn(t, [t, t])
 		return this.call(f, this.function(if (this.bytes(t) == 4) "powf" else "pow", f, false), [a, b])
 	}
 
-	icmp(pred: Cmp, a: Value, b: Value): Value { return TpdeBuildICmp(this.m, cmps.get(pred)! as u32, a, b) }
-	fcmp(pred: FCmp, a: Value, b: Value): Value { return TpdeBuildFCmp(this.m, fcmps.get(pred)! as u32, a, b) }
-	cast(op: Cast, v: Value, to: Type): Value { return TpdeBuildCast(this.m, casts.get(op)! as u32, v, to) }
+	icmp(pred: Cmp, a: Value, b: Value): Value { return TpdeBuildICmp(this.m, cmpCode(pred), a, b) }
+	fcmp(pred: FCmp, a: Value, b: Value): Value { return TpdeBuildFCmp(this.m, fcmpCode(pred), a, b) }
+	cast(op: Cast, v: Value, to: Type): Value { return TpdeBuildCast(this.m, castCode(op), v, to) }
 
 	/// Compares and selects, as TPDE has no saturating conversion.
 	saturate(signed: bool, v: Value, to: Type): Value {
@@ -191,7 +191,7 @@ export class Tpde implements Backend {
 		TpdeBuildSwitch(this.m, v, cases, targets, targets.length as u32, otherwise)
 	}
 
-	unary(op: Unary, v: Value): Value { return TpdeBuildUnary(this.m, unaries.get(op)! as u32, v) }
+	unary(op: Unary, v: Value): Value { return TpdeBuildUnary(this.m, unaryCode(op), v) }
 
 	copy(dst: Value, src: Value, bytes: i64) {
 		const t = this.fn(this.ptr(), [this.ptr(), this.ptr(), this.int(64)])
@@ -206,7 +206,7 @@ export class Tpde implements Backend {
 
 	atomicLoad(t: Type, p: Value): Value { return TpdeBuildAtomicLoad(this.m, t, p) }
 	atomicStore(v: Value, p: Value) { TpdeBuildAtomicStore(this.m, v, p) }
-	atomicRmw(op: Rmw, p: Value, v: Value): Value { return TpdeBuildAtomicRMW(this.m, rmws.get(op)! as u32, p, v) }
+	atomicRmw(op: Rmw, p: Value, v: Value): Value { return TpdeBuildAtomicRMW(this.m, rmwCode(op), p, v) }
 	cmpxchg(p: Value, cmp: Value, v: Value): Value { return TpdeBuildAtomicCmpXchg(this.m, p, cmp, v) }
 	fence() { TpdeBuildFence(this.m) }
 	trap() { TpdeBuildTrap(this.m) }
@@ -297,89 +297,101 @@ export class Tpde implements Backend {
 }
 
 /// TPDE's codes for the Backend's names.
-const binaries = codes([
-	["add", TpdeAdd],
-	["sub", TpdeSub],
-	["mul", TpdeMul],
-	["udiv", TpdeUDiv],
-	["sdiv", TpdeSDiv],
-	["urem", TpdeURem],
-	["srem", TpdeSRem],
-	["shl", TpdeShl],
-	["lshr", TpdeLShr],
-	["ashr", TpdeAShr],
-	["and", TpdeAnd],
-	["or", TpdeOr],
-	["xor", TpdeXor],
-	["fadd", TpdeFAdd],
-	["fsub", TpdeFSub],
-	["fmul", TpdeFMul],
-	["fdiv", TpdeFDiv],
-	["frem", TpdeFRem]
-])
+function binCode(op: Binary): u32 {
+	return (switch (op) {
+		case "add": TpdeAdd
+		case "sub": TpdeSub
+		case "mul": TpdeMul
+		case "udiv": TpdeUDiv
+		case "sdiv": TpdeSDiv
+		case "urem": TpdeURem
+		case "srem": TpdeSRem
+		case "shl": TpdeShl
+		case "lshr": TpdeLShr
+		case "ashr": TpdeAShr
+		case "and": TpdeAnd
+		case "or": TpdeOr
+		case "xor": TpdeXor
+		case "fadd": TpdeFAdd
+		case "fsub": TpdeFSub
+		case "fmul": TpdeFMul
+		case "fdiv": TpdeFDiv
+		default: TpdeFRem
+	}) as u32
+}
 
-const casts = codes([
-	["trunc", TpdeTrunc],
-	["zext", TpdeZExt],
-	["sext", TpdeSExt],
-	["fptoui", TpdeFPToUI],
-	["fptosi", TpdeFPToSI],
-	["uitofp", TpdeUIToFP],
-	["sitofp", TpdeSIToFP],
-	["fptrunc", TpdeFPTrunc],
-	["fpext", TpdeFPExt],
-	["ptrtoint", TpdePtrToInt],
-	["inttoptr", TpdeIntToPtr],
-	["bitcast", TpdeBitCast]
-])
+function castCode(op: Cast): u32 {
+	return (switch (op) {
+		case "trunc": TpdeTrunc
+		case "zext": TpdeZExt
+		case "sext": TpdeSExt
+		case "fptoui": TpdeFPToUI
+		case "fptosi": TpdeFPToSI
+		case "uitofp": TpdeUIToFP
+		case "sitofp": TpdeSIToFP
+		case "fptrunc": TpdeFPTrunc
+		case "fpext": TpdeFPExt
+		case "ptrtoint": TpdePtrToInt
+		case "inttoptr": TpdeIntToPtr
+		default: TpdeBitCast
+	}) as u32
+}
 
-const cmps = codes([
-	["eq", TpdeIntEQ],
-	["ne", TpdeIntNE],
-	["ugt", TpdeIntUGT],
-	["uge", TpdeIntUGE],
-	["ult", TpdeIntULT],
-	["ule", TpdeIntULE],
-	["sgt", TpdeIntSGT],
-	["sge", TpdeIntSGE],
-	["slt", TpdeIntSLT],
-	["sle", TpdeIntSLE]
-])
+function cmpCode(pred: Cmp): u32 {
+	return (switch (pred) {
+		case "eq": TpdeIntEQ
+		case "ne": TpdeIntNE
+		case "ugt": TpdeIntUGT
+		case "uge": TpdeIntUGE
+		case "ult": TpdeIntULT
+		case "ule": TpdeIntULE
+		case "sgt": TpdeIntSGT
+		case "sge": TpdeIntSGE
+		case "slt": TpdeIntSLT
+		default: TpdeIntSLE
+	}) as u32
+}
 
-const fcmps = codes([
-	["oeq", TpdeRealOEQ],
-	["ogt", TpdeRealOGT],
-	["oge", TpdeRealOGE],
-	["olt", TpdeRealOLT],
-	["ole", TpdeRealOLE],
-	["one", TpdeRealONE],
-	["ord", TpdeRealORD],
-	["ueq", TpdeRealUEQ],
-	["ugt", TpdeRealUGT],
-	["uge", TpdeRealUGE],
-	["ult", TpdeRealULT],
-	["ule", TpdeRealULE],
-	["une", TpdeRealUNE],
-	["uno", TpdeRealUNO]
-])
+function fcmpCode(pred: FCmp): u32 {
+	return (switch (pred) {
+		case "oeq": TpdeRealOEQ
+		case "ogt": TpdeRealOGT
+		case "oge": TpdeRealOGE
+		case "olt": TpdeRealOLT
+		case "ole": TpdeRealOLE
+		case "one": TpdeRealONE
+		case "ord": TpdeRealORD
+		case "ueq": TpdeRealUEQ
+		case "ugt": TpdeRealUGT
+		case "uge": TpdeRealUGE
+		case "ult": TpdeRealULT
+		case "ule": TpdeRealULE
+		case "une": TpdeRealUNE
+		default: TpdeRealUNO
+	}) as u32
+}
 
-const unaries = codes([
-	["fneg", TpdeFNeg],
-	["fabs", TpdeFAbs],
-	["bswap", TpdeBSwap],
-	["ctlz", TpdeCtlz],
-	["cttz", TpdeCttz],
-	["ctpop", TpdeCtpop]
-])
+function unaryCode(op: Unary): u32 {
+	return (switch (op) {
+		case "fneg": TpdeFNeg
+		case "fabs": TpdeFAbs
+		case "bswap": TpdeBSwap
+		case "ctlz": TpdeCtlz
+		case "cttz": TpdeCttz
+		default: TpdeCtpop
+	}) as u32
+}
 
-const rmws = codes([
-	["xchg", TpdeAtomicXchg],
-	["add", TpdeAtomicAdd],
-	["sub", TpdeAtomicSub],
-	["and", TpdeAtomicAnd],
-	["or", TpdeAtomicOr],
-	["xor", TpdeAtomicXor]
-])
+function rmwCode(op: Rmw): u32 {
+	return (switch (op) {
+		case "xchg": TpdeAtomicXchg
+		case "add": TpdeAtomicAdd
+		case "sub": TpdeAtomicSub
+		case "and": TpdeAtomicAnd
+		case "or": TpdeAtomicOr
+		default: TpdeAtomicXor
+	}) as u32
+}
 
 /// Throws the message at p, unless p is null.
 function checked(p: c.ptr) {

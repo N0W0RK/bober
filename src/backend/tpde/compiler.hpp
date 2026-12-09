@@ -290,7 +290,12 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 	std::unordered_map<std::string, tpde::SecRef> sections;
 	/// The calls of the function being compiled that refs live across: where each returns to, and the offsets from
 	/// the frame pointer where those refs are.
-	std::vector<std::pair<tpde::Label, std::vector<i32>>> sites;
+	struct Site {
+		tpde::Label ret;
+		u32 start, count;
+	};
+	std::vector<Site> sites;
+	std::vector<i32> siteOffs;
 	/// Where the last call made returns to, which the code restoring the stack pointer after it may follow.
 	u32 returned = 0;
 	/// By index in TPDE's layout, each block's immediate dominator, and the blocks dominating the last call's, marked
@@ -539,10 +544,15 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		const auto &layout = this->analyzer.block_layout;
 		auto &vals = m().vals;
 		slots.assign(this->adaptor->sym().nlocal, ~0u), aliveAt.assign(slots.size(), ~0u), alive.clear();
+		bool anyAlloca = false;
 		for (auto [v, def] : this->adaptor->refs) {
 			if (vals[v].op == Op::Alloca) {
 				slots[vals[v].local] = 0;
+				anyAlloca = true;
 			}
+		}
+		if (!anyAlloca) {
+			return;
 		}
 		// The slot an address is into, or 0.
 		auto into = [&](u32 p) {
@@ -621,7 +631,7 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		// One without an assignment was freed, and gets none again; one past its last use but not yet freed is still
 		// reported, as its block may loop back to a use.
 		std::erase_if(open, [&](auto &r) { return !this->val_assignment(this->val_idx(r.first)); });
-		std::vector<i32> at;
+		u32 start = u32(siteOffs.size());
 		for (auto [v, def] : open) {
 			tpde::ValueAssignment *va = this->val_assignment(this->val_idx(v));
 			if (v == call || marks[u32(this->analyzer.block_idx(def))] != mark) {
@@ -634,7 +644,7 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 				}
 				for (const Part &p : m().parts(m().types[m().vals[v].imm])) {
 					if (p.ref && va->stack_variable) {
-						at.push_back(va->frame_off + p.off);
+						siteOffs.push_back(va->frame_off + p.off);
 					}
 				}
 				continue;
@@ -647,13 +657,14 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 				if (!ap.stack_valid()) {
 					m().fail("a ref in a register across a call");
 				}
-				at.push_back(ap.frame_off());
+				siteOffs.push_back(ap.frame_off());
 			}
 		}
-		if (!at.empty()) {
+		u32 count = u32(siteOffs.size()) - start;
+		if (count > 0) {
 			tpde::Label ret = this->text_writer.label_create();
 			this->text_writer.label_place(ret, returned);
-			sites.emplace_back(ret, std::move(at));
+			sites.push_back({ret, start, count});
 		}
 	}
 
@@ -666,11 +677,13 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 			return;
 		}
 		std::vector<u32> d{0, 0, u32(sites.size())};
-		for (auto &[ret, at] : sites) {
-			d.push_back(this->text_writer.label_offset(ret) - start), d.push_back(u32(at.size()));
-			d.insert(d.end(), at.begin(), at.end());
+		d.reserve(3 + 2 * sites.size() + siteOffs.size());
+		for (const Site &s : sites) {
+			d.push_back(this->text_writer.label_offset(s.ret) - start), d.push_back(s.count);
+			d.insert(d.end(), siteOffs.begin() + s.start, siteOffs.begin() + s.start + s.count);
 		}
 		sites.clear();
+		siteOffs.clear();
 		u32 off, at;
 		u8 word[8] = {};
 		auto sec = section(".llvm_stackmaps", tpde::SectionKind::LSDA); // TPDE's kind of constants with relocations
