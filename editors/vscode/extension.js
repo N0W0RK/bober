@@ -1,10 +1,12 @@
 // Starts bober lsp in the workspace's root, where its paths are relative to: the bober the bober.path setting names,
 // relative to the root, else the workspace's build/bober if there is one, as in the bober repo (rebuild it with
 // build/bober run -release src/bober.bob help after editing the compiler), else the bober on the PATH. Reload the window
-// after changing either.
+// after changing either. Debugs a program by that bober too: bober dbg -launch builds it and says how lldb-dap launches
+// it, which bober dbg -dap serves.
+const { execFile } = require("child_process")
 const { existsSync } = require("fs")
 const { delimiter, join, resolve } = require("path")
-const { window, workspace } = require("vscode")
+const { DebugAdapterExecutable, debug, window, workspace } = require("vscode")
 const { LanguageClient } = require("vscode-languageclient/node")
 
 let client
@@ -23,6 +25,27 @@ exports.activate = () => {
 		window.showErrorMessage(`bober: no language server, as there is no ${tried}`)
 		return
 	}
+	debug.registerDebugAdapterDescriptorFactory("bober", {
+		createDebugAdapterDescriptor: () => new DebugAdapterExecutable(bober, ["dbg", "-dap"], { cwd: root }),
+	})
+	debug.registerDebugConfigurationProvider("bober", {
+		resolveDebugConfigurationWithSubstitutedVariables: (_, config) => new Promise(done => {
+			const program = config.program ?? window.activeTextEditor?.document.fileName
+			if (!program) {
+				window.showErrorMessage("bober dbg: no program, as no file is open")
+				return done(undefined)
+			}
+			const args = ["dbg", "-launch", program, "--", ...(config.args ?? [])]
+			execFile(bober, args, { cwd: config.cwd ?? root }, (e, out, err) => {
+				if (e) {
+					window.showErrorMessage(`bober dbg: ${(out + err).trim() || e.message}`)
+					done(undefined)
+				} else {
+					done({ name: "bober", ...config, type: "bober", request: "launch", ...JSON.parse(out) })
+				}
+			})
+		}),
+	})
 	const server = { command: bober, args: ["lsp"], options: { cwd: root } }
 	client = new LanguageClient("bober", "bober", server, { documentSelector: [{ language: "bober" }] })
 	client.start()

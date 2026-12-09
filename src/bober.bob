@@ -45,7 +45,7 @@ import { check, checking, deflation, loads, lowered as always, normal } from "./
 import { CompileError, Unkept } from "./error"
 import { formatFile } from "./format"
 import { located } from "./graph"
-import { bober_lldb, bober_lldb_server } from "./backend/llvm/lld.h"
+import { bober_lldb, bober_lldb_dap, bober_lldb_server } from "./backend/llvm/lld.h"
 import { LLVM, options, shutdown, triple } from "./backend/llvm"
 import { Tpde } from "./backend/tpde"
 import { Bound, Lift, bound, bundle, bundleName, compilerId, compilerIdOf, hashed, hashing, launched } from "./lift"
@@ -89,7 +89,9 @@ class Flags @optarg.Cc {
 }
 
 type Command = Run | Install | Test | Check | Format | Init | Help | Version | Update | Report | Skill | Build | Bundle
-	| Lower | CompileUnit | Reconcile | Doc | Lsp | Lldb | Gdbserver
+	| Lower | CompileUnit | Reconcile | Doc | Lsp | Lldb | Gdbserver | Dbg
+/// The commands that build a program.
+type Builds = Run | Test | Build | Dbg
 
 /// The options of the commands that read C headers.
 class Headers @optarg.Cc {
@@ -219,11 +221,21 @@ class Lsp @optarg.Cc @optarg.Verbose { headers: ...Headers }
 class Lldb @optarg.Cc { args: string[] @optarg.Rest = [] }
 /// serve lldb, as lldb-server gdbserver does, which lldb runs on Linux
 class Gdbserver @optarg.Cc @optarg.Verbose { args: string[] @optarg.Rest = [] }
+/// build a program as run does and debug it in lldb, which runs it with the arguments after its file
+class Dbg @optarg.Cc {
+	compile: ...Compile
+	/// print lldb-dap's launch arguments of the program as JSON instead, as VS Code's bober debugger asks
+	launch: bool @optarg.Verbose = false
+	/// serve lldb-dap's Debug Adapter Protocol on stdin and stdout, as VS Code's bober debugger runs it
+	dap: bool @optarg.Verbose = false
+	/// run this lldb command, then quit, as lldb -b -o does, for scripts
+	o: string[] @optarg.Verbose = []
+	args: string[] @optarg.Rest = []
+}
 
 /// The help of command c, else of all, all of it if verbose.
 function usage(c: Command | null, verbose: bool): string {
-	const compiles = c instanceof Run || c instanceof Test || c instanceof Build
-	const tune = if (verbose && compiles) "tune:\n" + replace(optarg.help[Tune](), "  --", "  ") else ""
+	const tune = if (verbose && c instanceof Builds) "tune:\n" + replace(optarg.help[Tune](), "  --", "  ") else ""
 	for (const M of Command.members) {
 		if (c instanceof M) {
 			return [M.doc, optarg.help[M](verbose), tune].filter(l => l != "").join("\n")
@@ -290,7 +302,7 @@ function main(): u8 {
 		print(usage(null, false))
 		return 2
 	}
-	const ignores = if (c instanceof Run || c instanceof Test || c instanceof Build) ignored(c) else null
+	const ignores = if (c instanceof Builds) ignored(c) else null
 	if (ignores != null) {
 		print(ignores)
 		return 2
@@ -312,7 +324,7 @@ function main(): u8 {
 		chdir(here ?? ".")
 		exec([process.executable(), ...argv])
 	}
-	if (c instanceof Run || c instanceof Test || c instanceof Build) {
+	if (c instanceof Builds) {
 		bober_reserve(512 << 20) // a build of little, as of one module edited, ends before it would collect
 		c.compile.headers.I = c.compile.headers.I.map(given)
 		try {
@@ -325,7 +337,7 @@ function main(): u8 {
 	}
 	notice()
 	try {
-		const mllvm = if (c instanceof Run || c instanceof Test || c instanceof Build) c.compile.mllvm else []
+		const mllvm = if (c instanceof Builds) c.compile.mllvm else []
 		options(mllvm)
 		reconciles = true
 		if (here != null
@@ -333,7 +345,8 @@ function main(): u8 {
 				|| c instanceof Install
 				|| c instanceof Test
 				|| c instanceof Build
-				|| c instanceof Check)) {
+				|| c instanceof Check
+				|| c instanceof Dbg)) {
 			load(".") // home's, as the bober it needs
 		}
 		const status = command(c)
@@ -446,11 +459,34 @@ function command(c: Command): i32 {
 			serve(c.headers.I.map(given))
 			return 0
 		case Lldb:
-			if (!mac) {
-				setenv("LLDB_DEBUGSERVER_PATH", process.executable(), 0) // lldb runs it as bober gdbserver
-			}
+			debugs()
 			chdir(here ?? ".")
 			return bober_lldb(c.args.length + 1, ["lldb", ...c.args])
+		case Dbg:
+			debugs()
+			if (c.dap) {
+				return bober_lldb_dap(1, ["lldb-dap"])
+			}
+			if (c.args.length > 0) {
+				c.compile.Og = true // the level a program is debugged at
+				// The image itself, not a pin, which the launcher removes, as lldb reads it by its path.
+				const argv = [...build(given(c.args[0]), false, c.compile, false), ...c.args.slice(1, c.args.length)]
+				const home = fromCString(getcwd(0, 0)) // as run's
+				unsetenv("BOBER_BUILD")
+				chdir(here ?? ".")
+				if (c.launch) {
+					const env = [`BOBER_HOME=${home}`]
+					print(encode({ program: argv[0], args: argv.slice(1, argv.length), cwd: rooted("."), env: env }))
+					return 0
+				}
+				setenv("BOBER_HOME", home, 1)
+				const lldb = if (c.o.length > 0) ["lldb", "-b"] else ["lldb"]
+				for (const o of c.o) {
+					lldb.push(...["-o", o])
+				}
+				lldb.push(...["--", ...argv])
+				return bober_lldb(lldb.length, lldb)
+			}
 		case Gdbserver:
 			chdir(here ?? ".")
 			return bober_lldb_server(c.args.length + 2, ["lldb-server", "gdbserver", ...c.args])
@@ -1034,7 +1070,9 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 		const [at, version] = made
 		const command = if (f.release) [rooted(executable(p, ms, files, at, main, tests))]
 			else [...(if (mac) [] else [rooted(`${sysroot}/usr/lib/libc.so`)]),
-				rooted(if (packaged()) join(root, "lib/launch.c.exe") else launcher(shared)), rooted(at),
+				// at -Og on macOS its own, as the packaged one, hardened, lets no debugger attach
+				rooted(if (!packaged()) launcher(shared) else if (f.Og && mac) launcher(dir)
+					else join(root, "lib/launch.c.exe")), rooted(at),
 				`${entry(p, p.module(normal(main)), tests)}@${version}`]
 		built = if (tests) inputs(p, p.module(normal(main))) else []
 		hashes = if (tests) hashed[mains.indexOf(main)] else []
@@ -1445,12 +1483,16 @@ function targetSource(toJs: bool): (path: string) => string | null {
 
 /// An option given to c that its build would ignore, which is an error rather than ignored, as "-wasm ignores -O2";
 /// else null. -O1 is given where it is not its default, as CI sets it.
-export function ignored(c: Run | Test | Build): string | null {
+export function ignored(c: Builds): string | null {
 	const f = c.compile
 	const build = c instanceof Build
 	const ir = c instanceof Build && c.emitLLVM
 	const levels: [string, bool][] = [["-O1", f.O1 != new Compile().O1], ["-O2", f.O2], ["-Og", f.Og]]
 	const mllvm: [string, bool] = ["-mllvm", f.mllvm.length > 0]
+	if (c instanceof Dbg) {
+		return first("dbg",
+			[...levels, ["-wasm", f.wasm], ["-js", f.js], ["-release", f.release], ["-baseline", f.baseline]])
+	}
 	if (c instanceof Build && c.args.length == 0) {
 		return first("build of the package",
 			[["-o", c.o != ""], ["-emit-llvm", ir], ["-wasm", f.wasm], ["-js", f.js], ["-release", f.release],
@@ -2596,18 +2638,21 @@ function network(out: string): string[] {
 	})
 }
 
-/// The launcher of images, src/launch.c of bober's root, compiled by bobcc into out/launch.c.exe where older than its
-/// source.
+/// The launcher of images, src/launch.c of bober's root, compiled by bobcc into out/launch/launch.c.o, not out/ as
+/// programs link lib/*.o, and linked into out/launch.c.exe, each where older than its source; a packaged bober, which
+/// has no src/, links the object of its lib/.
 function launcher(out: string): string {
 	const exe = `${out}/launch.c.exe`
-	const src = join(root, "src/launch.c")
-	if (!newer(exe, [src])) {
+	const o = `${if (packaged()) join(root, "lib") else out}/launch/launch.c.o`
+	if (!packaged() && !newer(o, [join(root, "src/launch.c")])) {
+		mkdirAll(parent(o))
+		object(sysroot, join(root, "src/launch.c"), o, [])
+	}
+	if (!newer(exe, [o])) {
 		const tmp = `${exe}.${getpid()}` // its own, as another bober may be at it too
-		object(sysroot, src, `${tmp}.o`, [])
-		if (link(sysroot, [`${tmp}.o`], tmp, "pie") != 0) {
+		if (link(sysroot, [o], tmp, "pie") != 0) {
 			throw new CompileError(`cannot link ${exe}`)
 		}
-		remove(`${tmp}.o`) // which a package's programs would link, as the rest of lib/
 		rename(tmp, exe)
 	}
 	return exe
@@ -2806,6 +2851,13 @@ function name(main: string): string {
 function save(path: string, s: string) {
 	if (!writeFile(path, s)) {
 		throw new CompileError(`cannot write ${path}`)
+	}
+}
+
+/// Has lldb run bober as its server, as bober gdbserver, but on macOS, where it runs Apple's.
+function debugs() {
+	if (!mac) {
+		setenv("LLDB_DEBUGSERVER_PATH", process.executable(), 0)
 	}
 }
 

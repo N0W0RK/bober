@@ -2,16 +2,28 @@
 	"name": "bober",
 	"publisher": "bober",
 	"version": "0.0.1",
-	"description": "bober's language server, bober lsp, run in the workspace's root",
+	"description": "bober's language server, bober lsp, run in the workspace's root, and its debugger, bober dbg",
 	"repository": "none",
 	"license": "UNLICENSED",
 	"engines": { "vscode": "^1.82.0" },
 	"main": "extension.js",
-	"activationEvents": [],
+	"activationEvents": ["onDebugResolve:bober"],
 	"contributes": {
 		"languages": [{ "id": "bober", "extensions": [".bob"], "configuration": "./language.json", "icon": { "light": "./icon.svg", "dark": "./icon.svg" } }],
 		"grammars": [{ "language": "bober", "scopeName": "source.bober", "path": "./bober.tmLanguage.json" }],
 		"configurationDefaults": { "[bober]": { "editor.semanticHighlighting.enabled": true } },
+		"breakpoints": [{ "language": "bober" }],
+		"debuggers": [{
+			"type": "bober",
+			"label": "Bober",
+			"languages": ["bober"],
+			"configurationAttributes": { "launch": { "properties": {
+				"program": { "type": "string", "default": "${file}", "description": "The file whose program to debug, built as bober dbg builds it; if not given, the one open." },
+				"args": { "type": "array", "items": { "type": "string" }, "default": [], "description": "The program's arguments." },
+				"cwd": { "type": "string", "default": "${workspaceFolder}", "description": "Where bober builds and the program runs." }
+			} } },
+			"initialConfigurations": [{ "type": "bober", "request": "launch", "name": "Debug the file", "program": "${file}" }]
+		}],
 		"configuration": { "title": "Bober", "properties": { "bober.path": { "type": "string", "default": "", "scope": "resource", "description": "The bober that serves the language, relative to the workspace's root; if empty, its build/bober if there is one, else the bober on the PATH." } } }
 	},
 	"dependencies": { "vscode-languageclient": "^9.0.1" }
