@@ -1,5 +1,6 @@
 //! Hashing keys: the Hasher a HashMap takes, Auto, the one a key type gets unless given another, and Identity.
 
+import { rapidhash } from "../builtin/hash"
 import { Integral } from "./types"
 
 /// Hashes and compares keys of K: a type with two statics, which nothing instantiates.
@@ -68,7 +69,7 @@ export class Identity[K] {
 /// array, tuple or class by its identity, and any other as 0, as an object or interface may be held as a union.
 function part[T](x: T): u64 {
 	switch (T.kind) {
-		case "string": return fnv(x)
+		case "string": return hash(x)
 		case "int": return x as u64
 		case "bool": return if (x) 1 else 0
 		case "array", "tuple", "class": return idOf(x)
@@ -82,6 +83,10 @@ function part[T](x: T): u64 {
 		default: return 0
 	}
 }
+
+/// The hash of the bytes of s, seeded with seed: rapidhash V1, fast, not for keys an adversary picks to collide in
+/// a map unless seed is secret.
+export function hash(s: string, seed: u64 = 0): u64 { return rapidhash(s, seed) }
 
 /// FNV-1a of the bytes of s.
 export function fnv(s: string): u64 {

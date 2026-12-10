@@ -30,7 +30,7 @@
 import { merge, partitionPoint, unique } from "../std/algo"
 import { digit, isAlphabetic, minus, o, x } from "../std/ascii"
 import { HashMap } from "../std/collections/hashmap"
-import { combine, fnv } from "../std/hash"
+import { combine, hash } from "../std/hash"
 import { maxOf } from "../std/limits"
 import { max, min } from "../std/math"
 
@@ -1258,7 +1258,7 @@ function internField(f: Field): Field {
 /// generic and args, as its members are filled in after.
 class Structure {
 	static hash(t: Type): u64 {
-		let h = combine(combine(combine(fnv(t.text), t.n), t.generic?.id ?? -1), t.alias?.id ?? -1)
+		let h = combine(combine(combine(hash(t.text), t.n), t.generic?.id ?? -1), t.alias?.id ?? -1)
 		for (const p of t.params) {
 			h = combine(h, p.id)
 		}

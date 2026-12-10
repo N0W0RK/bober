@@ -25,7 +25,7 @@ import { HashMap } from "../std/collections/hashmap"
 import { max, min } from "../std/math"
 import { Set } from "../std/collections/set"
 import { isDigit, isLower } from "../std/ascii"
-import { combine, fnv } from "../std/hash"
+import { combine, fnv, hash } from "../std/hash"
 import { File, stderr, stdin, stdout } from "../std/io"
 import { ParseError } from "../std/types"
 import { arch, cross, host, os } from "./target"
@@ -925,15 +925,15 @@ function failure(e: CompileError | IoError): [i32, string] { return [1, quoted(`
 /// changed at since or after, as read before; read once for each path and stamp (seen).
 function hashOf(path: string, stamp: string, since: i64 = 0): string {
 	try {
-		const hash = seen.get(`${path} ${stamp}`) ?? `${fnv(readFile(path))}`
+		const h = seen.get(`${path} ${stamp}`) ?? `${hash(readFile(path))}`
 		const s = stat(path)
 		if (since > 0 && s.modified >= since) {
 			return "changed"
 		}
 		if (`${s.modified} ${s.size}` == stamp) { // not changed while read
-			seen.set(`${path} ${stamp}`, hash)
+			seen.set(`${path} ${stamp}`, h)
 		}
-		return hash
+		return h
 	} catch (e: IoError) {
 		return ""
 	}
@@ -1208,7 +1208,7 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 			const x = p.modules[m]
 			const spec = symbolPath(p, m)
 			const v = unitVersion(p, m, x.bc, tuned)
-			const bc = `${x.path}^bc@${fnv(madeOf(p, m, x.bc))}`
+			const bc = `${x.path}^bc@${hash(madeOf(p, m, x.bc))}`
 			const alone = has(bc)
 			const e = recorded(l, x.path, p.world)
 			if (p.need != null && !endsWith(e[0], marker(p.marks[1]))) {
@@ -1455,7 +1455,7 @@ function decided(p: Program, h: u64): string { return marker(combine(h, p.world)
 /// The name of the world's marks unit, which defines the mark of builtin/'s signatures and the marks of what mono
 /// decides (Program.marks, derived).
 function marksUnit(p: Program): string {
-	return `bober.marks.${p.world}@${fnv(marker(p.marks[1]) + p.derived.join(""))}`
+	return `bober.marks.${p.world}@${hash(marker(p.marks[1]) + p.derived.join(""))}`
 }
 
 /// What module m's unit and its bytecode alone are made of, of bytecode bc: its header, and its Bound's src by its hash.
@@ -1466,7 +1466,7 @@ function madeOf(p: Program, m: i32, bc: string): string {
 /// The version of module m's unit of bytecode bc, compiled as rest says: of its source, and the hash of what it is
 /// made of (madeOf) and rest.
 function unitVersion(p: Program, m: i32, bc: string, rest: string): string {
-	return `@${p.modules[m].source}.${fnv(madeOf(p, m, bc) + rest)}`
+	return `@${p.modules[m].source}.${hash(madeOf(p, m, bc) + rest)}`
 }
 
 /// Of p's modules, as monomorphized, the marks of their decls, each once, which their units define, and the mark of the
@@ -1490,7 +1490,7 @@ function marksOf(p: Program): [u64[][], u64] {
 		sort(ds) // as each program's decls are in an order of their own
 	}
 	sort(sigs)
-	return [defs.map(ds => unique(ds)), fnv(sigs.join(" "))]
+	return [defs.map(ds => unique(ds)), hash(sigs.join(" "))]
 }
 
 /// Compiles the program of main into file, by default build/<name>.wasm, or .mjs if f.js, with tests
@@ -1594,13 +1594,13 @@ function world(main: string): string[] {
 function ofWorld(mains: string[], includes: string[], partial = false): Program {
 	const w = world(mains[0])
 	try {
-		const world = fnv(if (w.length > 1) nearest(w[0])! else w[0])
+		const world = hash(if (w.length > 1) nearest(w[0])! else w[0])
 		const p = lowered(w, includes, if (partial && w.length > 1) partly(w, mains, world) else _ => null, within)
 		p.world = world
 		return p
 	} catch (e: CompileError) {
 		const p = lowered(mains, includes)
-		p.world = fnv(mains[0])
+		p.world = hash(mains[0])
 		return p
 	}
 }
@@ -1988,7 +1988,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 		const path = p.modules[m].path
 		const bc = if (p.modules[m].bc != "") p.modules[m].bc else write(p, m, compiler)
 		p.modules[m].bc = if (fine) "" else bc
-		names.push(`${path}^bc@${fnv(madeOf(p, m, bc))}`)
+		names.push(`${path}^bc@${hash(madeOf(p, m, bc))}`)
 		versions.push(unitVersion(p, m, bc, learned) + marker(lang))
 		if ((fine || !ms.includes(m)) && lacks(names[m])) {
 			l.add(cached(new Object(names[m], machine.arch), l.sink, bc, bound.get(path)?.bytes(path) ?? "", ""))
@@ -2067,7 +2067,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 	// glue and LLVM's unit unlinked, being of what it was.
 	for (const [m, r] of records) {
 		const [path, spec] = [p.modules[m].path, symbolPath(p, m)]
-		const f = `${spec}^M@${fnv(r)}`
+		const f = `${spec}^M@${hash(r)}`
 		const stale = !ms.includes(m) && recorded(l, path, p.world)[0] != versions[m]
 		if (lacks(f, if (stale) [key(f), `${spec}^G`] else [key(f)])) {
 			l.add(cached(new Object(f, machine.arch), l.sink, "", "", r))
@@ -2218,7 +2218,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 	compiles[0] += ms.length - anew
 	compiles[1] += anew
 	sortBy(parts, (a, b) => a < b) // as a set, p's modules being in the order they were lowered in, another build's other
-	done = [p, left, fnv(parts.join(" "))]
+	done = [p, left, hash(parts.join(" "))]
 	return [own, done![2]]
 }
 
@@ -2463,7 +2463,7 @@ function apart(p: Program, m: i32, o: Options, f: Compile, l: Linker | null, sin
 	const llvm = by != "O1"
 	const b: LLVM | Tpde = if (llvm) new LLVM(p.modules[m].path, if (by == "Og") 0 else 2)
 		else new Tpde(p.modules[m].path)
-	const version = fnv(`${compilerId()}${encode(f.tuned)}${names[0]}`) // names[0] of builtin/'s signatures
+	const version = hash(`${compilerId()}${encode(f.tuned)}${names[0]}`) // names[0] of builtin/'s signatures
 	const spec = symbolPath(p, m)
 	// of each key, the unit's name, the marks it names and whether it is made
 	const named = new HashMap[string, [string, u64[], bool]]()
@@ -2625,15 +2625,17 @@ function content(p: Program, m: i32, ds: i32[], bodies: Bodies): u64 {
 /// it defines those of its roots, of which its tests and main are, its inits and the modules they initialize first.
 function glueOf(p: Program, m: i32, names: string[], bodies: Bodies): u64 {
 	const x = p.modules[m]
-	let h = combine(content(p, m, x.inits, bodies), fnv(names.join(" ")))
+	let h = combine(content(p, m, x.inits, bodies), hash(names.join(" ")))
 	for (const d of [...x.roots, ...x.decls]) {
 		h = combine(combine(h, p.decls[d].hash), p.decls[d].pos)
 	}
 	for (const d of x.deps) {
-		h = combine(h, fnv(p.modules[d].path))
+		h = combine(h, hash(p.modules[d].path))
 	}
-	for (const y of p.modules.filter(y => builtin(y.path))) {
-		h = combine(h, fnv(y.path))
+	const bs = p.modules.filter(y => builtin(y.path)).map(y => y.path)
+	sort(bs) // in no order of reading them, which a build continued reads in another
+	for (const b of bs) {
+		h = combine(h, hash(b))
 	}
 	return h
 }
@@ -2694,7 +2696,7 @@ function reads(p: Program, ds: i32[], bodies: Bodies): u64[] {
 const noMarks: u64[] = []
 
 /// The mark of module m of p that its glue defines and its units apart name (apart).
-function anchor(p: Program, m: i32): u64 { return fnv(`${symbolPath(p, m)}^G`) }
+function anchor(p: Program, m: i32): u64 { return hash(`${symbolPath(p, m)}^G`) }
 
 /// x, holding a module's bytecode as lowered bc in section bober_bc, its Bound, if any, in bober_bind, its record
 /// (record), if any, in bober_record, and the object file made of it, if any, in bober_obj; their bytes put in sink.
@@ -2929,7 +2931,7 @@ function cmake(h: string) {
 				last.set(l.slice(0, i), l.slice(i + 1, l.length))
 			}
 		}
-		// Per file, its path, its time and size, and its hash.
+		// Per file, its path, its time and size, and its hash, fnv, as the stamps CI keys its caches by hold it.
 		const hashed = files.map(f => {
 			const s = stat(f)
 			const k = `${s.modified} ${s.size}`
@@ -3036,12 +3038,12 @@ function glued(p: Program, m: i32, includes: string[]): string | null {
 	if (c == "") {
 		return null
 	}
-	const f = `${dir}/${base(header)}.${fnv(path)}`
-	const text = `// ${compilerId()} ${fnv(bound.get(path)?.bytes(path) ?? "")} ${includes.join(" ")}\n${c}`
-	const o = `${f}.${fnv(text)}.o`
+	const f = `${dir}/${base(header)}.${hash(path)}`
+	const text = `// ${compilerId()} ${hash(bound.get(path)?.bytes(path) ?? "")} ${includes.join(" ")}\n${c}`
+	const o = `${f}.${hash(text)}.o`
 	if (!exists(o)) {
 		const tmp = `${o}.${getpid()}` // its own, as another bober may be at it too
-		const source = `${f}.${fnv(c)}.c` // by its text, as it names the object's FILE symbol
+		const source = `${f}.${hash(c)}.c` // by its text, as it names the object's FILE symbol
 		save(tmp, c)
 		rename(tmp, source)
 		object(sysroot, source, o, [".", ...includes])

@@ -268,9 +268,9 @@ class Mul {
 }
 
 test "union members that fail read 16 times the input for each member at most" {
-	// Add is tried first and fails only at the tag, after its l: each level would read the one below twice.
-	const ops = (n: i32) => repeat(`{"l":`, n) + "null" + repeat(`,"kind":"mul"}`, n)
-	assert (decode[Add | Mul | null](ops(3)) as Mul).l instanceof Mul
+	// Mul is tried first and fails only at the tag, after its l: each level would read the one below twice.
+	const ops = (n: i32) => repeat(`{"l":`, n) + "null" + repeat(`,"kind":"add"}`, n)
+	assert (decode[Add | Mul | null](ops(3)) as Add).l instanceof Add
 	assert decode[Add | Mul | null](ops(20)) throws new ParseError("range", 0)
 	// Over 2^31 bytes in all, as 16 times 64 MiB for each of 2 members, the budget does not wrap.
 	assert decode[(i32 | f64)[]]("[1.5]" + repeat(" ", 1 << 26))[0] == 1.5

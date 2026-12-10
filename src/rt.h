@@ -137,6 +137,9 @@ void bober_wake_signaled(uint64_t f);
 /// then, as nothing else takes turns from it.
 void bober_yield(int8_t nice);
 
+/// Rapidhash V1 (github.com/Nicoshev/rapidhash) of the n bytes at p, seeded with seed: std/hash.bob's hash.
+uint64_t bober_hash(const void *p, uint64_t n, uint64_t seed);
+
 // What differs between runs is fixed in tests, so that a test's result depends on its code alone and can be cached.
 
 /// The time in ns since the epoch, in tests a fixed one plus bober_mono's logical time.

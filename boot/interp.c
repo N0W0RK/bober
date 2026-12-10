@@ -1471,6 +1471,13 @@ static Val bi_fromBytes(Val self, Val *a, int n, Node *site) {
   return S(s);
 }
 
+/// builtin/hash's rapidhash, FNV-1a of the seed and bytes in its stead, as boot needs hashes only the same each run.
+static Val bi_rapidhash(Val self, Val *a, int n, Node *site) {
+  uint64_t h = 14695981039346656037ull ^ a[1].i;
+  for (int i = 0; i < a[0].s->len; i++) h = (h ^ (uint8_t)a[0].s->p[i]) * 1099511628211ull;
+  return I(K_U64, h);
+}
+
 /// The run time's C memory, arguments and entropy, none, as boot links one image, once, which rt.c gives and boot does
 /// not link.
 void *bober_malloc(uint64_t n) { return malloc(n ? n : 1); }
@@ -1666,6 +1673,7 @@ static void init(void) {
   builtin(prelude, "now", bi_now);
   builtin(prelude, "idOf", bi_idOf);
   builtin(prelude, "chr", bi_chr);
+  builtin(prelude, "rapidhash", bi_rapidhash);
   Mod *str = alloc(sizeof(Mod));  // String, as a namespace of its static fromBytes
   builtin(str, "fromBytes", bi_fromBytes);
   global(prelude, intern("String", 6), 0, (Val){K_MOD, .m = str});
@@ -1722,7 +1730,7 @@ static Mod *load(const char *path, Node *site) {
   if (!strcmp(real, rooted("/std/crypto/hash.bob"))) return hash;  // whose C boot does not bind
   // What std takes of these is the prelude's.
   if (!strcmp(real, rooted("/builtin/string.bob")) || !strcmp(real, rooted("/builtin/c.bob"))
-    || !strcmp(real, rooted("/builtin/io.bob"))) return prelude;
+    || !strcmp(real, rooted("/builtin/io.bob")) || !strcmp(real, rooted("/builtin/hash.bob"))) return prelude;
   Mod **tail = &mods;
   for (; *tail; tail = &(*tail)->next) if (!strcmp((*tail)->path, real)) return *tail;
   Mod *m = *tail = alloc(sizeof(Mod));

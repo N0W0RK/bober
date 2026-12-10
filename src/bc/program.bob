@@ -28,7 +28,7 @@ import { lowerBound, sort, sortBy } from "../../std/algo"
 import { space } from "../../std/ascii"
 import { HashMap } from "../../std/collections/hashmap"
 import { ParseError } from "../../std/types"
-import { combine, fnv } from "../../std/hash"
+import { combine, hash } from "../../std/hash"
 import { CompileError } from "../error"
 import { builtin } from "../root"
 import * as decl from "./decl"
@@ -278,13 +278,13 @@ export class Program {
 		}
 	}
 
-	/// The fnv of strings[id], made once.
+	/// The hash of strings[id], made once.
 	strHash(id: i32): u64 {
 		while (this.strHashes.length <= id) {
 			this.strHashes.push(0)
 		}
 		if (this.strHashes[id] == 0) {
-			this.strHashes[id] = fnv(this.strings[id])
+			this.strHashes[id] = hash(this.strings[id])
 		}
 		return this.strHashes[id]
 	}
@@ -338,7 +338,7 @@ export class Program {
 		}
 		let h = seed
 		for (const x of 0 ... pairs.length / 2 - 1) {
-			h = combine(combine(h, fnv(this.strings[pairs[2 * x]])), pairs[2 * x + 1])
+			h = combine(combine(h, hash(this.strings[pairs[2 * x]])), pairs[2 * x + 1])
 		}
 		const own = pairs.slice(0, pairs.length)
 		this.names.push(own)
@@ -366,7 +366,7 @@ export class Program {
 		switch (k) {
 			case ConstBool: h = combine(h, val as u64)
 			case ConstInt, ConstFloat: h = combine(h, this.ints[val] as u64)
-			case ConstStr, ConstBlob: h = combine(h, fnv(this.strings[val]))
+			case ConstStr, ConstBlob: h = combine(h, hash(this.strings[val]))
 			case ConstComposite:
 				h = combine(h, items.length as u64)
 				for (const x of items) {
@@ -620,9 +620,9 @@ export class Program {
 			case kind.Sig: combine(h, this.nameHashes[b])
 			case kind.Param: combine(combine(h, this.decls[a].hash), b)
 			case kind.Literal: combine(combine(h, a),
-				if (a == kind.String) fnv(this.strings[b]) else if (kind.isInt(a)) this.ints[b] as u64 else b as u64)
-			case kind.Of: combine(combine(h, a), fnv(this.strings[b]))
-			case kind.Member: combine(h, fnv(this.strings[b]))
+				if (a == kind.String) hash(this.strings[b]) else if (kind.isInt(a)) this.ints[b] as u64 else b as u64)
+			case kind.Of: combine(combine(h, a), hash(this.strings[b]))
+			case kind.Member: combine(h, hash(this.strings[b]))
 			default: h
 		}
 	}
@@ -682,7 +682,7 @@ export class Program {
 		const before = this.scopes[m].get(pair(owner, s))
 		const nth = if (of != 0) (this.hashes[of] >> 33) as i32
 			else if (before == null) 0 else this.decls[before!].nth + 1
-		const h = combine(combine(if (owner >= 0) this.decls[owner].hash else fnv(this.modules[m].path), fnv(name)),
+		const h = combine(combine(if (owner >= 0) this.decls[owner].hash else hash(this.modules[m].path), hash(name)),
 			nth)
 		const d = this.decls.length
 		this.decls.push(new Decl(s, k, m, owner, h))
@@ -846,8 +846,8 @@ export function body(text: string): string {
 	return text.slice(if (text.length > 1 && text[1] == space) 2 else 1, text.length)
 }
 
-/// The hash of the source of the module at path, of the hash of its bytes (fnv).
-export function sourceHash(path: string, bytes: u64): u64 { return combine(fnv(path), bytes) }
+/// The hash of the source of the module at path, of the hash of its bytes (std/hash.bob).
+export function sourceHash(path: string, bytes: u64): u64 { return combine(hash(path), bytes) }
 
 /// A local of a code: its name, a Str, 0 for a temporary, its type and its mods.
 export type Local = { name: i32, type: i32, mods: i32 }

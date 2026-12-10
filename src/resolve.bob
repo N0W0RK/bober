@@ -4,7 +4,7 @@
 import { bits, fromBits } from "../builtin/math"
 import { lastIndexOf } from "../std/algo"
 import { HashMap } from "../std/collections/hashmap"
-import { combine, fnv } from "../std/hash"
+import { combine, hash } from "../std/hash"
 import { min } from "../std/math"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
@@ -734,7 +734,7 @@ function hashOf(p: Program, v: Known | null): u64 {
 	} else if (o != null) {
 		// Of an Int or Float its type and number, of a Str its text.
 		const typed = o.op == op.Int || o.op == op.Float
-		const a = if (typed) p.hash(o.a) else if (o.op == op.Str) fnv(p.strings[o.a]) else 0
+		const a = if (typed) p.hash(o.a) else if (o.op == op.Str) hash(p.strings[o.a]) else 0
 		return combine(combine(o.op as u64, a), if (typed) p.ints[o.b] as u64 else 0)
 	}
 	let h = if (v.t >= 0) p.hash(v.t) else v.items!.length as u64
@@ -742,7 +742,7 @@ function hashOf(p: Program, v: Known | null): u64 {
 		h = combine(h, hashOf(p, x))
 	}
 	for (const n of v.names) {
-		h = combine(h, fnv(n))
+		h = combine(h, hash(n))
 	}
 	return h
 }

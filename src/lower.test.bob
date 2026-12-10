@@ -24,7 +24,7 @@ type T = i32 | "s"
 function f(x: T): T { return x }
 test "t" {}`)
 		== `module main.bob [T, b, a, c, f, t] inits [b, a, c] deps []
-type T = i32 | "s"
+type T = "s" | i32
 readonly var b: 3
 	Int i32 3
 End
@@ -40,8 +40,8 @@ var c: i32[]
 	Init i32[] 1 2
 	Array i32[] 2 []
 End
-function f: (i32 | "s") => i32 | "s"
-	locals x: i32 | "s"
+function f: ("s" | i32) => "s" | i32
+	locals x: "s" | i32
 	Local 0
 	Return
 End
@@ -567,13 +567,13 @@ function h[K, H extends Hasher[K]](k: K): u64 { return H.hash(k) + Auto[K].hash(
 		== `module main.bob [Auto, Hasher, h] inits [] deps []
 class Auto[K]
 static function Auto.hash: (K) => u64
-	locals k: K, readonly _: "string" | "null" | "literal" | "interface" | "class" | "async" | "int" | "tuple" | "array" | "object" | "union" | "type" | "function" | "fixed" | "float" | "bool"
+	locals k: K, readonly _: "tuple" | "array" | "class" | "bool" | "union" | "function" | "literal" | "fixed" | "int" | "string" | "float" | "object" | "type" | "null" | "interface" | "async"
 	Type K
 	Field "kind"
 	SetLocal 1
 	Local 1
 	Str "int"
-	Cast "string" | "null" | "literal" | "interface" | "class" | "async" | "int" | "tuple" | "array" | "object" | "union" | "type" | "function" | "fixed" | "float" | "bool"
+	Cast "tuple" | "array" | "class" | "bool" | "union" | "function" | "literal" | "fixed" | "int" | "string" | "float" | "object" | "type" | "null" | "interface" | "async"
 	Eq
 	If none
 		Local 0

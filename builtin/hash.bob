@@ -1,0 +1,12 @@
+//! The hash of a string's bytes, rapidhash, which std/hash.bob exports: src/rt.c's here, builtin/wasm/hash.bob's on
+//! WebAssembly and JavaScript.
+
+import { bober_hash } from "../src/rt.h"
+import { addr } from "./mem"
+import { bytesAt, lenAt } from "./string"
+
+/// Rapidhash V1 of the bytes of s, seeded with seed.
+export function rapidhash(s: string, seed: u64): u64 {
+	const p = addr(s)
+	return bober_hash(bytesAt(p), lenAt(p) as u64, seed)
+}

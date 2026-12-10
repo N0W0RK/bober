@@ -7,7 +7,7 @@ import { lastIndexOf, merge, partitionPoint, sort, sortBy, stableSort, startsWit
 import { HashMap } from "../../std/collections/hashmap"
 import { bytes as random } from "../../std/crypto/random"
 import { Reader, Writer, get, put } from "../../std/encoding/binary"
-import { combine, fnv } from "../../std/hash"
+import { combine, hash } from "../../std/hash"
 import { alignUp, max, min } from "../../std/math"
 import { Arch } from "../../std/os"
 import { ParseError } from "../../std/types"
@@ -394,7 +394,7 @@ export class Linker {
 			// Tables made anew are of a seed of their own, drawn before add hashes the first name; a kept image's frozen
 			// unit is first, of none at first.
 			try {
-				this.seed = fnv(random(8))
+				this.seed = hash(random(8))
 			} catch (e: IoError) {}
 			if (this.keep) {
 				this.encode(new Object("the image", machine.arch), [], isFrozen)

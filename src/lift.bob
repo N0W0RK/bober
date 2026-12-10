@@ -6,7 +6,7 @@ import { HashMap } from "../std/collections/hashmap"
 import { Reader, Writer } from "../std/encoding/binary"
 import { found, open, remove, rename, stat } from "../std/fs"
 import { join } from "../std/fs/path"
-import { fnv } from "../std/hash"
+import { hash as bytesHash } from "../std/hash"
 import { executable, name } from "../std/process"
 import { ParseError } from "../std/types"
 import * as decl from "./bc/decl"
@@ -244,7 +244,7 @@ export class Bound {
 	}
 
 	/// The hash of src.
-	hashed(): u64 { return if (this.srcHash != 0) this.srcHash else fnv(this.src) }
+	hashed(): u64 { return if (this.srcHash != 0) this.srcHash else hash(this.src) }
 
 	/// This, of the module at path, as a build's kept image holds it; but its src by its hash alone, if digest.
 	bytes(path: string, digest = false): string {
@@ -291,7 +291,7 @@ function hashedSource(path: string, includes: string, digest: (path: string) => 
 }
 
 /// The hash of bytes s, 0 if there are none.
-export function hash(s: string | null): u64 { return if (s == null) 0 else fnv(s!) }
+export function hash(s: string | null): u64 { return if (s == null) 0 else bytesHash(s!) }
 
 /// Of each file by path, its time and size and the hash of its bytes, of the build that runs (hashing).
 let hashes = new HashMap[string, [string, string, u64]]()
@@ -322,19 +322,22 @@ export function hashed(path: string): u64 {
 	}
 }
 
-/// f(), as a build, started at the time of a file made then: with the hashes the file at path keeps, which those held
-/// after are then written to, first to a file of its own.
+/// f(), as a build, started at the time of a file made then: with the hashes the file at path keeps, if this compiler
+/// wrote it, which those held after are then written to, first to a file of its own.
 export function hashing(path: string, f: () => Program): Program {
 	const made = `${path}.${getpid()}` // its own, as another bober may be at it too
 	hashes = new HashMap[string, [string, string, u64]]()
+	let id: u64 = 0
 	try {
+		id = compilerId()
 		const r = new Reader(readFile(path) ?? "")
 		if (writeFile(made, "")) {
 			since = stat(made).modified
 			remove(made) // not left if this is killed
 		}
 		const s = () => r.raw(r.uleb() as i32)
-		while (r.pos < r.bytes.length) {
+		const mine = r.fixed(8) == id // else of another compiler, which may hash otherwise
+		while (mine && r.pos < r.bytes.length) {
 			const p = s()
 			hashes.set(p, [p, s(), r.fixed(8)])
 		}
@@ -344,6 +347,7 @@ export function hashing(path: string, f: () => Program): Program {
 	} finally {
 		since = 0
 		const w = new Writer()
+		w.fixed(id, 8)
 		for (const [p, stamp, h] of hashes.values().toArray()) {
 			for (const x of [p, stamp]) {
 				w.uleb(x.length as u64)
@@ -411,7 +415,7 @@ export function compilerId(): u64 throws IoError {
 
 let compiler: u64 = 0
 
-function idHash(): u64 throws IoError { return if (launched()) fnv(name()) else compilerIdOf(executable()) }
+function idHash(): u64 throws IoError { return if (launched()) hash(name()) else compilerIdOf(executable()) }
 /// Whether the compiler runs as an image's entry and version, by the launcher (src/launch.c), not as its executable.
 export function launched(): bool { return startsWith(name(), "bober.") && indexOf(name(), "@") > 0 }
 
@@ -429,11 +433,11 @@ export function compilerIdOf(path: string): u64 throws IoError {
 				const at = r.pos
 				if (r.fixed(4) == 0x1b) {
 					// LC_UUID
-					return fnv(page.slice(at + 8, at + 24))
+					return hash(page.slice(at + 8, at + 24))
 				}
 				r.pos = at + (r.fixed(4) as i32)
 			}
 		}
 	} catch (e: ParseError) {}
-	return fnv(page)
+	return hash(page)
 }

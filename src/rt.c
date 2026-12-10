@@ -608,6 +608,53 @@ long bober_entropy(unsigned char *p, long n) {
   return 0;
 }
 
+/// The 128-bit product of *a and *b, its low half in *a and its high in *b.
+static void rapid_mum(uint64_t *a, uint64_t *b) {
+  __uint128_t r = (__uint128_t)*a * *b;
+  *a = r, *b = r >> 64;
+}
+
+static uint64_t rapid_mix(uint64_t a, uint64_t b) { return rapid_mum(&a, &b), a ^ b; }
+static uint64_t rapid_read64(const uint8_t *p) { uint64_t x; return memcpy(&x, p, 8), x; }
+static uint64_t rapid_read32(const uint8_t *p) { uint32_t x; return memcpy(&x, p, 4), x; }
+
+uint64_t bober_hash(const void *at, uint64_t n, uint64_t seed) {
+  const uint64_t s0 = 0x2d358dccaa6c78a5, s1 = 0x8bb84b93962eacc9, s2 = 0x4b33a62ed433d4a3;
+  const uint8_t *p = at;
+  seed ^= rapid_mix(seed ^ s0, s1) ^ n;
+  uint64_t a = 0, b = 0;
+  if (n <= 16) {
+    if (n >= 4) {
+      const uint8_t *last = p + n - 4;
+      uint64_t d = (n & 24) >> (n >> 3);
+      a = rapid_read32(p) << 32 | rapid_read32(last);
+      b = rapid_read32(p + d) << 32 | rapid_read32(last - d);
+    } else if (n > 0) {
+      a = (uint64_t)p[0] << 56 | (uint64_t)p[n >> 1] << 32 | p[n - 1];
+    }
+  } else {
+    uint64_t i = n;
+    if (i > 48) {
+      uint64_t see1 = seed, see2 = seed;
+      do {
+        seed = rapid_mix(rapid_read64(p) ^ s0, rapid_read64(p + 8) ^ seed);
+        see1 = rapid_mix(rapid_read64(p + 16) ^ s1, rapid_read64(p + 24) ^ see1);
+        see2 = rapid_mix(rapid_read64(p + 32) ^ s2, rapid_read64(p + 40) ^ see2);
+        p += 48, i -= 48;
+      } while (i >= 48);
+      seed ^= see1 ^ see2;
+    }
+    if (i > 16) {
+      seed = rapid_mix(rapid_read64(p) ^ s2, rapid_read64(p + 8) ^ seed ^ s1);
+      if (i > 32) seed = rapid_mix(rapid_read64(p + 16) ^ s2, rapid_read64(p + 24) ^ seed);
+    }
+    a = rapid_read64(p + i - 16), b = rapid_read64(p + i - 8);
+  }
+  a ^= s1, b ^= seed;
+  rapid_mum(&a, &b);
+  return rapid_mix(a ^ s0 ^ n, b ^ s1);
+}
+
 // Isolates (spawn, [Deferred computation]): each runs on its own OS thread with its own heap, fibers and I/O loop.
 
 void bober_gc_isolate(void **at);

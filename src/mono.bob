@@ -5,7 +5,7 @@
 
 import { sort, sortBy, stableSort, unique } from "../std/algo"
 import { HashMap } from "../std/collections/hashmap"
-import { combine, fnv } from "../std/hash"
+import { combine, hash } from "../std/hash"
 import { min } from "../std/math"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
@@ -223,13 +223,13 @@ export class Mono {
 		const p = this.p
 		const m = p.modules[mi]
 		sort(this.demands[mi])
-		const ds = [fnv(m.path), ...unique(this.demands[mi])]
-		const spread = [fnv(`${m.path}^^`)]
+		const ds = [hash(m.path), ...unique(this.demands[mi])]
+		const spread = [hash(`${m.path}^^`)]
 		for (const j of 0 ... m.facts.length / 3 - 1) {
 			const c = m.facts[3 * j + 1]
 			if (m.facts[3 * j] == op.Init) {
 				for (const name of this.binding.get(c) ?? []) {
-					ds.push(combine(p.hash(c), fnv(p.strings[name])))
+					ds.push(combine(p.hash(c), hash(p.strings[name])))
 				}
 			}
 		}
@@ -346,14 +346,14 @@ export class Mono {
 		const p = this.p
 		const m = p.modules[mi]
 		sort(this.demands[mi])
-		const ds = [fnv(m.path), ...unique(this.demands[mi])]
-		const spread = [fnv(`${m.path}^^`)]
+		const ds = [hash(m.path), ...unique(this.demands[mi])]
+		const spread = [hash(`${m.path}^^`)]
 		for (const j of 0 ... m.facts.length / 3 - 1) {
 			const c = m.facts[3 * j + 1]
 			if (m.facts[3 * j] == op.Init) {
 				this.inited.set(c, true)
 				for (const name of this.binding.get(c) ?? []) {
-					ds.push(combine(p.hash(c), fnv(p.strings[name])))
+					ds.push(combine(p.hash(c), hash(p.strings[name])))
 				}
 			}
 		}
@@ -653,7 +653,7 @@ export class Mono {
 							throw new CompileError(`mono: ${qualified(p, k)} bound only as copied`)
 						}
 						this.bound.set(k, true)
-						this.spread.push([p.decls[k].module, combine(p.hash(o), fnv(p.strings[name]))])
+						this.spread.push([p.decls[k].module, combine(p.hash(o), hash(p.strings[name]))])
 						add(this.binding, o, name)
 					}
 				}
@@ -1619,7 +1619,7 @@ export class Mono {
 
 /// The hash of module m's facts and its uses, the same however p is read.
 export function digest(p: Program, m: Module): u64 {
-	const hs = m.uses.map(x => fnv(p.modules[x].path))
+	const hs = m.uses.map(x => hash(p.modules[x].path))
 	for (const j of 0 ... m.facts.length / 3 - 1) {
 		hs.push(key(p, m.facts, j))
 	}
@@ -1629,7 +1629,7 @@ export function digest(p: Program, m: Module): u64 {
 /// Of each module of p, the hash of its path and of the signature of each of its classes (Decl.sig), which one may
 /// newly fit an interface by, as lowered.
 export function shapes(p: Program): u64[] {
-	const hs = p.modules.map(m => [fnv(`${m.path}^`)])
+	const hs = p.modules.map(m => [hash(`${m.path}^`)])
 	for (const x of p.decls.filter(x => x.kind == decl.Class && x.generic < 0 && x.module >= 0)) {
 		hs[x.module].push(x.sig)
 	}
@@ -1638,7 +1638,7 @@ export function shapes(p: Program): u64[] {
 
 /// Of facts fs, the hash of the jth.
 function key(p: Program, fs: i32[], j: i32): u64 {
-	const b = if (fs[3 * j] == op.Field) fnv(p.strings[fs[3 * j + 2]]) else p.hash(fs[3 * j + 2])
+	const b = if (fs[3 * j] == op.Field) hash(p.strings[fs[3 * j + 2]]) else p.hash(fs[3 * j + 2])
 	return combine(combine(fs[3 * j] as u64, p.hash(fs[3 * j + 1])), b)
 }
 

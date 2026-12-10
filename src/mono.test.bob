@@ -257,16 +257,6 @@ test "what is known folds per instance" {
 		== `class Pair
 var Pair.a: i32
 var Pair.b: string
-function describe[i32]: (i32) => string
-	locals x: i32, s: string, readonly k: string, readonly f: none
-	Str "int"
-	SetLocal 2
-	Block none
-		Str "an int"
-		Return
-	End
-	Unreachable
-End
 function describe[Pair]: (Pair) => string
 	locals x: Pair, s: string, readonly k: string, readonly f: none
 	Str "class"
@@ -285,6 +275,16 @@ function describe[Pair]: (Pair) => string
 			SetLocal 1
 		End
 		Local 1
+		Return
+	End
+	Unreachable
+End
+function describe[i32]: (i32) => string
+	locals x: i32, s: string, readonly k: string, readonly f: none
+	Str "int"
+	SetLocal 2
+	Block none
+		Str "an int"
 		Return
 	End
 	Unreachable

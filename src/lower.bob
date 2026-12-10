@@ -9,7 +9,7 @@ import { HashMap } from "../std/collections/hashmap"
 import { deflate } from "../std/compress/deflate"
 import { Writer } from "../std/encoding/binary"
 import { parseFloat } from "../std/float"
-import { Identity, fnv } from "../std/hash"
+import { Identity, hash } from "../std/hash"
 import { inf, max, min } from "../std/math"
 import { codePoint, unquoted } from "../std/string"
 import { ParseError } from "../std/types"
@@ -123,7 +123,7 @@ export class Lower implements Checked {
 			p.decls[d].exact = kind.String
 			p.decls[d].held = c
 			const m = p.modules[u.m]
-			m.source = sourceHash(path, fnv(src))
+			m.source = sourceHash(path, hash(src))
 			m.decls = [d]
 			m.inits = [d]
 		})
@@ -502,7 +502,7 @@ class Unit {
 	/// depends on ([Modules]).
 	finish(p: Parser) {
 		const m = this.prog.modules[this.m]
-		m.source = sourceHash(m.path, fnv(this.src))
+		m.source = sourceHash(m.path, hash(this.src))
 		for (const i of 0 ... p.comments.length - 1) {
 			const c = p.comments[i].loc
 			m.comments.push({
