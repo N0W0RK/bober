@@ -229,7 +229,12 @@ export class Bytes {
 		if (from >> 12 == (to - 1) >> 12) {
 			const p = (from >> 12) as i32
 			if (p < this.pages.length && this.pages[p].length > 0) {
-				return copyString(elements(addr(this.pages[p])) + (from & 0xfff), len as i64)
+				if (len <= 15) {
+					return copyString(elements(addr(this.pages[p])) + (from & 0xfff), len as i64)
+				}
+				const buf = new u8[](len as i32)
+				memcpy(elements(addr(buf)), elements(addr(this.pages[p])) + (from & 0xfff), len)
+				return String.fromBytes(buf)
 			}
 			return this.under(from, to)
 		}
