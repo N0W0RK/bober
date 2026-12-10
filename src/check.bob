@@ -2195,7 +2195,9 @@ class Checker {
 		let literal: Type | null = null
 		if (init != null) {
 			const top = this.locals.level == 0
-			const [v, c] = this.naming(() => this.initial(init, declared, b, if (top) this.owner else null),
+			// a let's string literal is a string (atom)
+			const want = if (declared == null && n.t.kind == "let" && isTok(init, "string")) String else declared
+			const [v, c] = this.naming(() => this.initial(init, want, b, if (top) this.owner else null),
 				declared != null)
 			const ruled = top && !this.ofC && c != ""
 			if (ruled && declared == null) {
@@ -2270,7 +2272,14 @@ class Checker {
 	/// and in a distinct type ([Type aliases]), null.
 	private literal(p: Node, v: Type, t: Type | null): Type | null {
 		const n = if (v.kind == "int") this.constant(p) else null
-		const text = if (n != null) n else if (v.kind == "literal") v.text else null
+		let q = p
+		while (q.kind == "paren") {
+			q = q.parts![0]
+		}
+		// a string literal checked where a string is wanted is of type string (atom)
+		const text = if (n != null) n else if (v.kind == "literal") v.text
+			else if (v == String && isTok(q, "string")) this.text(q.t)
+			else null
 		const base = t ?? (if (v.isUntyped()) I32 else if (n != null) v else v.base)
 		return if (text != null
 			&& base?.alias == null
@@ -4137,7 +4146,9 @@ class Checker {
 			case "float": return UntypedFloat
 			case "string":
 				const w = want?.nonNull()
+				// where a string is wanted, no literal type is made for it ([Literal types])
 				return if (w != null && erased(w!) == U8 && isChar(unquoted(this.text(t)), U8)) w!
+					else if (w != null && String.fits(w!)) String
 					else Type.literal(this.text(t), String)
 			case "template": return String
 			case "true", "false":
@@ -4453,7 +4464,8 @@ class Checker {
 		// literals on the left are checked after the right, to take its type.
 		const shift = n.t.kind == "<<" || n.t.kind == ">>"
 		const w = operand(want)
-		const r0 = if (w == null && !shift && literals(a)) this.expr(b, null) else null
+		const concat = n.t.kind == "+" && isTok(b, "string")
+		const r0 = if (w == null && !shift && literals(a)) this.expr(b, if (concat) String else null) else null
 		const l = this.expr(a, context(r0) ?? w)
 		const r = r0 ?? this.expr(b, (if (shift) null else context(l)) ?? w)
 		const t = this.operate(n.t.kind, l, r, want, n.t)
@@ -5385,8 +5397,11 @@ class Checker {
 			const e = n.parts![i]
 			const ew = if (w == null) null else element(w, i)
 			const spread = e.kind == "unary" && e.t.kind == "..."
-			const t = if (spread) elementOf(this.expr(e, null))!
-				else this.expr(e, if (ew == null || e.kind == "array" || !ew.mentions(this.inferring)) ew else null)
+			// a string literal element of no wanted type is a string, as its literal type is not kept (based)
+			const ewant = if (ew == null && !tuple && isTok(e, "string")) String
+				else if (ew == null || e.kind == "array" || !ew.mentions(this.inferring)) ew
+				else null
+			const t = if (spread) elementOf(this.expr(e, null))! else this.expr(e, ewant)
 			if (ew != null && shaped) {
 				this.fit(t, ew, e)
 			} else if (tuple) {
@@ -6052,11 +6067,14 @@ class Checker {
 	}
 
 	/// What x, of type t, is where equal to p: null, p's literal type ([Literal types]), or the literal of p's value
-	/// where p is an integer constant, in the member of t it takes; a literal only if it, or its base, is one of t's.
+	/// where p is an integer constant, in the member of t it takes, or a string literal checked as a string (atom); a
+	/// literal only if it, or its base, is one of t's.
 	private equalled(p: Node, t: Type): Type | null {
 		const c = if (p.type!.kind == "int") this.constant(p) else null
 		const b = if (c == null) null else bases(taken(p.type!, t))
-		const l = if (b?.kind == "int") Type.literal(c!, b!) else p.type!
+		const l = if (b?.kind == "int") Type.literal(c!, b!)
+			else if (p.type == String && isTok(p, "string")) Type.literal(this.text(p.t), String)
+			else p.type!
 		const ms = t.alternatives()
 		return if (l == Null
 			|| l.kind == "literal" && (ms.includes(l) || l.params == null && ms.includes(l.base!))) l
@@ -6723,9 +6741,13 @@ function operand(want: Type | null): Type | null {
 	return if (w?.kind == "union") null else w
 }
 
-/// The number type t gives the other operand of an operation as its context: none if t is untyped or no number.
+/// The number type t gives the other operand of an operation as its context: none if t is untyped or no number; or
+/// string, where t is one, so a string literal there makes no literal type.
 function context(t: Type | null): Type | null {
-	return if (t != null && t.isNumber() && !t.isUntyped()) bases(t) else null
+	return if (t == null) null
+		else if (t.isNumber() && !t.isUntyped()) bases(t)
+		else if (t == String) String
+		else null
 }
 
 /// Whether p is number literals, alone or in arithmetic or bitwise operations, so untyped, or a string literal, which

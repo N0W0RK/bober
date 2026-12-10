@@ -83,13 +83,25 @@ test "each declaration is handed on typed once checked" {
 	assert typed("class A {\n\tb: B | null = null\n}\n\nconst x: A | null = null\n\nclass B {}")
 		== "(class:A A:A (members (prop:B | null (binary:B | null B:B null:null) null:null))) (var:A | null x:A | null (binary:A | null A:A null:null) null:null) (class:B B:B (members))"
 	assert typed("const c: i64 = [1, 2][0]\nfunction f(c: bool): i64 | string { return if (c) 1 else \"s\" }")
-		== "(var:i64 c:i64 i64:i64 (index:i64 (array:i64[] 1:i64 2:i64) 0:i32)) (function:(bool) => i64 | string f:(bool) => i64 | string (params:(bool) => i64 | string (param:bool c:bool bool:bool)) (binary:i64 | string i64:i64 string:string) (block (jump (ifExpr:i64 | string c:bool 1:i64 \"s\":\"s\"))))"
+		== "(var:i64 c:i64 i64:i64 (index:i64 (array:i64[] 1:i64 2:i64) 0:i32)) (function:(bool) => i64 | string f:(bool) => i64 | string (params:(bool) => i64 | string (param:bool c:bool bool:bool)) (binary:i64 | string i64:i64 string:string) (block (jump (ifExpr:i64 | string c:bool 1:i64 \"s\":string))))"
 	assert typed("const a = 2.75 as i32\nconst b = 3 as u8")
 		== "(var:i32 a:i32 (binary:i32 2.75:f64 i32:i32)) (var:3 b:3 (binary:u8 3:u8 u8:u8))"
 	assert typed("test \"t\" {\n\tprint(1.5)\n}")
 		== "(test \"t\":\"t\" (block (call:null print:(f64) => null 1.5:f64)))"
 	assert typed("const a = [1, 2]\nconst o = { k: -1 }")
 		== "(var:i32[] a:i32[] (array:i32[] 1:i32 2:i32)) (var:{ k: i32 } o:{ k: i32 } (object:{ k: i32 } (prop:i32 (unary:i32 1:i32))))"
+}
+
+test "a string literal where a string is wanted is a string, a const's still naming its literal type" {
+	assert typed("function f(s: string): string { return s + \"y\" }\nconst a = f(\"x\")")
+		== "(function:(string) => string f:(string) => string (params:(string) => string (param:string s:string string:string)) string:string (block (jump (binary:string s:string \"y\":string)))) (var:string a:string (call:string f:(string) => string \"x\":string))"
+	assert typed("let s = \"big\"\nconst b = [\"x\", \"y\"]\nconst c = \"x\" + \"y\"\nconst d = s == \"big\" && \"big\" == s")
+		== "(var:string s:string \"big\":string) (var:string[] b:string[] (array:string[] \"x\":string \"y\":string)) (var:string c:string (binary:string \"x\":string \"y\":string)) (var:bool d:bool (binary:bool (binary:bool s:string \"big\":string) (binary:bool \"big\":string s:string)))"
+	assert errors("const a: string = \"ok\"\nconst x: a = \"ok\"\nconst b: string = (\"ok\")\nconst y: b = \"ok\"\nclass C {\n\tstatic readonly f: string = \"ok\"\n}\nconst z: C.f = \"ok\"")
+		== ""
+	assert errors("const m: \"a\" | \"b\" = \"a\"\nconst xs: (\"a\" | \"b\")[] = [\"a\", \"b\"]\nconst ch: u8 = \"a\"\nfunction f(s: \"a\" | \"b\"): bool { return \"a\" == s }")
+		== ""
+	assert errors("const a: string = \"ok\"\nconst x: a = \"no\"") == "36: expected \"ok\", got \"no\""
 }
 
 test "a function with a result type is called in a class's initializer before its body is checked" {
@@ -104,7 +116,7 @@ test "values fit their declared types" {
 		== "67: expected \"fast\" | \"safe\", got \"slow\""
 	assert errors("const xs: u8[] = [1, 2]\nconst t: [i32, string] = [1, \"a\"]\nconst f: u8[2] = [1, 2, 3]")
 		== "75: expected 2 elements, got 3"
-	assert errors("const a = [1, \"s\"]") == "14: untyped int and \"s\" have no common type"
+	assert errors("const a = [1, \"s\"]") == "14: untyped int and string have no common type"
 	assert errors("const a: { x: i32 } = { y: 1 }") == "22: expected { x: i32 }, got { y: untyped int }"
 	assert errors("const a: 1 + 1 = 2") == "9: expected a type"
 	assert errors("const b = 1\nconst a = [b = 1]") == "25: a default is only in a pattern"
@@ -177,7 +189,7 @@ test "numbers widen, and constants take their context" {
 		== "36: - needs numbers of one type, got i32 | i64; 41: ++ needs numbers of one type, got i32 | i64"
 	assert errors("const a = true * 2") == "15: * needs numbers, got bool and untyped int"
 	assert errors("const a = 1.5 & 1") == "14: & needs integers, got untyped float and untyped int"
-	assert errors("const a = 1 + \"s\"") == "12: + needs numbers, got untyped int and \"s\""
+	assert errors("const a = 1 + \"s\"") == "12: + needs numbers, got untyped int and string"
 	assert errors("let a: u8 = 1.5") == "12: expected u8, got untyped float"
 	assert errors("const a = !1") == "11: expected bool, got untyped int"
 }

@@ -75,6 +75,9 @@ export class Type {
 	errors: Type[] | null = null
 	/// This without the errors its function types list, once asked for (bare).
 	bare: Type | null = null
+	/// This or null, and an array of this, once asked for (nullable, Type.array).
+	nullableOf: Type | null = null
+	arrayOf: Type | null = null
 
 	/// A type and its id, a structural one's -1 until it is interned (intern).
 	constructor(kind: Kind, id = fresh()) {
@@ -131,7 +134,13 @@ export class Type {
 	isElemZero(): bool { return if (this.kind == "param") this.each(m => m.isElemZero()) else this.kind != "class" && this.hasZero() }
 
 	hasNull(): bool { return this == Null || this.kind == "union" && among(Null, this.types ?? noTypes) }
-	nullable(): Type { return Type.union([this, Null]) }
+	nullable(): Type {
+		if (this.hasNull()) {
+			return this
+		}
+		this.nullableOf ??= Type.union([this, Null])
+		return this.nullableOf!
+	}
 	nonNull(): Type { return if (this.hasNull()) Type.union(this.alternatives().filter(m => m != Null)) else this }
 
 	/// The class whose methods it has: itself if a class, its base if a string or an array, its base's if a literal;
@@ -657,7 +666,7 @@ export class Type {
 	}
 
 	/// Base t as a distinct type ([Type aliases]) of alias a, made once.
-	static distinct(t: Type, a: Type): Type { return intern({ ...t, id: -1, alias: a, bare: null }) }
+	static distinct(t: Type, a: Type): Type { return intern({ ...t, id: -1, alias: a, bare: null, nullableOf: null, arrayOf: null }) }
 
 	/// A param standing for member of param p, or for p itself where member is "", constrained by c, of default d
 	/// ([Reflection], [Generics]): made once.
@@ -716,7 +725,10 @@ export class Type {
 	/// function count(xs: u8[readonly], c: u8): i32 { … }
 	/// count("abc", 98)  count([1, 2], 1)  count(buf, 0)
 	/// ```
-	static array(t: Type): Type { return Array.instantiate([t]) }
+	static array(t: Type): Type {
+		t.arrayOf ??= Array.instantiate([t])
+		return t.arrayOf!
+	}
 	static async(t: Type): Type { return intern(on("async", t)) }
 	static fixed(t: Type, len: i32): Type {
 		const f = on("fixed", t)
@@ -1177,7 +1189,7 @@ function behind(fs: Field[], gs: Field[]): bool {
 /// Whether s fits t, an object type, interface or type set, which may refer to itself: s is assumed to fit while it is
 /// worked out, and if it does not, what was found since may rest on that, so it is dropped. Each is worked out once.
 function fitsRecursive(s: Type, t: Type): bool {
-	const k: [Type, Type] = [s, t]
+	const k = pair(s, t)
 	const memo = if (strict) strictly else fitted
 	const r = memo.get(k)
 	if (r != null) {
@@ -1194,6 +1206,9 @@ function fitsRecursive(s: Type, t: Type): bool {
 	}
 	return f
 }
+
+/// The key of the fits of s to t, by their ids.
+function pair(s: Type, t: Type): i64 { return ((s.id as i64) << 32) | ((t.id as i64) & 0xffffffff) }
 
 /// Drops the fits memoized since n were tried.
 function forget(n: i32) {
@@ -1298,13 +1313,13 @@ let count = -1
 /// Each field of an object type made so far.
 let madeFields = new HashMap[Field, Field]()
 /// Each fits asked so far, by the value's type and the target's.
-let fitted = new HashMap[[Type, Type], bool]()
+let fitted = new HashMap[i64, bool]()
 /// Whether fits counts the errors function types list, as fitsStrictly asks, and each fits asked so.
 let strict = false
-let strictly = new HashMap[[Type, Type], bool]()
+let strictly = new HashMap[i64, bool]()
 /// The fits memoized, in order, so that those since a point are dropped: those resting on an assumption that fails
 /// (fitsRecursive), and those found while a class or interface is filled in (filled).
-let tried: [Type, Type][] = []
+let tried: i64[] = []
 /// The interfaces and the types unify is working out by their members.
 let unifying: [Type, Type][] = []
 
