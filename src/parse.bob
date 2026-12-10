@@ -585,7 +585,7 @@ export class Parser {
 			n.parts!.push(cond)
 			n.parts!.push(step)
 		}
-		this.closing(")")
+		this.headed()
 		n.parts!.push(this.body())
 		return n
 	}
@@ -951,11 +951,16 @@ export class Parser {
 		return n
 	}
 
-	/// An expression in parentheses, added to n; if recovering, its ) missing before a { or where closing takes it as
-	/// there, as while the head of an if, while or switch is typed.
+	/// An expression in parentheses, added to n, the head of an if, while or switch (headed).
 	private paren(n: Node) {
 		this.skip("(")
 		n.parts!.push(this.expr())
+		this.headed()
+	}
+
+	/// Takes the ) that ends the head of an if, while, switch or for; if recovering and it is missing before a { or
+	/// where closing takes it as there, takes it as there.
+	private headed() {
 		if (this.recovered != null && this.peek().kind == "{") {
 			this.tolerate(fail(this.peek(), ")"))
 		} else {

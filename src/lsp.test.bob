@@ -445,6 +445,11 @@ test "while the head or braces of a for are typed, its body is checked, of its b
 		assert indexOf(published, "expected string, got i32") >= 0
 	}
 	assert completed("class P { n = 1 }\nfunction f(ps: P[]) {\n\tfor (const p of ps\n\t\tp.\n}\n", 3, 4, ["n"]) == "n"
+	// a for whose cond is missing, before a { too, checks its body, and ends, so what follows it is reached
+	const body = opened("function f() {\n\tfor (let i = 0 {\n\t\tconst a: string = i\n\t}\n}\n")[1].bodies.pop()!
+	assert indexOf(body, "expected string, got i32") >= 0
+	const after = opened("function f(): i32 {\n\tfor (let i = 0 {\n\t\tconst a = i\n\t}\n}\n")[1].bodies.pop()!
+	assert indexOf(after, "missing return of i32") >= 0
 }
 
 test "completion offers the members of the class it is in, reached on this, or on the class if static" {
