@@ -1,5 +1,6 @@
 import { makeTempDir, open, removeAll } from "./fs"
 import { copy, readAll, stderr, stdin } from "./io"
+import { monotonic } from "./time"
 
 test "a file reads back what was written" {
 	const dir = makeTempDir("bober-io-")
@@ -21,6 +22,8 @@ test "a file reads back what was written" {
 	for (const _ of 1 ... 30000) {
 		assert r.read(1 << 16) == null
 	}
+	// A file is ready to read, at its end too, as when by is past.
+	assert r.ready(0) && r.ready(monotonic() + 1000000)
 	r.close()
 	const a = open(path)
 	const b = open(`${path}.copy`, "w")
