@@ -782,8 +782,7 @@ class Modules {
 		const m = new Module(path)
 		this.loaded.set(path, m)
 		loads[1]++
-		const p = new Parser(src, header || builtin(path)) // builtin/'s intrinsics have no body
-		p.recovered = if (handsOnFailed) [] else null
+		const p = new Parser(src, header || builtin(path), handsOnFailed) // builtin/'s intrinsics have no body
 		const c = new Checker(m, src, p, this)
 		c.check()
 		m.done = true

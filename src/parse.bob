@@ -82,21 +82,26 @@ export class Parser {
 	/// interface's member or a top-level construct that starts its line and has one is left out, or kept if the error
 	/// only follows it, the parse going on at the next line indented less, or as much and not closing a bracket; a block
 	/// or class the file ends in is closed there. So that what is half typed is kept, a name or type missing before a
-	/// closing token, or a member's name or an annotation's type before a newline, is a hole: an ident of no length
-	/// where it would be; a list's closing bracket missing before a newline or another closing token is taken as there;
-	/// an expression statement need not be a call; and a template's ${ not yet closed ends at a ` after the expression
-	/// in it, or after the dot of a member there, where no template can be (Lexer.lenient).
+	/// closing token, a member's name before a line that begins a statement, or an annotation's type missing
+	/// (annotation), is a hole: an ident of no length where it would be; a list's closing bracket missing before a
+	/// newline or another closing token is taken as there; an expression statement need not be a call; and a
+	/// template's ${ not yet closed ends at a ` after the expression in it, or after the dot of a member there, where no
+	/// template can be (Lexer.lenient). Valid code parses as it does not recovering, but for a member named as a
+	/// keyword that begins a statement, as `a.\n\tif`, on the line after its dot.
 	recovered: SyntaxError[] | null = null
 	/// How many templates' ${ are open around what is being parsed.
 	private templating = 0
 
 	constructor(
 		src: string,
-		header = false /// Whether functions may lack a body, as those of a C header do ([C headers]).
+		header = false, /// Whether functions may lack a body, as those of a C header do ([C headers]).
+		recovering = false /// Whether it is to recover (recovered).
 	) {
 		this.l = new Lexer(src)
 		this.src = src
 		this.header = header
+		this.recovered = if (recovering) [] else null
+		this.l.lenient = recovering
 	}
 
 	/// Takes the doc comment of the construct from pos to end, whose token is at at, once parsed: if it starts its line,
@@ -199,7 +204,6 @@ export class Parser {
 	/// The token ahead, after reading the comments before it; want may be a contextual keyword it spells. It is the
 	/// lexer's, overwritten as the next token is scanned.
 	private peek(want: Kind = "ident"): Tok {
-		this.l.lenient = this.recovered != null
 		let t = this.l.peek(want)
 		while (t.kind == "comment") {
 			this.comments.push(this.l.next())
@@ -564,8 +568,8 @@ export class Parser {
 	}
 
 	/// `for (init; cond; step) body` is a while of these four parts. Recovering, a head cut short (cut) is taken as
-	/// ended there: of a for of, by a hole for what it iterates; else by the cond `true`, of no position, and an empty
-	/// step.
+	/// ended there: of a for of, by a hole for what it iterates; else by the cond `false`, of no length, which checks
+	/// as any cond, not as `true`, which never ends the loop, and an empty step.
 	private forStmt(): Node {
 		const n = this.next("for")
 		this.skip("(")
@@ -577,7 +581,7 @@ export class Parser {
 		} else {
 			n.kind = "while"
 			n.parts!.push(init)
-			let cond = new Node("token", new Tok("true", Loc.at(this.end, 0)))
+			let cond = new Node("token", new Tok("false", Loc.at(this.end, 0)))
 			let step = new Node("block", new Tok("{", Loc.at(this.end, 0)))
 			if (!this.cutting(";") && !this.cut()) {
 				cond = this.expr()
@@ -790,15 +794,16 @@ export class Parser {
 			case ".", "?.":
 				this.shape = if (optional) "?." else "member"
 				n.kind = "member"
-				// a keyword on the next line starts a statement there, as while the name is typed
+				// a keyword that begins a statement on the next line begins one there, as while the name is typed
 				const t = this.peek()
 				const k = this.l.text(t)
 				const tail = this.templating > 0 && this.src[t.loc.pos] == backtick // of a template whose ${ is open
-				if (!tail && (!this.holes(t, true) || t.kind == "ident" && !(t.nl && k instanceof Reserved))) {
+				const starts = t.nl && k instanceof Reserved && begins(k)
+				if (!tail && (!this.holes(t, true) || t.kind == "ident" && !starts)) {
 					n.parts!.push(this.expect("ident"))
 					return n
 				}
-				if (k instanceof Reserved) {
+				if (starts && k instanceof Reserved) {
 					t.kind = k // lexed as a name, as after a dot
 				}
 				n.parts!.push(this.hole(t, "a member's name"))
@@ -1029,10 +1034,42 @@ export class Parser {
 	private optExpr(n: Node, kind: Kind): bool {
 		const ok = this.opt(n, kind)
 		if (ok) {
-			const t = this.peek()
-			n.parts!.push(if (kind == ":" && this.holes(t, true)) this.hole(t, "a type") else this.expr())
+			n.parts!.push(if (kind == ":") this.annotation() else this.expr())
 		}
 		return ok
+	}
+
+	/// The type after a `:`; if recovering, a hole where it is missing (recovered): before a closing token or a =, or
+	/// on the next line, before one that begins a statement, or one that is not a type, as a call, which the parse
+	/// then goes back to. So valid code, whose type there is never one, parses as it does not recovering.
+	private annotation(): Node {
+		const t = this.peek()
+		if (this.recovered == null || !closes(t.kind) && t.kind != "=" && !t.nl) {
+			return this.expr()
+		}
+		if (t.nl && !begins(t.kind)) {
+			const [errors, end, pos] = [this.recovered!.length, this.end, t.loc.pos] // t is overwritten as parsed on
+			try {
+				const x = this.expr()
+				if (this.shape != "call") {
+					return x
+				}
+			} catch (e: SyntaxError) {}
+			while (this.recovered!.length > errors) {
+				this.recovered!.pop()
+			}
+			let eol = pos - 1 // the end of the line of the :, so that the token after it is on the next line
+			while (this.src[eol] != lf) {
+				eol--
+			}
+			while (this.comments.length > 0 && this.comments[this.comments.length - 1].loc.pos >= eol) {
+				this.comments.pop() // read again
+				this.docs.pop()
+			}
+			this.end = end
+			this.l.seek(eol)
+		}
+		return this.hole(this.peek(), "a type")
 	}
 
 	/// Whether kind is next, adding it to n.

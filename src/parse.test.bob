@@ -286,8 +286,7 @@ test "the language tests and the compiler's own source parse" {
 
 /// The dump of src parsed recovering from syntax errors, then each error's line and message.
 function recovered(src: string): string {
-	const p = new Parser(src)
-	p.recovered = []
+	const p = new Parser(src, false, true)
 	let s = ""
 	let t = p.parse()
 	while (t != null) {
@@ -307,6 +306,10 @@ test "a parse that recovers leaves out a construct with a syntax error and goes 
 test "a parse that recovers keeps what is half typed, with holes where a name, type or closing bracket is missing" {
 	assert recovered("function f(a: ) {\n\ta.b\n\tg(a.\n\tconst c: \n\th(a, \n}\n")
 		== "(function f (params (param:a a : )) (block (member:. a b) (call g (member:. a )) (var:const c : ) (call h a ))) | 1: expected a type, got ) | 3: expected a call, await or new before it, got ident | 4: expected a member's name, got const | 4: expected ), got const | 5: expected a type, got ident | 6: expected an expression, got } | 6: expected ), got }"
+	// but a type on the next line is one, as without recovering
+	assert recovered("let c:\n\tP\nlet d: \nconst e: i32 = 1\nconst g: = 2\n")
+		== "(var:let c : P) (var:let d : ) (var:const e : i32 = 1) (var:const g :  = 2) "
+			+ "| 4: expected a type, got const | 5: expected a type, got ="
 	assert recovered("const s = `a ${b.`\nconst t = `${c}` + `${d.e`\n")
 		== "(var:const s = (template:`a ${ (member:. b ) `)) (var:const t = (binary:+ (template:`${ c }`) (template:`${ (member:. d e) `))) | 1: expected a member's name, got template | 1: expected }, got template | 2: expected }, got template"
 	// but one closed is not, as one whose ${ holds a template of more lines
