@@ -12,12 +12,12 @@ import { alignUp, max, min } from "../../std/math"
 import { Arch } from "../../std/os"
 import { ParseError } from "../../std/types"
 import { CompileError, Unkept } from "../error"
-import { Bytes, relr, str, u as uint, unrelr, zeros } from "./bytes"
-import { Region, State, head, named, read, record, rest, write } from "./keep"
+import { Bytes, BytesReader, BytesWriter, relr, str, u as uint, unrelr, zeros } from "./bytes"
+import { Region, State, read, write } from "./keep"
 import * as names from "./names"
-import { Abs64, Call, Code, Const, Data, Debug, Desc, Fixup, Global, Image32, Image64, Init, Kept, Local, Machine,
-	Object, Page, PageOff, Rel32, Rel64, Section, Sink, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32,
-	Unwind, Weak, Zero } from "./object"
+import { Abs64, Call, Code, Const, Data, DataRef, Debug, Desc, Fixup, Global, Image32, Image64, Init, Kept, Local,
+	Machine, Object, Page, PageOff, Rel32, Rel64, Section, Sink, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread,
+	Thread32, Unwind, Weak, Zero, emptyData } from "./object"
 
 /// What a format's writer makes a file of. Its addresses are from where it is loaded, and the file has each segment's
 /// bytes at their address; a kept image's segments have room after them, which the file has as a hole.
@@ -216,41 +216,86 @@ function moved(n: Name, was: Name, address: bool): bool {
 		else n.unit != was.unit || n.section != was.section || n.value != was.value || n.library != was.library
 }
 
-/// An object as linked: per symbol, the index of its Name, -1 if it is local; per section, its address, 0 while it is
-/// to be laid out, or dropped; whether it is frozen; the bytes the continued image has its object as, "" once it is
-/// not as there; its blocks of the file: of its record, its symbols' links (chained), then their entries in the symbol
-/// table and their names, if the format has one, none until saved; and the bytes its symbols' links are in
-/// (Linker.links), its block of them in the image's, or until saved, bytes of its own, and where they are in those. In a
-/// kept image, its blocks of the run of rebases (rebased): of those its fixups set, and the frozen one's then of those
-/// set for good.
-class Unit {
-	object: Object
-	names: i32[] = []
-	at: u64[]
-	frozen: bool
-	encoded = ""
-	blocks: [u64, u64][] = []
-	relr: [u64, u64][] = []
-	links = new Bytes()
-	from: u64 = 0
-	/// Whether it was supplied (Linker.add).
-	supplied = false
-	/// In a kept image, its block of where its Debug sections are (debugs).
-	debug: [u64, u64] = [0, 0]
+/// A unit's record, in Linker.records: a head of 32 bytes, one of 24 per section, then strings, per section its
+/// fixups, and the symbols, those with a name first, which links and the symbol table's entries are of. The head: the
+/// record's size, how many sections, shared symbols and local ones it has, where its fixups, symbols and name are from
+/// its start, and its flags. A section's: where it is, 0 while it is to be laid out, or dropped; its size and kind; the
+/// index of its name (State.titles); and where its group is, 0 if it has none. A fixup: its offset, kind, symbol and
+/// addend. A shared symbol: its binding, the index of its Name plus 1, and if 0 its name, its section, -1 if another
+/// unit defines it, its value and size; a local one: its name, section, value and size. Who continues a kept image
+/// reads it as saved.
+const recordHead: u64 = 32
+const sectionEntry: u64 = 24
+/// Its flags: whether it was supplied (Linker.add), has Kept sections, sections of a group, or Debug ones, and whether
+/// it is frozen.
+const isSupplied: u64 = 1
+const isKeeping: u64 = 2
+const isGrouped: u64 = 4
+const isDebugged: u64 = 8
+const isFrozen: u64 = 16
+/// Where the record is of a unit of the continued image not read yet (Linker.rec).
+const unread: u64 = 0xffffffff_ffffffff
+/// Of where a unit's links are, whether in Linker.chains.
+const inChains: u64 = 1 << 63
 
-	constructor(o: Object, frozen = false) {
-		this.object = o
-		this.at = new u64[](o.sections.length)
-		this.frozen = frozen
+/// A unit's symbols, those with a name first, as Linker.decode reads them of its record: per symbol, its binding,
+/// the index of its Name, -1 if none, its section, value and size, and where its name is in the records, 0 if of its
+/// Name.
+class Syms {
+	unit = -1
+	of: u64 = unread
+	n = 0
+	shared = 0
+	binding: u8[] = []
+	name: i32[] = []
+	section: i32[] = []
+	value: u64[] = []
+	sizes: u64[] = []
+	at: u64[] = []
+
+	/// Has room for n symbols.
+	grow(n: i32) {
+		this.n = n
+		while (this.binding.length < n) {
+			this.binding.push(0)
+			this.name.push(-1)
+			this.section.push(-1)
+			this.value.push(0)
+			this.sizes.push(0)
+			this.at.push(0)
+		}
 	}
 }
 
 export class Linker {
 	private machine: Machine
 	private format: Format
-	/// The units: those the continued image holds, the frozen one first, null until read of their entries (held); then
-	/// those given and lazy, and last, the linker's own.
-	private units: (Unit | null)[] = []
+	/// The units' records, and per unit where its record is: of those the continued image holds, the frozen one first,
+	/// unread until read of their entries (rec); then of those given and lazy, and last, of the linker's own. A unit
+	/// unlinked has the empty one, at 0.
+	private records = new Bytes()
+	private writer: BytesWriter
+	private recs: u64[] = []
+	/// Per unit, where its links are (chained): past inChains, in chains; 0 if as its entry says.
+	private chainAt: u64[] = []
+	/// Per unit given, the index in data of its first section's bytes in the sink, -1 if none; and of those, the orders
+	/// not "", those two dropped once laid out.
+	private firsts: i32[] = []
+	private data: DataRef[] = []
+	private orders = new HashMap[i32, string]()
+	/// The Names of local symbols of their own (unshared), by unit << 32 | symbol.
+	private locals = new HashMap[i64, i32]()
+	/// Per unit whose blocks of rebases or of Debug sections are new, those; the others' as their entries say.
+	private relrs = new HashMap[i32, [u64, u64][]]()
+	private debugAt = new HashMap[i32, [u64, u64]]()
+	/// The index of each name of sections in State.titles.
+	private titled = new HashMap[string, i32]()
+	/// Whether the frozen unit's record is not as the continued image has it (freeze).
+	private refrozen: bool
+	/// The symbols of the unit decoded last (decode), and reusable readers over records for fixups and symbols.
+	private syms = new Syms()
+	private fr = new BytesReader(new Bytes(), 0)
+	private sr = new BytesReader(new Bytes(), 0)
 	/// What is given the names wanted and the units gone (supply).
 	private supplier: Supplier = (names, gone) => {}
 	private libraries: string[] = []
@@ -326,6 +371,9 @@ export class Linker {
 		this.code = this.regions.map(r => r[0]).indexOf(Code)
 		this.sink = sink ?? new Sink()
 		this.owns = sink == null
+		this.writer = new BytesWriter(this.records)
+		this.refrozen = true
+		this.records.put(this.begin("", 0), this.records.length, 4) // of the units unlinked
 		const s = if (kept != null) read(kept, format.headers, machine.arch) else null
 		// Whether table t, of entries of size each, is in the file, and of half its slots at most, and some.
 		const fits = (t: [u64, u64, u64], size: u64) => t[1] > 0
@@ -337,17 +385,33 @@ export class Linker {
 			if (this.keep && this.owns) {
 				// The code's up to its first island, if any.
 				const lanes = [Code, Const, Data, Kept]
-				this.sink.stream(sec => if (sec.group != "" || sec.order != "" || sec.align > 4096
-					|| !lanes.includes(sec.kind)) 0
-					else if (sec.kind == Code && machine.veneer != "") span
+				this.sink.stream((kind, name, align, group, order) => if (group != "" || order != "" || align > 4096
+					|| !lanes.includes(kind)) 0
+					else if (kind == Code && machine.veneer != "") span
 					else 1 << 31)
+			}
+			// Tables made anew are of a seed of their own, drawn before add hashes the first name; a kept image's frozen
+			// unit is first, of none at first.
+			try {
+				this.seed = fnv(random(8))
+			} catch (e: IoError) {}
+			if (this.keep) {
+				this.encode(new Object("the image", machine.arch), [], isFrozen)
 			}
 			return
 		}
 		this.state = s
 		this.bytes = kept!
 		this.loaded = s.units[2] as i32
-		this.units = new (Unit | null)[](this.loaded)
+		this.refrozen = false
+		for (const k of 0 ... this.loaded - 1) {
+			this.recs.push(unread)
+			this.chainAt.push(0)
+			this.firsts.push(-1)
+		}
+		for (const i of 0 ... s.titles.length - 1) {
+			this.titled.set(s.titles[i], i)
+		}
 		for (const [k, v, at] of s.veneers) {
 			this.veneers.set(`${k} ${v}`, at)
 			this.filled.set(k, max(this.filled.get(k) ?? 0, at + (machine.veneer.length as u64) - this.island(k)))
@@ -364,13 +428,177 @@ export class Linker {
 
 	/// Links o, in a continued image after the objects it holds; if supplied, made for names wanted (supply), so that a
 	/// continued image unlinks it once the units it holds name none of the names it defines (orphans).
-	add(o: Object, supplied = false) {
+	add(o: Object, supplied = false) { this.adding(o, if (supplied) isSupplied else 0) }
+
+	private adding(o: Object, flags: u64): i32 {
 		if (o.arch != this.machine.arch) {
 			this.errors.push(`${o.name} is of ${o.arch}, not ${this.machine.arch}`)
 		}
-		const u = new Unit(o)
-		u.supplied = supplied
-		this.units.push(u)
+		return this.encode(o, o.symbols.map(s => if (s.binding == Local) -1 else this.name(s.name)), flags)
+	}
+
+	/// Links the unit of name TPDE made, of its record (src/backend/tpde/compiler.hpp, Record), as add does: its
+	/// sections' bytes put in the sink; and defining extraDefs weakly, in a section of its own, and naming extraRefs
+	/// so that they must be defined. A stack map's fixup of a symbol it defines is of a local one of its own, as
+	/// another unit's definition may take the name. Its index.
+	addRecord(name: string, arch: Arch, record: string, extraDefs: string[], extraRefs: string[],
+		supplied: bool): i32 throws CompileError {
+		if (arch != this.machine.arch) {
+			this.errors.push(`${name} is of ${arch}, not ${this.machine.arch}`)
+		}
+		const t = new Reader(record)
+		const s = this.syms
+		s.of = unread
+		try {
+			// Of the symbols, those with a name first, then the extra ones and the local ones, and those of the stack
+			// maps.
+			const n = t.uleb() as i32
+			for (const _ of 1 ... n) {
+				t.raw(t.uleb() as i32)
+				const kind = t.u8()
+				t.uleb()
+				const size = t.uleb()
+				if (kind != Zero) {
+					if (size > ((t.end - t.pos) as u64)) {
+						throw new ParseError("range", t.pos)
+					}
+					t.pos += size as i32
+				}
+			}
+			const fixups = t.pos
+			for (const _ of 1 ... n) {
+				for (const _ of 1 ... (t.uleb() as i32)) {
+					t.uleb()
+					t.u8()
+					t.uleb()
+					t.sleb()
+				}
+			}
+			const symbols = t.pos
+			const all = t.uleb() as i32
+			s.grow(all)
+			let shared = 0
+			for (const j of 0 ... all - 1) {
+				t.raw(t.uleb() as i32)
+				s.binding[j] = t.u8()
+				s.section[j] = t.sleb() as i32
+				s.value[j] = t.uleb()
+				t.uleb()
+				shared += if (s.binding[j] == Local) 0 else 1
+			}
+			const extra = (extraDefs.length + extraRefs.length) as u64
+			let [g, l] = [0, shared + (extra as i32)]
+			for (const j of 0 ... all - 1) {
+				s.at[j] = if (s.binding[j] == Local) l as u64 else g as u64
+				g += if (s.binding[j] == Local) 0 else 1
+				l += if (s.binding[j] == Local) 1 else 0
+			}
+			t.pos = 0
+			t.uleb()
+			const w = this.writer
+			const k = this.push(this.begin(name, n + (if (extraDefs.length > 0) 1 else 0)), this.data.length)
+			let flags = if (supplied) isSupplied else 0
+			for (const i of 0 ... n - 1) {
+				const title = t.raw(t.uleb() as i32)
+				const kind = t.u8()
+				const align = t.uleb()
+				const size = t.uleb()
+				this.section(k, i, kind, size, align, title, "")
+				this.data.push(if (kind == Zero) emptyData
+					else this.sink.putRaw(kind, title, align, "", "", record, t.pos, size as i32))
+				t.pos += if (kind == Zero) 0 else size as i32
+				flags = flags | (if (kind == Debug) isDebugged else if (kind == Kept) isKeeping else 0)
+			}
+			if (extraDefs.length > 0) {
+				this.section(k, n, Const, 0, 1, ".rodata", "")
+				this.data.push(emptyData)
+			}
+			this.fixups(k)
+			const owned: i32[] = []
+			for (const i of 0 ... n - 1) {
+				const maps = this.secName(k, i) == ".llvm_stackmaps"
+				const count = t.uleb()
+				w.uleb(count)
+				for (const _ of 1 ... (count as i32)) {
+					const at = t.uleb()
+					const kind = t.u8()
+					const j = t.uleb() as i32
+					const addend = t.sleb()
+					let sym = s.at[j] as i32
+					if (maps && s.binding[j] != Local && s.section[j] >= 0) {
+						sym = l + owned.length
+						owned.push(j)
+					}
+					const fk = if (maps && kind == Abs64 && this.format.maps != "") Image64 else kind
+					this.fixup(k, i, at, fk, sym, addend)
+				}
+			}
+			if (extraDefs.length > 0) {
+				w.uleb(0)
+			}
+			this.symbolsAt(k)
+			for (const local of [false, true]) {
+				t.pos = symbols
+				t.uleb()
+				for (const _ of 1 ... all) {
+					const len = t.uleb() as i32
+					const from = t.pos
+					t.pos += len
+					const binding = t.u8()
+					const section = t.sleb()
+					const value = t.uleb()
+					const size = t.uleb()
+					if (binding != Local && !local) {
+						this.sharedSym(binding, this.name(record.slice(from, from + len)), "", section, value, size)
+					} else if (binding == Local && local) {
+						this.localSym(section, value, size, record, from, len)
+					}
+				}
+				for (const x of if (local) [] as string[] else extraDefs) {
+					this.sharedSym(Weak, this.name(x), "", n as i64, 0, 0)
+				}
+				for (const x of if (local) [] as string[] else extraRefs) {
+					this.sharedSym(Global, this.name(x), "", -1, 0, 0)
+				}
+			}
+			for (const j of owned) {
+				this.localSym(s.section[j] as i64, s.value[j], 0, "", 0, 0)
+			}
+			this.end(k, shared + (extra as i32), l - shared - (extra as i32) + owned.length, flags)
+			return k
+		} catch (e: ParseError) {
+			throw new CompileError(`${name}: a malformed record`)
+		}
+	}
+
+	/// Unit k's object, as its record has it.
+	readObject(k: i32): Object {
+		const o = new Object(this.called(k), this.machine.arch)
+		const r = this.rec(k)
+		const first = this.firsts[k]
+		for (const i of 0 ... this.secs(k) - 1) {
+			const sec = new Section(this.secName(k, i), this.secKind(k, i))
+			sec.size = this.secSize(k, i)
+			sec.align = this.secAlign(k, i)
+			sec.group = this.secGroup(k, i)
+			if (first >= 0 && first + i < this.data.length) {
+				sec.data = this.data[first + i]
+				sec.order = this.orders.get(first + i) ?? ""
+			}
+			o.sections.push(sec)
+		}
+		const f = this.fr
+		f.reset(this.records, r + this.records.get(r + 16, 4))
+		for (const sec of o.sections) {
+			for (const _ of 1 ... (f.uleb() as i32)) {
+				sec.fixups.push(new Fixup(f.uleb(), f.u8(), f.uleb() as i32, f.sleb()))
+			}
+		}
+		const s = this.decode(k)
+		for (const j of 0 ... s.n - 1) {
+			o.symbols.push(new Symbol(this.symName(j), s.binding[j], s.section[j], s.value[j], s.sizes[j]))
+		}
+		return o
 	}
 
 	/// The names of the objects given that the continued image holds, in order.
@@ -393,15 +621,15 @@ export class Linker {
 			ks.push(k)
 		}
 		const out: string[] = []
-		for (const k of ks) {
+		const t = this.titled.get(name) ?? -1
+		for (const k of if (t < 0) [] as i32[] else ks) {
 			if (!this.keeps(k)) {
 				continue // as all such sections are Kept
 			}
-			const u = this.held(k)
-			for (const i of 0 ... u.object.sections.length - 1) {
-				const sec = u.object.sections[i]
-				if (sec.name == name && u.at[i] != dropped) {
-					out.push(this.bytes.slice(u.at[i], u.at[i] + sec.size))
+			for (const i of 0 ... this.secs(k) - 1) {
+				const at = this.secAt(k, i)
+				if (this.title(k, i) == t && at != dropped) {
+					out.push(this.bytes.slice(at, at + this.secSize(k, i)))
 				}
 			}
 		}
@@ -436,11 +664,11 @@ export class Linker {
 	}
 
 	private symbols(k: i32, of: string): string[] throws CompileError {
-		const u = this.read(k)
+		const s = this.decode(k)
 		const out: string[] = []
-		for (const j of 0 ... u.names.length - 1) {
-			const name = if (u.names[j] >= 0) this.entry(u.names[j]).name else ""
-			if (u.names[j] >= 0 && u.object.symbols[j].section >= 0 && startsWith(name, of)) {
+		for (const j of 0 ... s.shared - 1) {
+			const name = if (s.name[j] >= 0) this.entry(s.name[j]).name else ""
+			if (s.name[j] >= 0 && s.section[j] >= 0 && startsWith(name, of)) {
 				out.push(name)
 			}
 		}
@@ -490,7 +718,7 @@ export class Linker {
 					for (const n of defined) {
 						first.set(n, -1)
 					}
-					this.units.push(new Unit(read(), this.keep))
+					this.adding(read(), if (this.keep) isFrozen else 0)
 				}
 			}
 		})
@@ -512,7 +740,7 @@ export class Linker {
 	/// Whether what it was asked so far changes the image it continues: an object added or removed, or a name exported
 	/// anew.
 	changed(): bool {
-		return this.units.length != this.loaded
+		return this.recs.length != (if (this.loaded > 0) this.loaded else if (this.keep) 1 else 0)
 			|| this.removed.length > 0
 			|| this.exported.some(e => !this.state.exports.includes(e))
 	}
@@ -531,28 +759,17 @@ export class Linker {
 	}
 
 	private make(): Image throws CompileError | Unkept | IoError {
-		// Tables made anew are of a seed of their own, drawn here, as a linker only read of (sections, objects) draws none.
-		if (this.loaded == 0) {
-			try {
-				this.seed = fnv(random(8))
-			} catch (e: IoError) {}
-		}
 		if (this.loaded > 0 && this.libraries.join("\n") != this.state.libraries.join("\n")) {
 			throw new CompileError("the libraries are others")
-		}
-		// A kept image's frozen unit is first, which in one linked anew is made of none at first.
-		if (this.keep && this.loaded == 0) {
-			this.units = [new Unit(new Object("the image", this.machine.arch), true), ...this.units]
 		}
 		for (const k of this.removed) {
 			this.unlink(k)
 		}
 		// Of the units the continued image holds, the groups taken.
 		for (const k of this.state.grouped) {
-			const u = this.held(k)
-			for (const i of 0 ... u.at.length - 1) {
-				const group = u.object.sections[i].group
-				if (group != "" && u.at[i] != dropped && !this.groups.has(group)) {
+			for (const i of 0 ... this.secs(k) - 1) {
+				const group = this.secGroup(k, i)
+				if (group != "" && this.secAt(k, i) != dropped && !this.groups.has(group)) {
 					this.groups.set(group, k)
 				}
 			}
@@ -569,7 +786,7 @@ export class Linker {
 					ks.push(k)
 				}
 			}
-			for (const k of this.loaded ... this.units.length - 1) {
+			for (const k of this.loaded ... this.recs.length - 1) {
 				fix(k)
 			}
 			for (const g of this.touched) {
@@ -584,7 +801,7 @@ export class Linker {
 			sort(ks)
 			return ks
 		}
-		const own = this.plan(dirty(false))
+		const [own, ownNames] = this.plan(dirty(false))
 		const defined = (name: string) => {
 			const g = this.find(name)
 			return g >= 0 && this.entry(g).unit >= 0
@@ -600,7 +817,7 @@ export class Linker {
 		if (this.errors.length > 0) {
 			throw new CompileError(this.errors.join("\n"))
 		}
-		this.units.push(own)
+		const ownK = this.encode(own, ownNames, if (this.keep) isFrozen else 0)
 		const image = new Image(this.machine.arch, this.machine.page)
 		image.gone = this.gone
 		image.libraries = this.libraries
@@ -611,7 +828,7 @@ export class Linker {
 			const n = this.names[g]!
 			// Of a definition held, as it was.
 			const held = n.was != null && !moved(n, n.was!, false) && n.unit < this.loaded
-			n.address = if (n.section < 0) 0 else if (held) n.address else this.held(n.unit).at[n.section] + n.value
+			n.address = if (n.section < 0) 0 else if (held) n.address else this.secAt(n.unit, n.section) + n.value
 		}
 		const bound = (name: string, at: u64) => {
 			const g = this.find(name)
@@ -624,12 +841,12 @@ export class Linker {
 			bound(`__stop_${x}`, run.top)
 		}
 		// The slots and stubs own makes are where it is laid out.
-		for (const f of own.object.sections[1].fixups) {
-			this.names[own.names[f.symbol]]!.slot = own.at[1] + f.at
+		for (const f of own.sections[1].fixups) {
+			this.names[ownNames[f.symbol]]!.slot = this.secAt(ownK, 1) + f.at
 		}
 		const stub = this.machine.stub.length as u64
-		for (const f of own.object.sections[0].fixups) {
-			this.names[own.names[f.symbol]]!.stub = own.at[0] + f.at - f.at % stub
+		for (const f of own.sections[0].fixups) {
+			this.names[ownNames[f.symbol]]!.stub = this.secAt(ownK, 0) + f.at - f.at % stub
 		}
 		this.fix(image, dirty(true))
 		if (this.errors.length > 0) {
@@ -694,7 +911,7 @@ export class Linker {
 		let k = this.loaded
 		let w = 0
 		while (true) {
-			while (k < this.units.length) {
+			while (k < this.recs.length) {
 				this.define(k)
 				k++
 			}
@@ -708,7 +925,7 @@ export class Linker {
 				this.orphans()
 				continue
 			}
-			const lost = gone.map(k => this.held(k).object.name)
+			const lost = gone.map(k => this.called(k))
 			for (const k of gone) {
 				this.unlink(k)
 			}
@@ -719,49 +936,66 @@ export class Linker {
 	/// Unlinks unit k, an object the continued image holds, its room free then, but if it has sections the image has
 	/// for good; the names it defines defined by the others that do, if any. It is then of no name.
 	private unlink(k: i32) {
-		const u = this.read(k)
-		for (const i of 0 ... u.object.sections.length - 1) {
-			const sec = u.object.sections[i]
-			if (u.at[i] != dropped && this.pinned(sec)) {
-				this.errors.push(`${u.object.name} has ${sec.name}, which the image has for good`)
+		const what = this.called(k)
+		const f = this.fr
+		f.reset(this.records, this.rec(k) + this.head(k, 16, 4))
+		for (const i of 0 ... this.secs(k) - 1) {
+			const [at, size] = [this.secAt(k, i), this.secSize(k, i)]
+			const group = this.secGroup(k, i)
+			if (at != dropped && this.pinned(this.secKind(k, i))) {
+				this.errors.push(`${what} has ${this.secName(k, i)}, which the image has for good`)
 			}
-			if (sec.group != "" && this.groups.get(sec.group) == k) {
-				this.groups.delete(sec.group)
+			if (group != "" && this.groups.get(group) == k) {
+				this.groups.delete(group)
 			}
-			if (u.at[i] != 0 && u.at[i] != dropped) {
-				this.free(u.at[i], sec.size)
-				this.places.set(`${key(u.object.name)} ${i}`, u.at[i])
-				if (sec.kind == Code) {
-					this.gone.push([u.at[i], u.at[i] + sec.size])
+			const laid = at != 0 && at != dropped
+			if (laid) {
+				this.free(at, size)
+				this.places.set(`${key(what)} ${i}`, at)
+				if (this.secKind(k, i) == Code) {
+					this.gone.push([at, at + size])
 				}
-				for (const f of sec.fixups) {
-					this.redone.push(u.at[i] + f.at)
+			}
+			for (const _ of 1 ... (f.uleb() as i32)) {
+				const p = at + f.uleb()
+				f.u8()
+				f.uleb()
+				f.sleb()
+				if (laid) {
+					this.redone.push(p)
 				}
 			}
 		}
-		for (const j of 0 ... u.names.length - 1) {
-			if (u.names[j] >= 0) {
-				const n = this.entry(u.names[j])
+		const s = this.decode(k)
+		for (const j of 0 ... s.shared - 1) {
+			if (s.name[j] >= 0) {
+				const n = this.entry(s.name[j])
 				this.unchain(n, k, j)
 				if (n.unit == k) {
 					this.redefine(n)
-				} else if (u.object.symbols[j].binding == Global) {
-					this.lost.push(u.names[j])
+				} else if (s.binding[j] == Global) {
+					this.lost.push(s.name[j])
 				}
 			}
 		}
 		// Its Debug sections stay, as a run is laid out in once; its compile unit, which a debugger reads, one of
 		// nothing, and of no index of names.
 		const runs = this.state.runs
-		for (const d of this.debugs(u.debug)[0].filter(d => runs[d[0]][0] == ".debug_info")) {
+		for (const d of this.debugs(this.debugOf(k))[0].filter(d => runs[d[0]][0] == ".debug_info")) {
 			this.bytes.put(d[1] + 8, 0, 4)
 			this.bytes.put(d[1] + 12, 1, 1) // unitless's code
 			this.unindex(d[1] - runs[d[0]][1].start)
 		}
-		for (const [at, size] of [...u.blocks, ...u.relr, u.debug]) {
+		for (const i of 0 ... 6) {
+			const [at, size] = if (i < 4) this.blockOf(k, i)
+				else if (i < 6) this.relrOf(k).at(i - 4) ?? [0, 0]
+				else this.debugOf(k)
 			this.free(at, size)
 		}
-		this.units[k] = new Unit(new Object("", this.machine.arch))
+		this.recs[k] = 0
+		this.chainAt[k] = 0
+		this.relrs.set(k, [])
+		this.debugAt.set(k, [0, 0])
 		this.changes.push(k)
 	}
 
@@ -787,28 +1021,25 @@ export class Linker {
 
 	/// Whether unit k was supplied, of one held not read as its entry says.
 	private supplied(k: i32): bool {
-		const u = this.units[k]
-		return if (u != null) u.supplied else this.field(k, 8, 4) & supplying != 0
+		return if (this.recs[k] != unread) this.is(k, isSupplied) else this.field(k, 8, 4) & supplying != 0
 	}
 
 	/// Whether unit k has Kept sections, of one held not read as its entry says.
 	private keeps(k: i32): bool {
-		const u = this.units[k]
-		return if (u != null) u.object.sections.some(x => x.kind == Kept) else this.field(k, 8, 4) & keeping != 0
+		return if (this.recs[k] != unread) this.is(k, isKeeping) else this.field(k, 8, 4) & keeping != 0
 	}
 
 	/// Whether no name spare unit k defines is exported, or named so that it must be defined but by spare units, seen
 	/// with k, of which the same holds.
 	private orphan(k: i32, seen: i32[]): bool {
 		seen.push(k)
-		const u = this.read(k)
+		const s = this.decode(k)
 		const namers: i32[] = []
-		for (const j of 0 ... u.names.length - 1) {
-			const s = u.object.symbols[j]
-			if (u.names[j] < 0 || s.section < 0 || u.at[s.section] == dropped) {
+		for (const j of 0 ... s.shared - 1) {
+			if (s.name[j] < 0 || s.section[j] < 0 || this.secAt(k, s.section[j]) == dropped) {
 				continue
 			}
-			const n = this.entry(u.names[j])
+			const n = this.entry(s.name[j])
 			const xs = this.namers(n)
 			if (!xs.every(x => this.spare(x)) || this.exported.includes(n.name) || this.state.exports.includes(n.name)) {
 				return false
@@ -823,78 +1054,74 @@ export class Linker {
 	/// unit a continued image does not hold with a section it has for good. Its Debug sections are dropped if it is
 	/// frozen or they are not of one unit of DWARF 5, and its .debug_names, as the linker makes the index.
 	private define(k: i32) {
-		const u = this.held(k)
-		const o = u.object
-		if (this.loaded > 0 && k >= this.loaded && o.sections.some(s => this.pinned(s))) {
-			this.errors.push(`${o.name} has sections the image has for good`)
-		}
-		const info = o.sections.find(s => s.kind == Debug && s.name == ".debug_info")
-		const head = if (info != null && info.size >= 12) this.sink.read(info.data, 12) else ""
-		const debugged = !u.frozen
-			&& head.length >= 12
-			&& uint(head, 0, 4) + 4 == info!.size
-			&& uint(head, 4, 3) == 0x10005 // version 5, of a compile unit
-		for (const i of 0 ... o.sections.length - 1) {
-			const sec = o.sections[i]
-			if (sec.kind == Debug && (!debugged || sec.name == ".debug_names")) {
-				u.at[i] = dropped
+		const n = this.secs(k)
+		let debugged = false
+		for (const i of 0 ... n - 1) {
+			if (this.loaded > 0 && k >= this.loaded && this.pinned(this.secKind(k, i))) {
+				this.errors.push(`${this.called(k)} has sections the image has for good`)
+				break
 			}
-			if (u.at[i] == dropped) {
+		}
+		for (const i of 0 ... if (this.is(k, isDebugged) && !this.is(k, isFrozen)) n - 1 else -1) {
+			const size = this.secSize(k, i)
+			if (this.secKind(k, i) == Debug && this.secName(k, i) == ".debug_info" && size >= 12) {
+				const head = this.sink.read(this.dataOf(k, i), 12)
+				debugged = head.length >= 12
+					&& uint(head, 0, 4) + 4 == size
+					&& uint(head, 4, 3) == 0x10005 // version 5, of a compile unit
+				break
+			}
+		}
+		for (const i of 0 ... n - 1) {
+			const name = this.secName(k, i)
+			if (this.secKind(k, i) == Debug && (!debugged || name == ".debug_names")) {
+				this.setAt(k, i, dropped)
+			}
+			if (this.secAt(k, i) == dropped) {
 				continue // a kept object's, whose group another has
 			}
-			const group = sec.group
+			const group = this.secGroup(k, i)
 			if (group != "") {
 				const owner = this.groups.get(group) ?? k
 				this.groups.set(group, owner)
 				if (owner != k) {
-					u.at[i] = dropped
+					this.setAt(k, i, dropped)
 					continue
 				}
 			}
-			if (identifier(sec.name)) {
+			if (identifier(name)) {
 				// Its bounds settled anew: a continued image of no sections of its name has them as 0.
 				for (const end of ["start", "stop"]) {
-					const g = this.find(`__${end}_${sec.name}`)
+					const g = this.find(`__${end}_${name}`)
 					if (g >= 0) {
 						this.entry(g)
 					}
 				}
 			}
-			if (sec.name == ".llvm_stackmaps" && this.format.maps != "") {
-				for (const f of sec.fixups.filter(f => f.kind == Abs64)) {
-					f.kind = Image64
-				}
-			}
-			if (sec.kind == Const && sec.fixups.some(f => f.kind == Abs64) && !this.state.pointed.includes(sec.name)) {
-				this.state.pointed.push(sec.name)
-			}
 		}
-		if (this.keep) {
-			ordered(o)
-		}
-		u.names = o.symbols.map(s => if (s.binding == Local) -1 else this.name(s.name))
 		this.chained(k)
-		for (const j of 0 ... o.symbols.length - 1) {
-			const s = o.symbols[j]
-			const g = u.names[j]
+		const s = this.decode(k)
+		for (const j of 0 ... s.shared - 1) {
+			const g = s.name[j]
 			if (g < 0) {
 				continue
 			}
-			const n = this.names[g]!
-			if (s.section >= 0 && u.at[s.section] != dropped) {
-				if (n.unit < 0 || n.weak && s.binding == Global) {
+			const n = this.entry(g)
+			const binding = s.binding[j]
+			if (s.section[j] >= 0 && this.secAt(k, s.section[j]) != dropped) {
+				if (n.unit < 0 || n.weak && binding == Global) {
 					if (n.unit == 0 && this.loaded > 0) {
-						this.errors.push(`${s.name} of ${o.name} is defined for good`)
+						this.errors.push(`${n.name} of ${this.called(k)} is defined for good`)
 					}
 					n.unit = k
-					n.section = s.section
-					n.value = s.value
-					n.weak = s.binding == Weak
+					n.section = s.section[j]
+					n.value = s.value[j]
+					n.weak = binding == Weak
 					n.library = -1
-				} else if (!n.weak && s.binding == Global) {
-					this.errors.push(`${s.name} is defined in ${this.held(n.unit).object.name} and ${o.name}`)
+				} else if (!n.weak && binding == Global) {
+					this.errors.push(`${n.name} is defined in ${this.called(n.unit)} and ${this.called(k)}`)
 				}
-			} else if (s.binding == Global && n.namer < 0) {
+			} else if (binding == Global && n.namer < 0) {
 				// Also for a definition in a dropped section, which the sections taken for it need not hold.
 				n.namer = k
 				this.wanted.push(g)
@@ -928,7 +1155,7 @@ export class Linker {
 			const namers = this.namers(n)
 			const k = if (n.namer >= 0) n.namer else namers.find(k => k >= this.loaded || this.frozen(k)) ?? -1
 			if (k >= 0) {
-				this.errors.push(`${n.name} is not defined, but ${this.held(k).object.name} names it`)
+				this.errors.push(`${n.name} is not defined, but ${this.called(k)} names it`)
 			} else {
 				gone.push(...namers.filter(k => !gone.includes(k)))
 			}
@@ -947,21 +1174,20 @@ export class Linker {
 			this.bounded.push(x)
 		}
 		let laid = this.state.sections.includes(x)
-		for (const k of 0 ... this.units.length - 1) {
-			const u = this.held(k)
-			for (const i of 0 ... u.object.sections.length - 1) {
-				const sec = u.object.sections[i]
-				if (sec.name != x || u.at[i] == dropped) {
+		const t = this.titled.get(x) ?? -1
+		for (const k of 0 ... if (t < 0) -1 else this.recs.length - 1) {
+			for (const i of 0 ... this.secs(k) - 1) {
+				if (this.title(k, i) != t || this.secAt(k, i) == dropped) {
 					continue
 				}
-				laid = laid || u.at[i] != 0
-				if (n.unit >= 0 && this.kind(this.held(n.unit).object.sections[n.section]) != this.kind(sec)) {
-					this.errors.push(`${n.name} bounds sections of several kinds, as that of ${u.object.name}`)
+				laid = laid || this.secAt(k, i) != 0
+				if (n.unit >= 0 && this.kind(n.unit, n.section) != this.kind(k, i)) {
+					this.errors.push(`${n.name} bounds sections of several kinds, as that of ${this.called(k)}`)
 				}
 				if (stop || n.unit < 0) {
 					n.unit = k
 					n.section = i
-					n.value = if (stop) sec.size else 0
+					n.value = if (stop) this.secSize(k, i) else 0
 				}
 			}
 		}
@@ -976,51 +1202,55 @@ export class Linker {
 	/// The linker's own unit: a slot for each name a fixup reaches through one, and a stub, and its slot, for each
 	/// import a call reaches, but those the image has. Their fixups reach a name by a weak symbol, so that the slot of
 	/// one a continued image no longer has is 0.
-	private plan(ks: i32[]): Unit {
+	private plan(ks: i32[]): [Object, i32[]] {
 		const stubs = new Section("stubs", Code)
 		const slots = new Section("slots", Data)
 		stubs.align = 4
 		slots.align = 8
 		this.shared = this.names.length
-		const own = new Unit(new Object("linker", this.machine.arch), this.keep)
-		own.object.sections = [stubs, slots]
-		own.at = [0, 0]
+		const own = new Object("linker", this.machine.arch)
+		const names: i32[] = []
+		own.sections = [stubs, slots]
 		let code = ""
 		for (const k of [...this.state.grouped, ...ks.filter(k => k >= this.loaded)]) {
-			const u = this.held(k)
-			for (const i of 0 ... u.at.length - 1) {
-				const group = u.object.sections[i].group
-				if (u.at[i] == dropped && group != "" && !this.groups.has(group)) {
+			for (const i of 0 ... this.secs(k) - 1) {
+				const group = this.secGroup(k, i)
+				if (this.secAt(k, i) == dropped && group != "" && !this.groups.has(group)) {
 					// A kept object's, whose bytes are gone, or an added one's, of a group no object has now, as the unit
 					// taken is unlinked.
-					this.errors.push(`${u.object.name} has ${group}, which no object has now`)
+					this.errors.push(`${this.called(k)} has ${group}, which no object has now`)
 				}
 			}
 		}
 		for (const k of ks) {
-			const u = this.read(k)
-			const o = u.object
-			for (const i of 0 ... o.sections.length - 1) {
-				if (u.at[i] == dropped) {
-					continue
-				}
-				for (const f of o.sections[i].fixups) {
-					const slot = slotted(f.kind)
-					if (u.names[f.symbol] < 0 && slot) {
-						this.unshared(k, f.symbol)
+			const s = this.decode(k)
+			const f = this.fr
+		f.reset(this.records, this.rec(k) + this.head(k, 16, 4))
+			for (const i of 0 ... this.secs(k) - 1) {
+				const laid = this.secAt(k, i) != dropped
+				for (const _ of 1 ... (f.uleb() as i32)) {
+					f.uleb()
+					const kind = f.u8()
+					const symbol = f.uleb() as i32
+					f.sleb()
+					const slot = slotted(kind)
+					if (!laid || !this.again(k, s, symbol, kind)) {
+						continue
+					} else if (s.name[symbol] < 0 && slot) {
+						this.unshared(k, symbol)
 					}
-					const g = u.names[f.symbol]
+					const g = s.name[symbol]
 					if (g < 0) {
 						continue
 					}
 					const n = this.entry(g)
-					const call = this.stubbed(f.kind, n)
+					const call = this.stubbed(kind, n)
 					if (!((slot || call) && n.slot == 0 || call && n.stub == 0)) {
 						continue
 					}
-					const j = own.names.length
-					own.names.push(g)
-					own.object.symbols.push(new Symbol(n.name, Weak))
+					const j = names.length
+					names.push(g)
+					own.symbols.push(new Symbol(n.name, Weak))
 					if (n.slot == 0) {
 						n.slot = planned
 						slots.fixups.push(new Fixup(8 * (slots.fixups.length as u64), Abs64, j, 0))
@@ -1040,22 +1270,22 @@ export class Linker {
 		slots.size = 8 * (slots.fixups.length as u64)
 		this.sink.put(stubs, code)
 		this.sink.put(slots, String.fromBytes(new u8[](slots.size as i32)))
-		return own
+		return [own, names]
 	}
 
-	/// Makes local symbol i of unit k a Name of its own, not shared, as a slot needs one.
+	/// Makes local symbol i of unit k, the one decoded last, a Name of its own, not shared, as a slot needs one.
 	private unshared(k: i32, i: i32) {
-		const u = this.held(k)
-		const s = u.object.symbols[i]
-		if (s.section < 0 || u.at[s.section] == dropped) {
-			this.errors.push(`${u.object.name}: a slot of ${s.name} refers to a section that is not linked`)
+		const s = this.syms
+		if (s.section[i] < 0 || this.secAt(k, s.section[i]) == dropped) {
+			this.errors.push(`${this.called(k)}: a slot of ${this.symName(i)} refers to a section that is not linked`)
 			return
 		}
-		const n = new Name(s.name)
+		const n = new Name(this.symName(i))
 		n.unit = k
-		n.section = s.section
-		n.value = s.value
-		u.names[i] = this.names.length
+		n.section = s.section[i]
+		n.value = s.value[i]
+		s.name[i] = this.names.length
+		this.locals.set((k as i64) << 32 | (i as i64), this.names.length)
 		this.touched.push(this.names.length)
 		this.names.push(n)
 	}
@@ -1068,43 +1298,46 @@ export class Linker {
 
 	/// The kind sec is laid out as: Data for a Const one of a name of which one holds a pointer, which who loads the
 	/// image sets, or in a kept image did, so that those of a name stay together.
-	private kind(sec: Section): u8 {
-		return if (sec.kind == Const && this.state.pointed.includes(sec.name)) Data else sec.kind
+	private kind(k: i32, i: i32): u8 {
+		const kind = this.secKind(k, i)
+		return if (kind == Const && this.state.pointed.includes(this.secName(k, i))) Data else kind
 	}
 
 	/// Whether sec is laid out for good in a kept image, and the object of it with it: an Init or Thread one, which the
 	/// image has as one.
-	private pinned(sec: Section): bool { return sec.kind == Init || sec.kind == Thread }
+	private pinned(kind: u8): bool { return kind == Init || kind == Thread }
 
 	/// Lays the sections out from base on, each region of kinds a segment: those of a kind and name together, by their
 	/// order, after those of the kinds and names before; in a continued image, those of the units not held where there
 	/// is room for them as one.
 	private layout(base: u64, image: Image) throws CompileError {
-		const index = new HashMap[string, i32]()
+		const index = new HashMap[u64, i32]()
 		const runs: [u8, string, i64[]][] = []
-		for (const k of this.loaded ... this.units.length - 1) {
-			const u = this.held(k)
-			for (const i of 0 ... u.object.sections.length - 1) {
-				const sec = u.object.sections[i]
-				if (u.at[i] != dropped) {
-					const key = sec.name + chr(this.kind(sec))
+		for (const k of this.loaded ... this.recs.length - 1) {
+			for (const i of 0 ... this.secs(k) - 1) {
+				if (this.secAt(k, i) != dropped) {
+					const kind = this.kind(k, i)
+					const key = (this.title(k, i) as u64) << 8 | (kind as u64)
 					const r = index.get(key) ?? runs.length
 					if (r == runs.length) {
 						index.set(key, r)
-						runs.push([this.kind(sec), sec.name, []])
+						runs.push([kind, this.secName(k, i), []])
 					}
 					runs[r][2].push((k as i64) << 32 | (i as i64))
 				}
 			}
 		}
-		const sec = (ref: i64) => this.held((ref >> 32) as i32).object.sections[ref & 0xffffffff]
-		for (const r of runs.filter(r => r[2].some(ref => sec(ref).order != ""))) {
-			stableSort(r[2], (a: i64, b: i64) => sec(a).order < sec(b).order)
+		// Of a section ref, unit k << 32 | i, its unit and index.
+		const unit = (ref: i64) => (ref >> 32) as i32
+		const at = (ref: i64) => (ref & 0xffffffff) as i32
+		const order = (ref: i64) => this.orderOf(unit(ref), at(ref))
+		for (const r of runs.filter(r => r[2].some(ref => order(ref) != ""))) {
+			stableSort(r[2], (a: i64, b: i64) => order(a) < order(b))
 		}
 		const sized = (todo: i64[]) => {
 			let size: u64 = 0
 			for (const ref of todo) {
-				size += sec(ref).size
+				size += this.secSize(unit(ref), at(ref))
 			}
 			return size
 		}
@@ -1140,7 +1373,8 @@ export class Linker {
 			// Before it, the run of the rebases, of the pointers of the data, and of the unwinder's table, made once there
 			// are those.
 			if (this.keep && regions[r][0] == Const) {
-				const has = (kinds: u8[]) => runs.some(e => kinds.includes(e[0]) && e[2].some(ref => sec(ref).size > 0))
+				const has = (kinds: u8[]) => runs.some(e => kinds.includes(e[0])
+					&& e[2].some(ref => this.secSize(unit(ref), at(ref)) > 0))
 				this.run(region, rebasing, has([Data, Init, Thread]))
 				const hdr = if (this.format.tables) this.run(region, unwinding, has([Unwind])) else null
 				image.hdr = if (hdr != null) [hdr.start, hdr.cap] else [0, 0]
@@ -1148,21 +1382,23 @@ export class Linker {
 			for (const j of 1 ... lanes.length - 1) {
 				const [kind, name, size] = lanes[j]
 				// Taken from the top, its gap to the page no hole, so that no section, as a Thread one, goes there.
-				const at = alignUp(region.top, 4096)
+				const page = alignUp(region.top, 4096)
 				if (size > 0
 					&& regions[r].includes(kind)
 					&& !this.bounded.includes(name)
 					&& !(kind == Const && this.state.pointed.includes(name))
-					&& this.take(region, region.top, at + size - region.top)) {
-					this.bytes.adopt(at, this.sink.take(j))
-					adopted[j] = at
-					laid.push([name, kind, at, at + size])
+					&& this.take(region, region.top, page + size - region.top)) {
+					this.bytes.adopt(page, this.sink.take(j))
+					adopted[j] = page
+					laid.push([name, kind, page, page + size])
 				}
 			}
 			let end = if (regions[r][0] == Zero) region.start else region.top
 			for (const kind of regions[r]) {
 				for (const [rk, name, all] of runs) {
-					const todo = if (rk == kind) all.filter(ref => adopted[sec(ref).data.region as i32] == 0) else []
+					const todo = if (rk == kind)
+						all.filter(ref => adopted[this.dataOf(unit(ref), at(ref)).region as i32] == 0)
+						else []
 					if (todo.length == 0) {
 						continue
 					}
@@ -1178,7 +1414,7 @@ export class Linker {
 							const [first, _, most] = image.thread
 							let align = most
 							for (const ref of todo) {
-								align = max(align, sec(ref).align)
+								align = max(align, this.secAlign(unit(ref), at(ref)))
 							}
 							image.thread = [if (image.thread[1] == 0) from else first, to, align]
 						}
@@ -1236,20 +1472,21 @@ export class Linker {
 		}
 		image.bytes = this.bytes
 		image.bytes.length = file
-		for (const k of this.loaded ... this.units.length - 1) {
-			const u = this.held(k)
-			for (const i of 0 ... u.object.sections.length - 1) {
-				const d = u.object.sections[i].data
-				if (u.at[i] != dropped && adopted[d.region as i32] > 0) {
-					u.at[i] = adopted[d.region as i32] + d.off // of no Debug section, which index reads
-				} else if (u.at[i] != dropped) {
-					this.sink.copyTo(d, image.bytes, u.at[i])
+		for (const k of this.loaded ... this.recs.length - 1) {
+			for (const i of 0 ... this.secs(k) - 1) {
+				const d = this.dataOf(k, i)
+				if (this.secAt(k, i) != dropped && adopted[d.region as i32] > 0) {
+					this.setAt(k, i, adopted[d.region as i32] + d.off) // of no Debug section, which index reads
+				} else if (this.secAt(k, i) != dropped) {
+					this.sink.copyTo(d, image.bytes, this.secAt(k, i))
 				}
 			}
 		}
 		if (this.owns) {
 			this.sink.clear()
 		}
+		this.data = []
+		this.orders = new HashMap[i32, string]()
 	}
 
 	/// Lays the sections refs out one after another in region r, where room puts them, around its islands; the bytes
@@ -1257,16 +1494,17 @@ export class Linker {
 	/// unlinks where that one's of its index was, if there is room there, so that what it defines stays where it was.
 	/// From and to where.
 	private place(r: Region, all: i64[]): [u64, u64][] throws CompileError {
-		const sec = (ref: i64) => this.held((ref >> 32) as i32).object.sections[ref & 0xffffffff]
+		const [unit, index] = [(ref: i64) => (ref >> 32) as i32, (ref: i64) => (ref & 0xffffffff) as i32]
+		const size = (ref: i64) => this.secSize(unit(ref), index(ref))
+		const align = (ref: i64) => this.secAlign(unit(ref), index(ref))
 		const out: [u64, u64][] = []
 		const refs = if (this.places.size == 0) all else all.filter(ref => {
-			const u = this.held((ref >> 32) as i32)
-			const at = this.places.get(`${key(u.object.name)} ${ref & 0xffffffff}`) ?? 0
-			if (at % sec(ref).align != 0 || !this.take(r, at, sec(ref).size)) {
+			const at = this.places.get(`${key(this.called(unit(ref)))} ${index(ref)}`) ?? 0
+			if (at % align(ref) != 0 || !this.take(r, at, size(ref))) {
 				return true
 			}
-			u.at[ref & 0xffffffff] = at
-			out.push([at, at + sec(ref).size])
+			this.setAt(unit(ref), index(ref), at)
+			out.push([at, at + size(ref)])
 			return false
 		})
 		if (refs.length == 0) {
@@ -1275,23 +1513,23 @@ export class Linker {
 		const end = (from: u64) => {
 			let at = from
 			for (const ref of refs) {
-				at = this.skip(r, alignUp(at, sec(ref).align), sec(ref).size) + sec(ref).size
+				at = this.skip(r, alignUp(at, align(ref)), size(ref)) + size(ref)
 			}
 			return at
 		}
-		let at = this.room(r, sec(refs[0]).align, end, sec(refs[0]).name)
+		let at = this.room(r, align(refs[0]), end, this.secName(unit(refs[0]), index(refs[0])))
 		for (const ref of refs) {
-			if (sec(ref).size > span - island && this.islands(r)) {
-				throw new CompileError(`${this.held((ref >> 32) as i32).object.name}: ${sec(ref).name} is too big for its calls`)
+			if (size(ref) > span - island && this.islands(r)) {
+				throw new CompileError(`${this.called(unit(ref))}: ${this.secName(unit(ref), index(ref))} is too big for its calls`)
 			}
-			const to = this.skip(r, alignUp(at, sec(ref).align), sec(ref).size)
-			if (sec(ref).kind != Zero) {
+			const to = this.skip(r, alignUp(at, align(ref)), size(ref))
+			if (this.secKind(unit(ref), index(ref)) != Zero) {
 				this.bytes.set(at, zeros((to - at) as i32))
 			}
-			this.held((ref >> 32) as i32).at[ref & 0xffffffff] = to
-			at = to + sec(ref).size
+			this.setAt(unit(ref), index(ref), to)
+			at = to + size(ref)
 		}
-		out.push([this.held((refs[0] >> 32) as i32).at[refs[0] & 0xffffffff], at])
+		out.push([this.secAt(unit(refs[0]), index(refs[0])), at])
 		return out
 	}
 
@@ -1336,8 +1574,8 @@ export class Linker {
 	private index(r: Region) throws CompileError {
 		const stack = this.state.indexes
 		let entries: names.Entry[] = []
-		for (const k of this.loaded ... this.units.length - 1) {
-			entries.push(...this.unitIndex(this.held(k)))
+		for (const k of this.loaded ... this.recs.length - 1) {
+			entries.push(...this.unitIndex(k))
 		}
 		if (entries.length == 0) {
 			return
@@ -1358,41 +1596,51 @@ export class Linker {
 		stack.push([at, size])
 	}
 
-	/// The entries of the index of names of unit u, linked now, of its compile unit where it is laid out; none if it
+	/// The entries of the index of names of unit k, linked now, of its compile unit where it is laid out; none if it
 	/// has no index or compile unit.
-	private unitIndex(u: Unit): names.Entry[] {
-		const sections = u.object.sections
-		const titles = sections.map(s => s.name)
-		const [x, info] = [titles.indexOf(".debug_names"), titles.indexOf(".debug_info")]
-		if (x < 0 || info < 0 || u.at[info] == dropped) {
+	private unitIndex(k: i32): names.Entry[] {
+		if (!this.is(k, isDebugged)) {
 			return []
 		}
-		const fixups = new HashMap[u64, Fixup]()
-		for (const f of sections[x].fixups) {
-			fixups.set(f.at, f)
+		const titles: string[] = []
+		for (const i of 0 ... this.secs(k) - 1) {
+			titles.push(this.secName(k, i))
 		}
-		const origin = (i: i32) => this.debugRun(sections[i].name)!.start
+		const [x, info] = [titles.indexOf(".debug_names"), titles.indexOf(".debug_info")]
+		if (x < 0 || info < 0 || this.secAt(k, info) == dropped) {
+			return []
+		}
+		// Of each field of the index with a fixup, its symbol and addend.
+		const fixups = new HashMap[u64, [i32, i64]]()
+		const [f, n] = this.fixupsOf(k, x)
+		for (const _ of 1 ... n) {
+			const at = f.uleb()
+			f.u8()
+			fixups.set(at, [f.uleb() as i32, f.sleb()])
+		}
+		const s = this.decode(k)
+		const origin = (i: i32) => this.debugRun(titles[i])!.start
 		// The bytes of the sections it reads, once each.
 		const held = new HashMap[i32, string]()
 		const bytes = (i: i32) => {
 			if (!held.has(i)) {
-				held.set(i, this.sink.read(sections[i].data))
+				held.set(i, this.sink.read(this.dataOf(k, i)))
 			}
 			return held.get(i)!
 		}
 		try {
 			// A name's string is where the symbol of its field's fixup is; the compile unit is the one (define).
 			return names.read(bytes(x), (at, _) => {
-				const f = fixups.get(at as u64)
-				const i = if (f != null) u.object.symbols[f!.symbol].section else -1
-				if (i < 0 || u.at[i] == dropped) {
+				const fx = fixups.get(at as u64)
+				const i = if (fx != null) s.section[fx![0]] else -1
+				if (i < 0 || this.secAt(k, i) == dropped) {
 					throw new ParseError("range", at)
 				}
-				const off = u.object.symbols[f!.symbol].value + (f!.addend as u64)
-				return [str(bytes(i), off as i32), u.at[i] + off - origin(i)]
-			}, (at, _) => u.at[info] - origin(info))
+				const off = s.value[fx![0]] + (fx![1] as u64)
+				return [str(bytes(i), off as i32), this.secAt(k, i) + off - origin(i)]
+			}, (at, _) => this.secAt(k, info) - origin(info))
 		} catch (e: ParseError) {
-			this.errors.push(`${u.object.name}: its .debug_names is not one the linker reads`)
+			this.errors.push(`${this.called(k)}: its .debug_names is not one the linker reads`)
 			return []
 		}
 	}
@@ -1444,25 +1692,31 @@ export class Linker {
 		}
 	}
 
-	/// Of unit u, the bytes of its block of its Debug sections (debugged).
-	private debugBlock(u: Unit): string {
-		const sections = u.object.sections
+	/// Of unit k, the bytes of its block of its Debug sections (debugged).
+	private debugBlock(k: i32): string {
 		const titles = this.state.runs.map(e => e[0])
 		// Per section, its index here plus 1, 0 if it is none of them.
-		const index = new i32[](sections.length)
+		const index = new i32[](this.secs(k))
 		const listed: [i32, u64, u64][] = []
-		for (const i of 0 ... sections.length - 1) {
-			if (sections[i].kind == Debug && u.at[i] != dropped) {
-				listed.push([titles.indexOf(sections[i].name), u.at[i], sections[i].size])
+		for (const i of 0 ... this.secs(k) - 1) {
+			if (this.secKind(k, i) == Debug && this.secAt(k, i) != dropped) {
+				listed.push([titles.indexOf(this.secName(k, i)), this.secAt(k, i), this.secSize(k, i)])
 				index[i] = listed.length
 			}
 		}
 		const fixups: [i32, u64, i32, i64][] = []
-		for (const i of 0 ... sections.length - 1) {
-			for (const f of if (index[i] > 0) sections[i].fixups else []) {
-				const sym = u.object.symbols[f.symbol]
-				if (f.kind == Image32 && sym.section >= 0 && index[sym.section] > 0) {
-					fixups.push([index[i] - 1, f.at, index[sym.section] - 1, f.addend + (sym.value as i64)])
+		const s = this.decode(k)
+		const f = this.fr
+		f.reset(this.records, this.rec(k) + this.head(k, 16, 4))
+		for (const i of 0 ... this.secs(k) - 1) {
+			for (const _ of 1 ... (f.uleb() as i32)) {
+				const at = f.uleb()
+				const kind = f.u8()
+				const sym = f.uleb() as i32
+				const addend = f.sleb()
+				const j = s.section[sym]
+				if (index[i] > 0 && kind == Image32 && j >= 0 && index[j] > 0) {
+					fixups.push([index[i] - 1, at, index[j] - 1, addend + (s.value[sym] as i64)])
 				}
 			}
 		}
@@ -1503,8 +1757,7 @@ export class Linker {
 		const moved = new HashMap[u64, u64]()
 		const held: [i32, [i32, u64, u64][], [i32, u64, i32, i64][]][] = []
 		for (const k of 1 ... this.loaded - 1) {
-			const u = this.units[k]
-			const block: [u64, u64] = if (u != null) u.debug else [this.field(k, 72, 8), this.field(k, 80, 4)]
+			const block = this.debugOf(k)
 			if (block[1] > 0) {
 				const [sections, fixups] = this.debugs(block)
 				held.push([k, sections, fixups])
@@ -1545,9 +1798,7 @@ export class Linker {
 			const size = blocks[h].length as u64
 			this.bytes.put(this.entryAt(k) + 72, at, 8)
 			this.bytes.put(this.entryAt(k) + 80, size, 4)
-			if (this.units[k] != null) {
-				this.units[k]!.debug = [at, size]
-			}
+			this.debugAt.set(k, [at, size])
 			at += size
 		}
 		// The index of names, one now, of its names' strings anew, as the units' are where those of no unit were.
@@ -1715,51 +1966,62 @@ export class Linker {
 	private fix(image: Image, ks: i32[]) throws CompileError {
 		const word = new u8[](8) // where a fixup is set, of the 8 bytes at its address
 		for (const k of ks) {
-			const u = this.read(k)
-			const o = u.object
 			const words: u64[] = []
+			const n = this.secs(k)
+			const hasDebug = this.is(k, isDebugged)
 			// Per section, what its address is from: of a Debug one, its run's start.
-			const origins = o.sections.map(x => {
-				const run = if (x.kind == Debug) this.debugRun(x.name) else null
-				return if (run != null) run!.start else 0
-			})
-			for (const i of 0 ... o.sections.length - 1) {
-				if (u.at[i] == dropped) {
-					continue
+			const origins: u64[] = []
+			if (hasDebug) {
+				for (const i of 0 ... n - 1) {
+					const run = if (this.secKind(k, i) == Debug) this.debugRun(this.secName(k, i)) else null
+					origins.push(if (run != null) run!.start else 0)
 				}
-				const debug = o.sections[i].kind == Debug
-				for (const f of o.sections[i].fixups) {
-					const p = u.at[i] + f.at
+			}
+			const sy = this.decode(k)
+			const r = this.fr
+			r.reset(this.records, this.rec(k) + this.head(k, 16, 4))
+			for (const i of 0 ... n - 1) {
+				const base = this.secAt(k, i)
+				const debug = hasDebug && this.secKind(k, i) == Debug
+				for (const _ of 1 ... (r.uleb() as i32)) {
+					const at = r.uleb()
+					const fk = r.u8()
+					const symbol = r.uleb() as i32
+					const addend = r.sleb()
+					if (base == dropped || !this.again(k, sy, symbol, fk)) {
+						continue
+					}
+					const p = base + at
 					this.redone.push(p)
-					const stays = u.frozen && this.stable(u, f, p)
-					const g = u.names[f.symbol]
+					const g = sy.name[symbol]
+					const stays = this.frozen(k) && this.stable(fk, g, p)
 					let s: u64 = 0
 					let inside = true
 					if (g < 0) {
-						const sym = o.symbols[f.symbol]
-						const gone = sym.section < 0 || u.at[sym.section] == dropped
-						if (gone && (debug || sym.section >= 0 && o.sections[i].kind == Unwind)) {
+						const section = sy.section[symbol]
+						const gone = section < 0 || this.secAt(k, section) == dropped
+						if (gone && (debug || section >= 0 && this.secKind(k, i) == Unwind)) {
 							continue // the rules of a dropped function, which unwind nothing
 						}
 						if (gone) {
-							throw new CompileError(`${place(o, i, f)} refers to a section that is not linked`)
+							throw new CompileError(`${this.where(k, i, at)} refers to a section that is not linked`)
 						}
-						s = u.at[sym.section] + sym.value - origins[sym.section]
+						s = this.secAt(k, section) + sy.value[symbol] - (if (hasDebug) origins[section] else 0)
 					} else {
 						const n = this.entry(g)
 						if (debug && n.unit < 0) {
 							continue
-						} else if (slotted(f.kind)) {
+						} else if (slotted(fk)) {
 							s = n.slot
-						} else if (this.stubbed(f.kind, n) && p != n.slot) {
+						} else if (this.stubbed(fk, n) && p != n.slot) {
 							// a slot holds the import itself
 							s = n.stub
 						} else if (n.unit >= 0) {
 							s = n.address
 						} else {
 							inside = false
-							if (f.kind != Abs64) {
-								throw new CompileError(`${place(o, i, f)} reaches ${n.name} relative to itself, but it is not in the image`)
+							if (fk != Abs64) {
+								throw new CompileError(`${this.where(k, i, at)} reaches ${n.name} relative to itself, but it is not in the image`)
 							}
 							if (n.library >= 0) {
 								image.binds.push({
@@ -1767,48 +2029,48 @@ export class Linker {
 									library: n.library,
 									name: n.name,
 									weak: n.namer < 0 && this.first(n, l => l & (defining | strong) == strong) == 0,
-									addend: f.addend
+									addend: addend
 								})
 							}
 						}
 					}
-					const kind = this.kind(o.sections[i])
-					if ((f.kind == Abs64 || f.kind == Desc) && kind != Data && kind != Init && kind != Thread) {
-						throw new CompileError(`${place(o, i, f)} is a pointer in bytes that are not written`)
+					const kind = this.kind(k, i)
+					if ((fk == Abs64 || fk == Desc) && kind != Data && kind != Init && kind != Thread) {
+						throw new CompileError(`${this.where(k, i, at)} is a pointer in bytes that are not written`)
 					}
-					if (f.kind == Desc) {
+					if (fk == Desc) {
 						if (s < image.thread[0] || s >= image.thread[1]) {
-							throw new CompileError(`${place(o, i, f)} describes bytes that are no thread's own`)
+							throw new CompileError(`${this.where(k, i, at)} describes bytes that are no thread's own`)
 						}
-						image.descs.push([p, s + (f.addend as u64) - image.thread[0]])
-						if (stays) {
-							u.encoded = "" // the image no longer keeps the fixup
+						image.descs.push([p, s + (addend as u64) - image.thread[0]])
+						if (stays && k == 0) {
+							this.refrozen = true // the image no longer keeps the fixup
 						}
 						continue
 					}
-					if (inside && f.kind == Abs64 && this.keep && p % 8 == 0) {
+					if (inside && fk == Abs64 && this.keep && p % 8 == 0) {
 						words.push(p)
-					} else if (inside && f.kind == Abs64) {
+					} else if (inside && fk == Abs64) {
 						image.rebases.push(p)
 					}
-					const v = s + (f.addend as u64) - (if (f.kind == Thread32) image.thread[0] else 0)
+					const v = s + (addend as u64) - (if (fk == Thread32) image.thread[0] else 0)
 					put(word, 0, image.bytes.get(p, 8), 8)
-					if (!this.apply(word, 0, f.kind, v, p)) {
-						const w = if (f.kind == Call) this.veneer(v, p, image) else 0
+					if (!this.apply(word, 0, fk, v, p)) {
+						const w = if (fk == Call) this.veneer(v, p, image) else 0
 						if (w == 0 || !this.apply(word, 0, Call, w, p)) {
-							throw new CompileError(`${place(o, i, f)} cannot reach its symbol`)
+							throw new CompileError(`${this.where(k, i, at)} cannot reach its symbol`)
 						}
 						this.veneered.set(p, true)
 					}
 					image.bytes.put(p, get(word, 0, 8), 8)
-					if (stays && !this.veneered.has(p)) {
-						u.encoded = ""
+					if (stays && k == 0 && !this.veneered.has(p)) {
+						this.refrozen = true
 					}
 				}
 			}
 			if (this.keep) {
 				sort(words)
-				this.rebased(u, 0, words)
+				this.rebased(k, 0, words)
 				if (k > 0 && k < this.loaded) {
 					this.changes.push(k)
 				}
@@ -1816,29 +2078,35 @@ export class Linker {
 		}
 	}
 
-	/// Makes u's block i of the rebases' run the RELR of words, ascending: none if there are none.
-	private rebased(u: Unit, i: i32, words: u64[]) throws CompileError {
-		while (u.relr.length <= i) {
-			u.relr.push([0, 0])
+	/// Makes unit k's block i of the rebases' run the RELR of words, ascending: none if there are none.
+	private rebased(k: i32, i: i32, words: u64[]) throws CompileError {
+		if (words.length == 0 && k >= this.loaded && !this.relrs.has(k)) {
+			return
 		}
-		this.free(u.relr[i][0], u.relr[i][1])
+		const was = this.relrOf(k)
+		const blocks: [u64, u64][] = [was.at(0) ?? [0, 0], was.at(1) ?? [0, 0]]
 		const b = relr(words)
-		u.relr[i] = if (b == "") [0, 0] else this.block(this.state.runs.find(e => e[0] == rebasing)![1], b, "rebases")
+		if (b == "" && blocks[i][1] == 0) {
+			return
+		}
+		this.free(blocks[i][0], blocks[i][1])
+		blocks[i] = if (b == "") [0, 0] else this.block(this.state.runs.find(e => e[0] == rebasing)![1], b, "rebases")
+		this.relrs.set(k, blocks)
 	}
 
-	/// Whether fixup f, at p, of a frozen unit is set for good: if it reaches a local symbol or a local's unshared
-	/// name, a name a frozen unit's section defines, a slot, or a stub; and not through a veneer.
-	private stable(u: Unit, f: Fixup, p: u64): bool {
+	/// Whether a fixup of kind, of the Name of index g, -1 of none, at p, of a frozen unit is set for good: if it
+	/// reaches a local symbol or a local's unshared name, a name a frozen unit's section defines, a slot, or a stub;
+	/// and not through a veneer.
+	private stable(kind: u8, g: i32, p: u64): bool {
 		if (this.veneered.has(p)) {
 			return false
 		}
-		const g = u.names[f.symbol]
 		if (g < 0) {
 			return true
 		}
 		const n = this.entry(g)
-		return slotted(f.kind)
-			|| this.stubbed(f.kind, n) && p != n.slot
+		return slotted(kind)
+			|| this.stubbed(kind, n) && p != n.slot
 			|| n.unit >= 0 && n.section >= 0 && this.frozen(n.unit)
 			|| g >= this.shared
 	}
@@ -1851,15 +2119,19 @@ export class Linker {
 	/// left for who stores the image to stamp it and name its compiler (stamped).
 	private save(image: Image, exports: string[]) throws CompileError {
 		const s = this.state
-		this.freeze()
+		const rebuilt = this.freeze()
+		if (this.errors.length > 0) {
+			throw new CompileError(this.errors.join("\n")) // of a record freeze read
+		}
 		// Those it writes the entries of: the frozen one, those changed, and those given it did not hold; of the lazy ones,
-		// frozen, none are written.
+		// frozen, none are written. Of those, it writes the blocks of those it made the record of.
 		const ks = [0, ...this.changes]
-		for (const k of max(this.loaded, 1) ... this.units.length - 2) {
-			if (!this.held(k).frozen) {
+		for (const k of max(this.loaded, 1) ... this.recs.length - 2) {
+			if (!this.is(k, isFrozen)) {
 				ks.push(k)
 			}
 		}
+		const fresh = (k: i32) => k >= this.loaded || k == 0 && rebuilt
 		const [table, kept] = [s.regions[s.regions.length - 2], s.regions[s.regions.length - 1]]
 		// The names made, in one block, each as the symbol table has it.
 		const made = this.touched.filter(g => g < this.shared && this.names[g]!.was == null).map(g => this.names[g]!)
@@ -1868,78 +2140,39 @@ export class Linker {
 			n.at = name + 1
 			name += (n.name.length + 2) as u64
 		}
-		const records = new Writer()
-		for (const k of ks) {
-			const u = this.held(k)
-			if (u.blocks.length != 0 || u.object.name == "") {
-				continue
+		// Of a fresh image, the records and chains are adopted in place, without copying.
+		let chainsBase: u64 = 0
+		if (this.loaded == 0) {
+			const at = alignUp(kept.top, 4096)
+			const size = this.records.length
+			if (!this.take(kept, at, size)) {
+				throw new CompileError("there is no room for the records")
 			}
-			const what = u.object.name
-			// Its fixups a later link sets again: of a shared name, or a pointer or Desc, which the image's lists drop with it,
-			// or through a veneer.
-			const again = (i: i32, f: Fixup) => u.at[i] != dropped
-				&& u.object.sections[i].kind != Debug
-				&& (u.object.symbols[f.symbol].binding != Local
-					|| f.kind == Abs64
-					|| f.kind == Desc
-					|| this.veneered.has(u.at[i] + f.at))
-			// Its Debug sections' addresses are in its block of them, which a compaction moves.
-			const at: u64[] = []
-			for (const i of 0 ... u.at.length - 1) {
-				at.push(if (u.object.sections[i].kind == Debug && u.at[i] != dropped) 0 else u.at[i])
-			}
-			let sharedNames = u.names
-			for (const g of u.names) {
-				if (g >= this.shared) {
-					sharedNames = u.names.map(x => if (x < this.shared) x else -1)
-					break
+			this.bytes.adopt(at, this.records)
+			this.bytes.length = max(this.bytes.length, at + size)
+			this.records = this.bytes
+			this.writer = new BytesWriter(new Bytes())
+			for (const k of 0 ... this.recs.length - 1) {
+				if (this.recs[k] != 0) {
+					this.recs[k] += at
 				}
 			}
-			u.encoded = record(records, u.object, at, again, sharedNames, u.frozen)
-			const debug = this.debugBlock(u)
-			u.debug = if (debug == "") [0, 0] else this.block(kept, debug, what)
-			u.blocks = [this.block(kept, u.encoded, what),
-				this.block(kept, u.links.slice(u.from, u.from + 24 * (leading(u.object) as u64)), what)]
-			// Not those whose address a later link may change: of a thread's copy; nor marks, named `~...`, which no debugger
-			// or profiler has a use for. Each with the index of its shared name, whose name the symbol table's is, else -1.
-			const syms: [Symbol, i32][] = []
-			let hasPrivate = false
-			for (const j of 0 ... u.object.symbols.length - 1) {
-				const x = u.object.symbols[j]
-				const sec = if (x.section >= 0) u.object.sections[x.section] else null
-				if (this.format.symbol > 0
-					&& x.name != ""
-					&& !startsWith(x.name, "~")
-					&& sec != null
-					&& u.at[x.section] != dropped
-					&& sec.kind < Kept
-					&& sec.kind != Thread) {
-					const g = if (u.names[j] < this.shared) u.names[j] else -1
-					if (g < 0) {
-						hasPrivate = true
-					}
-					syms.push([new Symbol(x.name, x.binding, 0, u.at[x.section] + x.value, x.size), g])
+			this.syms.of = unread
+			if (this.chains.length > 0) {
+				const cat = alignUp(kept.top, 4096)
+				const csize = this.chains.length
+				if (!this.take(kept, cat, csize)) {
+					throw new CompileError("there is no room for the chains")
 				}
-			}
-			if (syms.length > 0) {
-				const size = this.format.symbol * (syms.length as u64)
-				u.blocks.push([this.room(table, 1, from => from + size, what), size])
-				const privateNames = if (!hasPrivate) "" else syms.filter(e => e[1] < 0).map(e => `_${e[0].name}\x00`).join("")
-				u.blocks.push(this.block(kept, privateNames, what))
-				const names: u64[] = []
-				const rawSyms: Symbol[] = []
-				let at = u.blocks[3][0]
-				for (const [x, g] of syms) {
-					rawSyms.push(x)
-					names.push(if (g >= 0) this.entry(g).at - 1 else at)
-					at += if (g >= 0) 0 else (x.name.length + 2) as u64
-				}
-				image.symbols.push([rawSyms, u.blocks[2][0], names])
+				this.bytes.adopt(cat, this.chains)
+				this.bytes.length = max(this.bytes.length, cat + csize)
+				chainsBase = cat
+				this.chains = new Bytes()
 			}
 		}
 		// The table of units, made anew once over half full, of room for 4 times as many: of the slots taken, and the
 		// entries as they were.
-		const count = (this.units.length - 1) as u64
+		const count = (this.recs.length - 1) as u64
 		const [was, old, had] = s.units
 		if (2 * count > old) {
 			let cap: u64 = 64
@@ -1965,11 +2198,17 @@ export class Linker {
 			this.free(was, 12 * old + unitEntry * old / 2)
 		}
 		s.units[2] = count
+		const writeSlot = (base: u64, i: i32, from: u64, size: u64) => {
+			if (this.loaded > 0 || from != 0 || size != 0) {
+				const p = base + 12 * (i as u64)
+				this.bytes.put(p, from, 8)
+				this.bytes.put(p + 8, size, 4)
+			}
+		}
 		for (const k of ks) {
-			const u = this.held(k)
 			if (k >= this.loaded && k > 0) {
 				// That of a unit of its key unlinked, if any, as a key's chain is as long as it has units.
-				const h = this.hash(key(u.object.name))
+				const h = this.keyHash(k)
 				let p: u64 = 0
 				if (this.loaded == 0) {
 					const uat = s.units[0]
@@ -1985,29 +2224,132 @@ export class Linker {
 				} else {
 					p = this.vacant(h, p => {
 						const j = (this.bytes.get(p + 8, 4) as i32) - 1
-						return this.bytes.get(p, 8) == h
-							&& j < this.loaded
-							&& this.units[j] != null
-							&& this.units[j]!.object.name == ""
+						return this.bytes.get(p, 8) == h && j >= 0 && j < this.loaded && this.recs[j] == 0
 					})
 				}
 				this.bytes.put(p, h, 8)
 				this.bytes.put(p + 8, (k + 1) as u64, 4)
-				if (u.object.sections.some(x => x.group != "")) {
+				if (this.is(k, isGrouped)) {
 					s.grouped.push(k)
 				}
 			}
-			const flags = (if (u.supplied) supplying else 0)
-				| (if (u.object.sections.some(x => x.kind == Kept)) keeping else 0)
-			for (const i of 0 ... 6) {
-				const [from, size] = if (i == 6) u.debug
-					else (if (i < 4) u.blocks.at(i) else u.relr.at(i - 4)) ?? [0, 0]
-				const p = this.entryAt(k) + 12 * (i as u64)
-				this.bytes.put(p, from, 8)
-				this.bytes.put(p + 8, size | (if (i == 0) flags else 0), 4)
+			const ebase = this.entryAt(k)
+			const unlinked = this.recs[k] == 0
+			if (unlinked) {
+				for (const i of 0 ... 6) {
+					writeSlot(ebase, i, 0, 0)
+				}
+				continue
+			}
+			if (fresh(k)) {
+				let dbgAt: u64 = 0
+				let dbgSize: u64 = 0
+				if (this.is(k, isDebugged)) {
+					const debug = this.debugBlock(k)
+					if (debug != "") {
+						const b = this.block(kept, debug, "Debug sections")
+						dbgAt = b[0]
+						dbgSize = b[1]
+						this.debugAt.set(k, b)
+					} else {
+						this.debugAt.set(k, [0, 0])
+					}
+					// Its Debug sections' addresses are in its block of them, which a compaction moves.
+					for (const i of 0 ... this.secs(k) - 1) {
+						if (this.secKind(k, i) == Debug) {
+							this.setAt(k, i, dropped)
+						}
+					}
+				}
+				const linked = 24 * this.head(k, 8, 4)
+				let linksAt: u64 = 0
+				if (linked > 0) {
+					if (this.loaded == 0) {
+						linksAt = chainsBase + (this.chainAt[k] & ~inChains)
+					} else {
+						linksAt = this.room(kept, 1, from => from + linked, "links")
+						this.bytes.setFrom(linksAt, this.chains, this.chainAt[k] & ~inChains, linked)
+					}
+				}
+				let symAt: u64 = 0
+				let symSize: u64 = 0
+				let privAt: u64 = 0
+				let privSize: u64 = 0
+				// Not those whose address a later link may change: of a thread's copy; nor marks, named `~...`, which no
+				// debugger or profiler has a use for. Each with the index of its shared name, whose name the symbol table's
+				// is, else -1.
+				const sy = this.decode(k)
+				const syms: [Symbol, i32][] = []
+				let hasPrivate = false
+				for (const j of 0 ... sy.n - 1) {
+					const x = sy.section[j]
+					const name = if (this.format.symbol > 0 && x >= 0) this.symName(j) else ""
+					if (name != ""
+						&& !startsWith(name, "~")
+						&& this.secAt(k, x) != dropped
+						&& this.secKind(k, x) < Kept
+						&& this.secKind(k, x) != Thread) {
+						const g = if (sy.name[j] < this.shared) sy.name[j] else -1
+						if (g < 0) {
+							hasPrivate = true
+						}
+						syms.push([new Symbol(name, sy.binding[j], 0, this.secAt(k, x) + sy.value[j], sy.sizes[j]), g])
+					}
+				}
+				if (syms.length > 0) {
+					symSize = this.format.symbol * (syms.length as u64)
+					symAt = this.room(table, 1, from => from + symSize, "symbols")
+					if (hasPrivate) {
+						const privateNames = syms.filter(e => e[1] < 0).map(e => `_${e[0].name}\x00`).join("")
+						const pb = this.block(kept, privateNames, "names")
+						privAt = pb[0]
+						privSize = pb[1]
+					}
+					const names: u64[] = []
+					const rawSyms: Symbol[] = []
+					let at = privAt
+					for (const [x, g] of syms) {
+						rawSyms.push(x)
+						names.push(if (g >= 0) this.entry(g).at - 1 else at)
+						at += if (g >= 0) 0 else (x.name.length + 2) as u64
+					}
+					image.symbols.push([rawSyms, symAt, names])
+				}
+				const recSize = this.head(k, 0, 4)
+				let recAt = this.recs[k]
+				if (this.loaded > 0) {
+					recAt = this.room(kept, 1, from => from + recSize, "record")
+					this.bytes.setFrom(recAt, this.records, this.recs[k], recSize)
+				}
+				const flags = (if (this.is(k, isSupplied)) supplying else 0) | (if (this.is(k, isKeeping)) keeping else 0)
+				writeSlot(ebase, 0, recAt, recSize | flags)
+				writeSlot(ebase, 1, linksAt, linked)
+				writeSlot(ebase, 2, symAt, symSize)
+				writeSlot(ebase, 3, privAt, privSize)
+				const relrs = this.relrs.get(k)
+				if (relrs != null) {
+					const r0 = relrs!.at(0) ?? [0, 0]
+					const r1 = relrs!.at(1) ?? [0, 0]
+					writeSlot(ebase, 4, r0[0], r0[1])
+					writeSlot(ebase, 5, r1[0], r1[1])
+				} else if (k < this.loaded) {
+					const r0 = this.blockOf(k, 4)
+					const r1 = this.blockOf(k, 5)
+					writeSlot(ebase, 4, r0[0], r0[1])
+					writeSlot(ebase, 5, r1[0], r1[1])
+				}
+				writeSlot(ebase, 6, dbgAt, dbgSize)
+			} else {
+				const relrs = this.relrOf(k)
+				const r0 = relrs.at(0) ?? [0, 0]
+				const r1 = relrs.at(1) ?? [0, 0]
+				const dbg = this.debugOf(k)
+				writeSlot(ebase, 4, r0[0], r0[1])
+				writeSlot(ebase, 5, r1[0], r1[1])
+				writeSlot(ebase, 6, dbg[0], dbg[1])
 			}
 		}
-		s.grouped = s.grouped.filter(k => this.held(k).object.name != "")
+		s.grouped = s.grouped.filter(k => this.recs[k] != 0)
 		// A table not in the image's bytes is one made anew, or grown, its entries with it, those the continued image has
 		// as they were.
 		if (this.table != this.bytes) {
@@ -2060,36 +2402,31 @@ export class Linker {
 	/// The frozen units as one, of a section per region from its start, of no bytes, that their symbols are in: those
 	/// with a name, but the weak definitions another unit's took over, which are references, and then the local ones;
 	/// and their fixups not set for good. Notes where their sections are. The continued image's is as it is where no
-	/// lazy object, slot or stub adds to it.
-	private freeze(): Unit {
+	/// lazy object, slot or stub adds to it, nor a fixup it kept is set for good now (refrozen). Whether it made one.
+	private freeze(): bool {
 		// The frozen one, those lazy, given after those the continued image holds, and the linker's own, last.
+		const own = this.recs.length - 1
 		const ks = [0]
-		for (const k of max(this.loaded, 1) ... this.units.length - 1) {
-			if (this.held(k).frozen) {
+		for (const k of max(this.loaded, 1) ... own) {
+			if (this.is(k, isFrozen)) {
 				ks.push(k)
 			}
 		}
-		const units = ks.map(k => this.held(k))
-		if (units.length == 2 && units[0].encoded != "" && units[1].object.symbols.length == 0) {
-			return units[0]
-		}
-		const b = units[0].blocks
-		if (b.length > 0) {
-			units[0].names = this.rest(units[0], this.bytes.slice(b[0][0], b[0][0] + b[0][1]), false)
+		if (ks.length == 2 && this.loaded > 0 && !this.refrozen && this.head(own, 8, 4) + this.head(own, 12, 4) == 0) {
+			return false
 		}
 		// As no chain has the linker's own, last, nor a local's name, not shared (unshared).
-		for (const i of 0 ... ks.length - 2) {
-			const u = units[i]
-			for (const j of 0 ... u.names.length - 1) {
-				if (u.names[j] >= 0 && u.names[j] < this.shared) {
-					this.unchain(this.entry(u.names[j]), ks[i], j)
+		for (const k of ks.filter(k => k != own)) {
+			const s = this.decode(k)
+			for (const j of 0 ... s.shared - 1) {
+				if (s.name[j] >= 0) {
+					this.unchain(this.entry(s.name[j]), k, j)
 				}
 			}
 		}
-		for (const u of units) {
-			for (const [at, size] of u.blocks) {
-				this.free(at, size)
-			}
+		for (const i of 0 ... 3) {
+			const [at, size] = this.blockOf(0, i)
+			this.free(at, size)
 		}
 		const regions = this.state.regions
 		const o = new Object("the image", this.machine.arch)
@@ -2115,46 +2452,56 @@ export class Linker {
 			return j
 		}
 		// A local symbol a call reaches through a veneer, as one of no name, which is read with the named ones.
-		const nameless = (u: Unit, s: Symbol) => {
-			const at = u.at[s.section] + s.value
+		const nameless = (at: u64) => {
 			o.symbols.push(new Symbol("", Global, region(at), at - regions[region(at)].start))
 			names.push(-1)
 			return o.symbols.length - 1
 		}
 		const locals: Symbol[] = []
-		for (const u of units) {
-			for (const i of 0 ... u.object.symbols.length - 1) {
-				const s = u.object.symbols[i]
-				if (s.binding != Local && u.names[i] >= 0) {
-					const t = o.symbols[symbol(u.names[i])]
-					t.binding = if (t.section < 0 && (s.binding == Global || s.section >= 0)) Global else t.binding
-				} else if (s.name != "" && s.section >= 0 && u.at[s.section] != dropped) {
-					const at = u.at[s.section] + s.value
-					locals.push(new Symbol(s.name, Local, region(at), at - regions[region(at)].start, s.size))
+		const words: u64[] = []
+		for (const k of ks) {
+			const s = this.decode(k)
+			for (const i of 0 ... s.n - 1) {
+				const x = s.section[i]
+				if (s.binding[i] != Local && s.name[i] >= 0) {
+					const t = o.symbols[symbol(s.name[i])]
+					t.binding = if (t.section < 0 && (s.binding[i] == Global || x >= 0)) Global else t.binding
+				} else if (x >= 0 && this.secAt(k, x) != dropped && this.symName(i) != "") {
+					const at = this.secAt(k, x) + s.value[i]
+					const r = region(at)
+					locals.push(new Symbol(this.symName(i), Local, r, at - regions[r].start, s.sizes[i]))
 				}
 			}
-			for (const i of 0 ... u.object.sections.length - 1) {
-				const sec = u.object.sections[i]
-				if (u.at[i] == dropped) {
-					continue
+			const f = this.fr
+		f.reset(this.records, this.rec(k) + this.head(k, 16, 4))
+			for (const i of 0 ... this.secs(k) - 1) {
+				const base = this.secAt(k, i)
+				if (base != dropped && !this.state.sections.includes(this.secName(k, i))) {
+					this.state.sections.push(this.secName(k, i))
 				}
-				if (!this.state.sections.includes(sec.name)) {
-					this.state.sections.push(sec.name)
-				}
-				for (const f of sec.fixups) {
-					const at = u.at[i] + f.at
-					if (!this.stable(u, f, at)) {
+				for (const _ of 1 ... (f.uleb() as i32)) {
+					const at = base + f.uleb()
+					const kind = f.u8()
+					const j = f.uleb() as i32
+					const addend = f.sleb()
+					if (base != dropped && this.again(k, s, j, kind) && !this.stable(kind, s.name[j], at)) {
 						const r = region(at)
-						const g = u.names[f.symbol]
-						o.sections[r].fixups.push(new Fixup(at - regions[r].start, f.kind,
-							if (g >= 0) symbol(g) else nameless(u, u.object.symbols[f.symbol]), f.addend))
+						const g = s.name[j]
+						o.sections[r].fixups.push(new Fixup(at - regions[r].start, kind,
+							if (g >= 0) symbol(g) else nameless(this.secAt(k, s.section[j]) + s.value[j]), addend))
 					}
 				}
 			}
+			for (const [at, size] of this.relrOf(k)) {
+				words.push(...unrelr(this.bytes.slice(at, at + size)))
+				this.free(at, size)
+			}
 		}
 		o.symbols = [...o.symbols, ...locals]
-		const frozen = new Unit(o, true)
-		frozen.at = regions.map(r => r.start)
+		this.encode(o, [...names, ...locals.map(_ => -1)], isFrozen, 0)
+		for (const r of 0 ... regions.length - 1) {
+			this.setAt(0, r, regions[r].start)
+		}
 		// The frozen units' rebases, of those of o's fixups, which a link sets anew, and those set for good.
 		const fixups = new HashMap[u64, bool]()
 		for (const r of 0 ... regions.length - 1) {
@@ -2162,36 +2509,18 @@ export class Linker {
 				fixups.set(regions[r].start + f.at, true)
 			}
 		}
-		const words: u64[] = []
-		for (const u of units) {
-			for (const [at, size] of u.relr) {
-				words.push(...unrelr(this.bytes.slice(at, at + size)))
-				this.free(at, size)
-			}
-		}
 		sort(words)
-		this.rebased(frozen, 0, words.filter(p => fixups.has(p)))
-		this.rebased(frozen, 1, words.filter(p => !fixups.has(p)))
-		frozen.names = [...names, ...locals.map(_ => -1)]
+		this.relrs.set(0, [])
+		this.rebased(0, 0, words.filter(p => fixups.has(p)))
+		this.rebased(0, 1, words.filter(p => !fixups.has(p)))
 		// What the frozen units define, this one does, which takes their place.
 		for (const n of this.touched.map(g => this.names[g]!).filter(n => n.unit > 0 && this.frozen(n.unit))) {
 			n.unit = 0
 			n.section = if (n.section >= 0) region(n.address) else -1
 			n.value = if (n.section >= 0) n.address - regions[n.section].start else 0
 		}
-		this.units[0] = frozen
 		this.chained(0)
-		return frozen
-	}
-
-	/// u's symbols and fixups as record has them, if named but its local symbols after the others; the indices of its
-	/// symbols' names.
-	private rest(u: Unit, record: string, named: bool): i32[] throws CompileError {
-		const names = rest(u.object, record, this.shared, named)
-		if (names == null) {
-			throw new CompileError(`${u.object.name}'s record is not as written`)
-		}
-		return names
+		return true
 	}
 
 	/// Sets the bytes of b at at by the rule of kind, v being S + A, or G + A for a slot's, and p their address: data
@@ -2219,25 +2548,24 @@ export class Linker {
 	}
 
 	/// Links unit k's symbols with a name into the chains of their names, first, if the image is kept: symbol j's at
-	/// 24 * j of its links, as those with a name are the first, leading(o), of an object ordered.
+	/// 24 * j of its links, in chains, as those with a name are the first of a record.
 	private chained(k: i32) {
 		if (!this.keep) {
 			return
 		}
-		const u = this.held(k)
-		const o = u.object
-		u.links = this.chains
-		u.from = this.chains.length
-		this.chains.length += 24 * (leading(o) as u64)
-		for (const j of 0 ... o.symbols.length - 1) {
-			const s = o.symbols[j]
-			if (u.names[j] >= 0) {
-				const defines = s.section >= 0 && u.at[s.section] != dropped
-				const n = this.entry(u.names[j])
+		const s = this.decode(k)
+		const from = this.chains.length
+		this.chainAt[k] = inChains | from
+		this.chains.length += 24 * (s.shared as u64)
+		for (const j of 0 ... s.shared - 1) {
+			if (s.name[j] >= 0) {
+				const x = s.section[j]
+				const defines = x >= 0 && this.secAt(k, x) != dropped
+				const n = this.entry(s.name[j])
 				const l = ((k + 1) as u64) << 32 | (j as u64) | (if (defines) defining else 0)
-					| (if (s.binding == Global) strong else 0)
-				u.links.put(u.from + 24 * (j as u64), n.chain, 8)
-				u.links.put(u.from + 24 * (j as u64) + 16, if (defines) (s.section as u64) << 32 | s.value else 0, 8)
+					| (if (s.binding[j] == Global) strong else 0)
+				this.chains.put(from + 24 * (j as u64), n.chain, 8)
+				this.chains.put(from + 24 * (j as u64) + 16, if (defines) (x as u64) << 32 | s.value[j] else 0, 8)
 				if (n.chain != 0) {
 					const [b, at] = this.linked(n.chain)
 					b.put(at + 8, l, 8)
@@ -2276,12 +2604,12 @@ export class Linker {
 	/// its name, its section << 32 | value; of a unit held not read, as its entry says, which this reads no more of.
 	private linked(l: u64): [Bytes, u64] throws CompileError {
 		const k = this.unit(l)
-		if (k < 0 || k >= this.units.length) {
+		if (k < 0 || k >= this.recs.length) {
 			throw new CompileError("a chain of names is broken")
 		}
-		const u = this.units[k]
 		const at = 24 * (l & 0xffffffff)
-		return if (u != null) [u.links, u.from + at] else [this.bytes, this.field(k, 12, 8) + at]
+		const c = this.chainAt[k]
+		return if (c & inChains != 0) [this.chains, (c & ~inChains) + at] else [this.bytes, this.field(k, 12, 8) + at]
 	}
 
 	/// The units that name n so that it must be defined, but do not.
@@ -2321,70 +2649,324 @@ export class Linker {
 		n.library = -1
 	}
 
-	/// Unit k, of which the symbols and fixups of one the continued image holds are read only once a link needs them, as
-	/// a link that leaves it as it is does not; and of the frozen one, but its local symbols.
-	private read(k: i32): Unit {
-		const u = this.held(k)
-		if (u.encoded != "" && u.names.length == 0) {
-			u.names = this.rest(u, u.encoded, u.frozen)
-		}
-		return u
+	/// Of a record of a unit of name of n sections, the head and their entries, as zeros, and the name; then its
+	/// sections (section), its fixups (fixups), its symbols (symbols) and its head (end). Unit k it is of (push).
+	private begin(name: string, n: i32): u64 {
+		const w = this.writer
+		const r = this.records.length
+		this.records.length = r + recordHead + sectionEntry * (n as u64)
+		this.records.put(r + 4, n as u64, 4)
+		this.records.put(r + 24, this.records.length - r, 4)
+		w.str(name)
+		return r
 	}
 
-	/// Unit k; of those the continued image holds, read of its entry once asked for: its blocks, of its record its
-	/// object but the symbols and fixups, and where its sections are.
-	private held(k: i32): Unit {
-		if (this.units[k] != null) {
-			return this.units[k]!
+	private push(r: u64, first: i32): i32 {
+		this.recs.push(r)
+		this.chainAt.push(0)
+		this.firsts.push(first)
+		return this.recs.length - 1
+	}
+
+	private section(k: i32, i: i32, kind: u8, size: u64, align: u64, name: string, group: string) {
+		const b = this.records
+		const e = this.recs[k] + recordHead + sectionEntry * (i as u64)
+		let t = this.titled.get(name) ?? -1
+		if (t < 0) {
+			t = this.state.titles.length
+			this.state.titles.push(name.copy())
+			this.titled.set(this.state.titles[t], t)
 		}
-		const u = new Unit(new Object("", this.machine.arch), k == 0)
-		const b = this.bytes
-		this.reads++
-		const blocks: [u64, u64][] = []
-		for (const i of 0 ... 6) {
-			const at = 12 * (i as u64)
-			blocks.push([this.field(k, at, 8),
-				this.field(k, at + 8, 4) & ~(if (i == 0) supplying | keeping else 0)])
+		let log: u64 = 0
+		while ((1 as u64) << log < align) {
+			log++
 		}
-		u.blocks = blocks.slice(0, 4).filter(x => x[0] != 0)
-		u.relr = blocks.slice(4, 6)
-		u.debug = blocks[6]
-		u.supplied = this.supplied(k)
-		if (u.blocks.length > 0) {
-			u.encoded = this.recorded(k)
-			const h = head(u.encoded, this.machine.arch)
-			if (h == null) {
-				this.errors.push(`the entry of unit ${k} is broken`)
-			} else {
-				u.object = h![0]
-				u.at = h![1]
-				u.links = b
-				u.from = if (u.blocks.length > 1) u.blocks[1][0] else 0
+		b.put(e + 8, size, 4)
+		b.put(e + 12, kind as u64, 1)
+		b.put(e + 13, log, 1)
+		b.put(e + 16, t as u64, 4)
+		if (group != "") {
+			b.put(e + 20, b.length - this.recs[k], 4)
+			this.writer.str(group)
+		}
+	}
+
+	private fixups(k: i32) { this.records.put(this.recs[k] + 16, this.records.length - this.recs[k], 4) }
+
+	/// A fixup of section i of unit k; one of a pointer in Const bytes has them laid out as Data (kind).
+	private fixup(k: i32, i: i32, at: u64, kind: u8, symbol: i32, addend: i64) {
+		const w = this.writer
+		w.uleb(at)
+		w.u8(kind)
+		w.uleb(symbol as u64)
+		w.sleb(addend)
+		if (kind == Abs64 && this.secKind(k, i) == Const) {
+			const name = this.secName(k, i)
+			if (!this.state.pointed.includes(name)) {
+				this.state.pointed.push(name)
 			}
 		}
-		this.units[k] = u
-		return u
 	}
 
-	/// Unit k's name; of one held not read, as its record starts, which this reads no more of.
-	private called(k: i32): string {
-		const u = this.units[k]
-		return if (u != null) u.object.name else named(this.recorded(k))
+	private symbolsAt(k: i32) { this.records.put(this.recs[k] + 20, this.records.length - this.recs[k], 4) }
+
+	/// A symbol with a name, of the Name of index g, or of name if g is -1.
+	private sharedSym(binding: u8, g: i32, name: string, section: i64, value: u64, size: u64) {
+		const w = this.writer
+		w.u8(binding)
+		w.uleb((g + 1) as u64)
+		if (g < 0) {
+			w.str(name)
+		}
+		w.sleb(section)
+		w.uleb(value)
+		w.uleb(size)
 	}
 
-	/// The record of unit k the continued image holds, as its entry says; "" if it has none.
-	private recorded(k: i32): string {
-		const [from, size] = [this.field(k, 0, 8), this.field(k, 8, 4) & ~(supplying | keeping)]
+	/// A local symbol, of the len bytes of src from from as its name.
+	private localSym(section: i64, value: u64, size: u64, src: string, from: i32, len: i32) {
+		const w = this.writer
+		w.uleb(len as u64)
+		w.raw(src, from, len)
+		w.sleb(section)
+		w.uleb(value)
+		w.uleb(size)
+	}
+
+	private end(k: i32, shared: i32, local: i32, flags: u64) {
+		const b = this.records
+		const r = this.recs[k]
+		b.put(r, b.length - r, 4)
+		b.put(r + 8, shared as u64, 4)
+		b.put(r + 12, local as u64, 4)
+		b.put(r + 28, flags, 4)
+	}
+
+	/// Writes the record of o, of the Names names of its symbols, -1 of none, and of flags: its symbols with a name
+	/// first; as unit k's if it is one, else a unit's added, of the bytes its sections refer to. Its index.
+	private encode(o: Object, names: i32[], flags: u64, k = -1): i32 {
+		const r = this.begin(o.name, o.sections.length)
+		const unit = if (k >= 0) k else this.push(r, this.data.length)
+		this.recs[unit] = r
+		this.firsts[unit] = if (k >= 0) -1 else this.firsts[unit]
+		const index = new i32[](o.symbols.length)
+		let shared = 0
+		for (const j of 0 ... o.symbols.length - 1) {
+			if (o.symbols[j].binding != Local) {
+				index[j] = shared
+				shared++
+			}
+		}
+		let local = shared
+		for (const j of 0 ... o.symbols.length - 1) {
+			if (o.symbols[j].binding == Local) {
+				index[j] = local
+				local++
+			}
+		}
+		let all = flags
+		for (const i of 0 ... o.sections.length - 1) {
+			const sec = o.sections[i]
+			this.section(unit, i, sec.kind, sec.size, sec.align, sec.name, sec.group)
+			all = all | (if (sec.kind == Kept) isKeeping else if (sec.kind == Debug) isDebugged else 0)
+				| (if (sec.group != "") isGrouped else 0)
+			if (k < 0) {
+				this.data.push(sec.data)
+				if (sec.order != "") {
+					this.orders.set(this.data.length - 1, sec.order)
+				}
+			}
+		}
+		this.fixups(unit)
+		for (const i of 0 ... o.sections.length - 1) {
+			const maps = this.format.maps != "" && o.sections[i].name == ".llvm_stackmaps"
+			this.writer.uleb(o.sections[i].fixups.length as u64)
+			for (const f of o.sections[i].fixups) {
+				this.fixup(unit, i, f.at, if (maps && f.kind == Abs64) Image64 else f.kind, index[f.symbol], f.addend)
+			}
+		}
+		this.symbolsAt(unit)
+		for (const j of 0 ... o.symbols.length - 1) {
+			const x = o.symbols[j]
+			if (x.binding != Local) {
+				this.sharedSym(x.binding, names[j], x.name, x.section as i64, x.value, x.size)
+			}
+		}
+		for (const x of o.symbols.filter(x => x.binding == Local)) {
+			this.localSym(x.section as i64, x.value, x.size, x.name, 0, x.name.length)
+		}
+		this.end(unit, shared, local - shared, all)
+		return unit
+	}
+
+	/// A reader of the fixups of section i of unit k, past their count, and the count.
+	private fixupsOf(k: i32, i: i32): [BytesReader, i32] {
+		const f = this.fr
+		f.reset(this.records, this.rec(k) + this.head(k, 16, 4))
+		for (const _ of 1 ... i) {
+			for (const _ of 1 ... (f.uleb() as i32)) {
+				f.uleb()
+				f.u8()
+				f.uleb()
+				f.sleb()
+			}
+		}
+		return [f, f.uleb() as i32]
+	}
+
+	/// Where unit k's record is; of one the continued image holds, read once asked for, as its entry says.
+	private rec(k: i32): u64 {
+		if (this.recs[k] != unread) {
+			return this.recs[k]
+		}
+		this.reads++
 		const b = this.bytes
-		return if (from == 0 || from > b.length || size > b.length - from) "" else b.slice(from, from + size)
+		const [from, size] = [this.field(k, 0, 8), this.field(k, 8, 4) & ~(supplying | keeping)]
+		this.recs[k] = 0
+		if (from == 0) {
+			return 0 // of a unit unlinked
+		} else if (from > b.length || size > b.length - from || size < recordHead || b.get(from, 4) != size
+			|| recordHead + sectionEntry * b.get(from + 4, 4) > size
+			|| b.get(from + 16, 4) > size || b.get(from + 20, 4) > size || b.get(from + 24, 4) > size
+			|| b.get(from + 8, 4) + b.get(from + 12, 4) > size) {
+			this.errors.push(`the entry of unit ${k} is broken`)
+			return 0
+		}
+		this.recs[k] = this.records.length
+		this.writer.raw(b.slice(from, from + size), 0, size as i32)
+		return this.recs[k]
 	}
+
+	/// The n bytes at at of unit k's record.
+	private head(k: i32, at: u64, n: i32): u64 { return this.records.get(this.rec(k) + at, n) }
+	/// Of unit k's flags, whether f is.
+	private is(k: i32, f: u64): bool { return this.head(k, 28, 4) & f != 0 }
+	/// How many sections unit k has.
+	private secs(k: i32): i32 { return this.head(k, 4, 4) as i32 }
+	/// Where section i of unit k is (laid out, 0 if not yet, or dropped), its size, kind, alignment, name and group.
+	private secAt(k: i32, i: i32): u64 { return this.head(k, recordHead + sectionEntry * (i as u64), 8) }
+	private setAt(k: i32, i: i32, at: u64) {
+		this.records.put(this.rec(k) + recordHead + sectionEntry * (i as u64), at, 8)
+	}
+	private secSize(k: i32, i: i32): u64 { return this.head(k, recordHead + sectionEntry * (i as u64) + 8, 4) }
+	private secKind(k: i32, i: i32): u8 { return this.head(k, recordHead + sectionEntry * (i as u64) + 12, 1) as u8 }
+	private secAlign(k: i32, i: i32): u64 {
+		return (1 as u64) << this.head(k, recordHead + sectionEntry * (i as u64) + 13, 1)
+	}
+	private title(k: i32, i: i32): i32 { return this.head(k, recordHead + sectionEntry * (i as u64) + 16, 4) as i32 }
+	private secName(k: i32, i: i32): string { return this.state.titles[this.title(k, i)] }
+	private secGroup(k: i32, i: i32): string {
+		const at = this.head(k, recordHead + sectionEntry * (i as u64) + 20, 4)
+		return if (at == 0) "" else this.text(this.rec(k) + at)
+	}
+	/// The bytes section i of unit k given refers to, and its order.
+	private dataOf(k: i32, i: i32): DataRef { return this.data[this.firsts[k] + i] }
+	private orderOf(k: i32, i: i32): string {
+		return if (this.orders.size == 0) "" else this.orders.get(this.firsts[k] + i) ?? ""
+	}
+	/// The string a BytesWriter wrote at at in records.
+	private text(at: u64): string {
+		this.sr.reset(this.records, at)
+		return this.sr.str()
+	}
+	/// The hash of key(called(k)), read straight from records without copying the name.
+	private keyHash(k: i32): u64 {
+		const b = this.records
+		const r = this.recs[k]
+		const f = this.sr
+		f.reset(b, r + b.get(r + 24, 4))
+		const len = f.uleb() as i32
+		let h = this.seed
+		let at = h
+		let seen = false
+		for (const _ of 1 ... len) {
+			const c = f.u8()
+			if (c == 64) { // '@'
+				at = h
+				seen = true
+			}
+			h = combine(h, c)
+		}
+		return if (seen) at else h
+	}
+	/// For messages, where at of section i of unit k is.
+	private where(k: i32, i: i32, at: u64): string { return `${this.called(k)}: ${this.secName(k, i)}+${at}` }
+	/// Whether a link sets again the fixup of unit k, of symbol of s (decode) and of kind: all of a unit given; of one
+	/// the continued image holds, those it saved for a later link, of a name, or a pointer or Desc, which the image's
+	/// lists drop with it, as its local ones stay as they were.
+	private again(k: i32, s: Syms, symbol: i32, kind: u8): bool {
+		return k >= this.loaded || s.binding[symbol] != Local || kind == Abs64 || kind == Desc
+	}
+
+	/// Unit k's symbols, read of its record into syms, the Names of the local ones of their own (unshared) with them.
+	private decode(k: i32): Syms {
+		const s = this.syms
+		const r = this.rec(k)
+		if (s.of == r && s.unit == k) {
+			return s
+		}
+		const b = this.records
+		const shared = b.get(r + 8, 4) as i32
+		s.unit = k
+		s.of = r
+		s.shared = shared
+		s.grow(shared + (b.get(r + 12, 4) as i32))
+		const f = this.sr
+		f.reset(b, r + b.get(r + 20, 4))
+		for (const j of 0 ... s.n - 1) {
+			s.binding[j] = if (j < shared) f.u8() else Local
+			const g = if (j < shared) (f.uleb() as i32) - 1 else -1
+			s.at[j] = if (g < 0) f.pos else 0
+			if (g < 0) {
+				f.skip()
+			}
+			s.section[j] = f.sleb() as i32
+			s.value[j] = f.uleb()
+			s.sizes[j] = f.uleb()
+			s.name[j] = if (g >= 0 || this.locals.size == 0) g else this.locals.get((k as i64) << 32 | (j as i64)) ?? -1
+			if (g >= this.names.length) {
+				this.errors.push(`${this.called(k)}'s record is not as written`)
+				s.name[j] = -1
+			}
+		}
+		if (f.pos > r + b.get(r, 4)) {
+			this.errors.push(`${this.called(k)}'s record is not as written`)
+		}
+		return s
+	}
+
+	/// The name of symbol j of the unit decoded last.
+	private symName(j: i32): string {
+		const s = this.syms
+		return if (s.name[j] >= 0) this.entry(s.name[j]).name else if (s.at[j] == 0) "" else this.text(s.at[j])
+	}
+
+	/// Unit k's name; of one held not read, as its record says, which this reads no more of.
+	private called(k: i32): string {
+		const read = this.recs[k] != unread
+		const b = if (read) this.records else this.bytes
+		const r = if (read) this.recs[k] else this.field(k, 0, 8)
+		return if (r == 0 && !read || r + recordHead > b.length) "" else new BytesReader(b, r + b.get(r + 24, 4)).str()
+	}
+
+	/// Unit k's blocks i of its entry: 0 to 3 of its record, links, symbols and their names; 4 and 5 of its rebases; 6
+	/// of its Debug sections.
+	private blockOf(k: i32, i: i32): [u64, u64] {
+		const at = 12 * (i as u64)
+		return if (k >= this.loaded) [0, 0]
+			else [this.field(k, at, 8), this.field(k, at + 8, 4) & ~(if (i == 0) supplying | keeping else 0)]
+	}
+	private relrOf(k: i32): [u64, u64][] {
+		return this.relrs.get(k) ?? (if (k >= this.loaded) [] else [this.blockOf(k, 4), this.blockOf(k, 5)])
+	}
+	private debugOf(k: i32): [u64, u64] { return this.debugAt.get(k) ?? this.blockOf(k, 6) }
 
 	/// Where the entry of unit k the continued image holds is.
 	private entryAt(k: i32): u64 { return this.state.units[0] + 12 * this.state.units[1] + unitEntry * (k as u64) }
 	/// The n bytes at at of the entry of unit k the continued image holds.
 	private field(k: i32, at: u64, n: i32): u64 { return this.bytes.get(this.entryAt(k) + at, n) }
 	/// Whether unit k is frozen, as of those the continued image holds only the first is.
-	private frozen(k: i32): bool { return if (k < this.loaded) k == 0 else this.units[k]!.frozen }
+	private frozen(k: i32): bool { return if (k < this.loaded) k == 0 else this.is(k, isFrozen) }
 
 	/// The units the continued image holds whose key is of, but those removed: of the slots of its hash in the table of
 	/// units, from the one it starts at up to a free one.
@@ -2424,7 +3006,7 @@ export class Linker {
 		const b = this.bytes
 		const p = this.entries + entry * (g as u64)
 		const [at, size] = [b.get(p, 8), b.get(p + 8, 4)]
-		if (at > b.length || size > b.length - at || b.get(p + 16, 4) > (this.units.length as u64)) {
+		if (at > b.length || size > b.length - at || b.get(p + 16, 4) > (this.recs.length as u64)) {
 			throw new CompileError("the names' entries are broken")
 		}
 		const n = new Name(b.slice(at, at + size))
@@ -2456,7 +3038,7 @@ export class Linker {
 		this.table.put(p, h, 8)
 		this.table.put(p + 8, (this.names.length as u64) + 1, 4)
 		this.touched.push(this.names.length)
-		this.names.push(new Name(name))
+		this.names.push(new Name(name.copy()))
 		return this.names.length - 1
 	}
 
@@ -2574,58 +3156,6 @@ export function key(name: string): string {
 	const at = lastIndexOf(name, "@")
 	return if (at >= 0) name.slice(0, at) else name
 }
-
-/// Orders o's symbols with a name before the local ones, as a kept image's records and links have them; o is the
-/// object as given (Linker.add), which this changes.
-function ordered(o: Object) {
-	const syms = o.symbols
-	const n = syms.length
-	let seenLocal = false
-	let need = false
-	for (const j of 0 ... n - 1) {
-		if (syms[j].binding == Local) {
-			seenLocal = true
-		} else if (seenLocal) {
-			need = true
-			break
-		}
-	}
-	if (!need) {
-		return
-	}
-	const out: Symbol[] = []
-	const index = new i32[](n)
-	for (const j of 0 ... n - 1) {
-		if (syms[j].binding != Local) {
-			index[j] = out.length
-			out.push(syms[j])
-		}
-	}
-	for (const j of 0 ... n - 1) {
-		if (syms[j].binding == Local) {
-			index[j] = out.length
-			out.push(syms[j])
-		}
-	}
-	o.symbols = out
-	for (const sec of o.sections) {
-		for (const f of sec.fixups) {
-			f.symbol = index[f.symbol]
-		}
-	}
-}
-
-/// How many of o's symbols are before its first local one.
-function leading(o: Object): i32 {
-	let n = 0
-	while (n < o.symbols.length && o.symbols[n].binding != Local) {
-		n++
-	}
-	return n
-}
-
-/// Where fixup f of section i of o is, for messages.
-function place(o: Object, i: i32, f: Fixup): string { return `${o.name}: ${o.sections[i].name}+${f.at}` }
 
 /// Whether x is a C identifier.
 function identifier(x: string): bool {

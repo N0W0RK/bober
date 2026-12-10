@@ -120,39 +120,44 @@ class Lane {
 /// and name of the sections stream takes, whose bytes the linker lays out as they are (take).
 export class Sink {
 	private lanes: Lane[] = [new Lane(255, "", 0)]
-	private streams: (sec: Section) => u64 = sec => 0
+	private streams: (kind: u8, name: string, align: u64, group: string, order: string) => u64 = (k, n, a, g, o) => 0
 
 	/// Has the sections put from now on go in the lane of their kind and name, of the bytes f gives, but those it gives
 	/// 0 and those past that.
-	stream(f: (sec: Section) => u64) { this.streams = f }
+	stream(f: (kind: u8, name: string, align: u64, group: string, order: string) => u64) { this.streams = f }
 
 	/// Puts len bytes of src from off, or all past it if -1, as those sec holds, which it then refers to; sec's kind,
 	/// name and the rest as they stay.
 	put(sec: Section, src: string, off = 0, len = -1) {
+		sec.data = this.putRaw(sec.kind, sec.name, sec.align, sec.group, sec.order, src, off, len)
+	}
+
+	/// Puts len bytes of src from off, or all past it if -1, as those a section of kind, name, align, group and order
+	/// holds; where it put them.
+	putRaw(kind: u8, name: string, align: u64, group: string, order: string, src: string, off = 0, len = -1): DataRef {
 		const n = if (len < 0) src.length - off else len
 		if (off < 0 || n < 0 || off + n > src.length) {
 			trap("put past the bytes")
 		} else if (n == 0) {
-			sec.data = emptyData
-			return
+			return emptyData
 		}
-		const cap = this.streams(sec)
+		const cap = this.streams(kind, name, align, group, order)
 		let r = if (cap == 0) 0 else this.lanes.length - 1
-		while (r > 0 && (this.lanes[r].kind != sec.kind || this.lanes[r].name != sec.name)) {
+		while (r > 0 && (this.lanes[r].kind != kind || this.lanes[r].name != name)) {
 			r--
 		}
 		if (r == 0 && cap > 0) {
 			r = this.lanes.length
-			this.lanes.push(new Lane(sec.kind, sec.name, cap))
+			this.lanes.push(new Lane(kind, name.copy(), cap))
 		}
-		if (r > 0 && alignUp(this.lanes[r].top, sec.align) + (n as u64) > this.lanes[r].cap) {
+		if (r > 0 && alignUp(this.lanes[r].top, align) + (n as u64) > this.lanes[r].cap) {
 			r = 0
 		}
 		const l = this.lanes[r]
-		const at = alignUp(l.top, sec.align)
+		const at = alignUp(l.top, align)
 		l.top = at + (n as u64)
 		l.held.setSlice(at, src, off, n)
-		sec.data = { region: r as u16, gen: l.gen, len: n as u32, off: at }
+		return { region: r as u16, gen: l.gen, len: n as u32, off: at }
 	}
 
 	/// Whether r refers to bytes it has: of none, or of its region's generation.
@@ -196,7 +201,7 @@ export class Sink {
 		for (const l of this.lanes) {
 			l.renew()
 		}
-		this.streams = sec => 0
+		this.streams = (k, n, a, g, o) => 0
 	}
 
 	private check(r: DataRef) {

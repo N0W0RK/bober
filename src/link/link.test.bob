@@ -683,7 +683,7 @@ test "a kept image whose record of a unit is cut short is stale once it is read"
 	assert keep(kept(file(first)), []).exports.length == 1
 	const l = kept(file(first))
 	l.remove("a")
-	assert keep(l, []) throws new Stale("a's record is not as written")
+	assert keep(l, []) throws new Stale("the entry of unit 1 is broken")
 }
 
 test "a kept image whose frozen unit's record has its tail flipped is stale once its local symbols are read" {

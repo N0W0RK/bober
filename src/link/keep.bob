@@ -4,12 +4,10 @@ import { bytes as random } from "../../std/crypto/random"
 import { Reader, Writer } from "../../std/encoding/binary"
 import { Arch } from "../../std/os"
 import { ParseError } from "../../std/types"
-import { CompileError } from "../error"
 import { Bytes, u } from "./bytes"
-import { Fixup, Global, Local, Object, Section, Sink, Symbol, Zero, own } from "./object"
 
 /// What the head starts with, and the version of the encoding.
-const magic = "bober image 25"
+const magic = "bober image 26"
 
 /// Where the sections of one of regions, or of a run, are: from start to top, of which holes, in order, are free; cap,
 /// which top stays below, where the next region starts.
@@ -40,6 +38,8 @@ export class State {
 	/// words, ascending, and sets to an import's, and the descs, as Image has them; and the veneers, by the island and
 	/// the address they jump to.
 	sections: string[] = []
+	/// The names of the units' sections, which their records have by index (Linker.title).
+	titles: string[] = []
 	rebases: u64[] = []
 	binds: [u64, i32, string, bool, i64][] = []
 	descs: [u64, u64][] = []
@@ -74,6 +74,7 @@ export function write(s: State, arch: Arch): string {
 	str(arch)
 	list(w, s.regions, region)
 	list(w, s.sections, str)
+	list(w, s.titles, str)
 	// The rebases, each as how far it is past the one before.
 	let last: u64 = 0
 	list(w, s.rebases, at => {
@@ -115,76 +116,6 @@ export function write(s: State, arch: Arch): string {
 	return w.bytes
 }
 
-/// The record of o, a unit's object stripped, its sections at at, of the fixups of section i keeps says, and of the
-/// indices of its symbols' names, its local symbols after the others: its head, the sections but their fixups, first.
-/// Of the symbols, those with a name of one, by its index alone; and of the local ones, those a fixup kept reaches, of
-/// no name or size, but all of a frozen unit's, which its symbols in the symbol table are made of again. Written
-/// after what w has, which it shares.
-export function record(w: Writer, o: Object, at: u64[], keeps: (i: i32, f: Fixup) => bool, names: i32[],
-	frozen: bool): string {
-	const from = w.bytes.length
-	const str = (x: string) => {
-		w.uleb(x.length as u64)
-		w.raw(x)
-	}
-	str(o.name)
-	let i = 0
-	list(w, o.sections, sec => {
-		str(sec.name)
-		w.u8(sec.kind)
-		w.uleb(sec.size)
-		str(sec.group)
-		w.uleb(at[i])
-		i++
-	})
-	// Per symbol, its index in the record plus 1, 0 if it has none.
-	const index = new i32[](o.symbols.length)
-	const fixups: Fixup[][] = []
-	for (const i of 0 ... o.sections.length - 1) {
-		fixups.push(o.sections[i].fixups.filter(f => keeps(i, f)))
-		for (const f of fixups[i]) {
-			index[f.symbol] = 1
-		}
-	}
-	let n = 0
-	for (const j of 0 ... o.symbols.length - 1) {
-		if (o.symbols[j].binding != Local || frozen || index[j] != 0) {
-			n++
-			index[j] = n
-		}
-	}
-	for (const fs of fixups) {
-		list(w, fs, f => {
-			w.uleb(f.at)
-			w.u8(f.kind)
-			w.uleb((index[f.symbol] - 1) as u64)
-			w.sleb(f.addend)
-		})
-	}
-	w.uleb(n as u64)
-	for (const j of 0 ... o.symbols.length - 1) {
-		const sym = o.symbols[j]
-		if (index[j] == 0) {
-			continue
-		}
-		w.u8(sym.binding)
-		if (sym.binding == Local) {
-			str(if (frozen) sym.name else "")
-		} else {
-			w.uleb((names[j] + 1) as u64)
-		}
-		if (sym.binding != Local && names[j] < 0) {
-			str(sym.name)
-		}
-		w.sleb(sym.section as i64)
-		w.uleb(sym.value)
-		if (sym.binding == Local) {
-			w.uleb(if (frozen) sym.size else 0)
-		}
-	}
-	return w.bytes.slice(from, w.bytes.length)
-}
-
 /// The stamp of the file of a kept image whose format's headers take headers bytes, after where its head is; and the
 /// compiler's id after it, of the compiler that stored it.
 export function stamp(file: Bytes, headers: u64): u64 { return file.get(headers + 16, 8) }
@@ -221,6 +152,7 @@ export function read(file: Bytes, headers: u64, arch: Arch): State | null {
 		const s = new State()
 		s.regions = many(r, region)
 		s.sections = many(r, str)
+		s.titles = many(r, str)
 		let last: u64 = 0
 		s.rebases = many(r, () => {
 			last += r.uleb()
@@ -241,145 +173,6 @@ export function read(file: Bytes, headers: u64, arch: Arch): State | null {
 		s.exports = many(r, str)
 		s.libraries = many(r, str)
 		return s
-	} catch (e: ParseError) {
-		return null
-	}
-}
-
-/// The object of a unit's record, of arch, but its symbols and fixups, and where its sections are; null if the record
-/// is not as written.
-export function head(record: string, arch: Arch): [Object, u64[]] | null {
-	try {
-		return object(new Reader(record), arch)
-	} catch (e: ParseError) {
-		return null
-	}
-}
-
-/// The name of the unit whose record is record, as it starts it; "" if it does not.
-export function named(record: string): string {
-	try {
-		const r = new Reader(record)
-		return r.raw(r.uleb() as i32)
-	} catch (e: ParseError) {
-		return ""
-	}
-}
-
-/// The object whose record r reads, of arch, but its symbols and fixups, and where its sections are.
-function object(r: Reader, arch: Arch): [Object, u64[]] throws ParseError {
-	const str = () => r.raw(r.uleb() as i32)
-	const o = new Object(str(), arch)
-	const at: u64[] = []
-	o.sections = many(r, () => {
-		const sec = new Section(str(), r.u8())
-		sec.size = r.uleb()
-		sec.group = str()
-		at.push(r.uleb())
-		return sec
-	})
-	return [o, at]
-}
-
-/// The object of name, of arch, of a unit TPDE made, whose record (src/backend/tpde/compiler.hpp, Record) holds its
-/// sections, their bytes put in sink, their fixups, then its symbols, its strings copied, lest they keep the record; a
-/// stack map's fixup is of a symbol of its own (own).
-export function objectOf(name: string, arch: Arch, record: string, sink: Sink,
-	extra: string[] = []): Object throws CompileError {
-	const r = new Reader(record)
-	const str = () => {
-		const n = r.uleb() as i32
-		const s = r.raw(n)
-		return if (n > 15) s.copy() else s
-	}
-	const o = new Object(name, arch)
-	let insertedAt = -1
-	try {
-		o.sections = many(r, () => {
-			const sec = new Section(str(), r.u8())
-			sec.align = r.uleb()
-			sec.size = r.uleb()
-			if (sec.kind != Zero) {
-				if (sec.size > ((r.end - r.pos) as u64)) {
-					throw new ParseError("range", r.pos)
-				}
-				sink.put(sec, record, r.pos, sec.size as i32)
-				r.pos += sec.size as i32
-			}
-			return sec
-		})
-		for (const sec of o.sections) {
-			sec.fixups = many(r, () => new Fixup(r.uleb(), r.u8(), r.uleb() as i32, r.sleb()))
-		}
-		const n = r.uleb() as i32
-		const syms: Symbol[] = []
-		for (const j of 0 ... n - 1) {
-			const s = new Symbol(str(), r.u8(), r.sleb() as i32, r.uleb(), r.uleb())
-			if (insertedAt < 0 && extra.length > 0 && s.binding == Local) {
-				insertedAt = j
-				for (const m of extra) {
-					syms.push(new Symbol(m, Global, -1))
-				}
-			}
-			syms.push(s)
-		}
-		if (insertedAt < 0 && extra.length > 0) {
-			for (const m of extra) {
-				syms.push(new Symbol(m, Global, -1))
-			}
-		}
-		o.symbols = syms
-	} catch (e: ParseError) {
-		throw new CompileError(`${name}: a malformed record`)
-	}
-	if (insertedAt >= 0) {
-		const shift = extra.length
-		for (const sec of o.sections) {
-			for (const f of sec.fixups) {
-				if (f.symbol >= insertedAt) {
-					f.symbol += shift
-				}
-			}
-		}
-	}
-	for (const sec of o.sections) {
-		if (sec.name == ".llvm_stackmaps") {
-			for (const f of sec.fixups) {
-				f.symbol = own(o, f.symbol)
-			}
-		}
-	}
-	return o
-}
-
-/// Reads o's symbols and fixups from its record, of which read read the head, if named but the local symbols; the
-/// indices of its symbols' names, of a table of count, null if the record is not as written. A symbol with a name of
-/// the table is of no name here.
-export function rest(o: Object, record: string, count: i32, named = false): i32[] | null {
-	const r = new Reader(record)
-	const str = () => r.raw(r.uleb() as i32)
-	try {
-		object(r, o.arch)
-		for (const sec of o.sections) {
-			sec.fixups = many(r, () => new Fixup(r.uleb(), r.u8(), r.uleb() as i32, r.sleb()))
-		}
-		o.symbols = []
-		const names: i32[] = []
-		for (const _ of 1 ... (r.uleb() as i32)) {
-			const binding = r.u8()
-			if (named && binding == Local) {
-				break
-			}
-			const g = if (binding == Local) -1 else (r.uleb() as i32) - 1
-			if (g < -1 || g >= count) {
-				return null
-			}
-			const s = new Symbol(if (g < 0) str() else "", binding, r.sleb() as i32, r.uleb())
-			s.size = if (binding == Local) r.uleb() else 0
-			o.symbols.push(s)
-			names.push(g)
-		}
-		return names
 	} catch (e: ParseError) {
 		return null
 	}

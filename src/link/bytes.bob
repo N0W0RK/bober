@@ -278,7 +278,7 @@ export class Bytes {
 	}
 
 	/// The page the byte at at is in, written from now on.
-	private page(at: u64): u8[] {
+	page(at: u64): u8[] {
 		const p = (at >> 12) as i32
 		while (this.pages.length <= p) {
 			this.pages.push(none)
@@ -299,6 +299,135 @@ export class Bytes {
 
 /// A page not written.
 const none: u8[] = []
+
+/// Appends to a Bytes of no file, at its length, which it moves past what it writes.
+export class BytesWriter {
+	readonly bytes: Bytes
+	/// The page written last, and its number.
+	private page: u8[] = none
+	private p: u64 = 0xffffffff_ffffffff
+
+	constructor(bytes: Bytes) { this.bytes = bytes }
+
+	u8(v: u8) {
+		const at = this.bytes.length
+		if (at >> 12 != this.p) {
+			this.p = at >> 12
+			this.page = this.bytes.page(at)
+		}
+		this.page[(at & 0xfff) as i32] = v
+		this.bytes.length = at + 1
+	}
+
+	/// v's low n bytes, little-endian.
+	int(v: u64, n: i32) {
+		for (const i of 0 ... n - 1) {
+			this.u8((v >> 8 * i) as u8)
+		}
+	}
+
+	uleb(v: u64) {
+		let x = v
+		while (x >= 0x80) {
+			this.u8((x | 0x80) as u8)
+			x = x >> 7
+		}
+		this.u8(x as u8)
+	}
+
+	sleb(v: i64) {
+		let x = v
+		while (x < -64 || x > 63) {
+			this.u8((x | 0x80) as u8)
+			x = x >> 7
+		}
+		this.u8((x & 0x7f) as u8)
+	}
+
+	/// The n bytes of s from from.
+	raw(s: string, from: i32, n: i32) {
+		this.bytes.setSlice(this.bytes.length, s, from, n)
+		this.bytes.length += n as u64
+	}
+
+	/// s, after its length.
+	str(s: string) {
+		this.uleb(s.length as u64)
+		this.raw(s, 0, s.length)
+	}
+}
+
+/// Reads a Bytes from pos on, as a BytesWriter wrote it.
+export class BytesReader {
+	bytes: Bytes
+	pos: u64
+	/// The page read last, if written, and its number.
+	private page: u8[] = none
+	private p: u64 = 0xffffffff_ffffffff
+
+	constructor(bytes: Bytes, pos: u64) {
+		this.bytes = bytes
+		this.pos = pos
+	}
+
+	reset(bytes: Bytes, pos: u64) {
+		if (this.bytes != bytes) {
+			this.bytes = bytes
+			this.p = 0xffffffff_ffffffff
+			this.page = none
+		}
+		this.pos = pos
+	}
+
+	u8(): u8 {
+		const at = this.pos
+		this.pos = at + 1
+		if (at >> 12 != this.p) {
+			this.p = at >> 12
+			this.page = if (this.bytes.written(at)) this.bytes.pages[(at >> 12) as i32] else none
+		}
+		return if (this.page.length > 0) this.page[(at & 0xfff) as i32] else this.bytes.get(at, 1) as u8
+	}
+
+	uleb(): u64 {
+		let v: u64 = 0
+		let shift = 0
+		while (true) {
+			const b = this.u8()
+			v = v | ((b & 0x7f) as u64) << shift
+			shift += 7
+			if (b < 0x80) {
+				return v
+			}
+		}
+	}
+
+	sleb(): i64 {
+		let v: i64 = 0
+		let shift = 0
+		while (true) {
+			const b = this.u8()
+			v = v | ((b & 0x7f) as i64) << shift
+			shift += 7
+			if (b < 0x80) {
+				return if (shift < 64 && (b & 0x40) != 0) v | (-1 as i64) << shift else v
+			}
+		}
+	}
+
+	/// Past a string a BytesWriter wrote.
+	skip() {
+		const n = this.uleb()
+		this.pos += n
+	}
+
+	/// The string a BytesWriter wrote.
+	str(): string {
+		const n = this.uleb()
+		this.pos += n
+		return this.bytes.slice(this.pos - n, this.pos)
+	}
+}
 
 /// The n bytes of s at at, little-endian.
 export function u(s: string, at: i32, n: i32): u64 {
@@ -424,6 +553,17 @@ export function store(f: File, bytes: Bytes) {
 export function mapped(bytes: Bytes): string {
 	const dir = makeTempDir("bober-")
 	const f = open(`${dir}/image`, "w")
+	if (bytes.file.length > 0) {
+		const n = min(bytes.file.length as u64, bytes.length)
+		let at: u64 = 0
+		while (at < n) {
+			const k = min(4096, n - at)
+			if (!bytes.written(at) && memcmp(bytesAt(addr(bytes.file)) + at, bytesAt(addr(zeroPage)), k) != 0) {
+				f.writeAt(at, bytes.file.slice(at as i32, (at + k) as i32))
+			}
+			at += 4096
+		}
+	}
 	store(f, bytes)
 	f.close()
 	const s = mapFile(`${dir}/image`)

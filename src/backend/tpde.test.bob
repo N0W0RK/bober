@@ -8,9 +8,11 @@ import { LLVM } from "./llvm"
 import { Tpde } from "./tpde"
 import { CompileError } from "../error"
 import { ld } from "../bober"
+import { arm64 } from "../link/arm64"
 import { elf } from "../link/elf"
-import { objectOf } from "../link/keep"
+import { Linker } from "../link/link"
 import { Local, Object, Sink } from "../link/object"
+import { x64 } from "../link/x64"
 import { getpid } from "unistd.h"
 
 test "a broken module does not verify" {
@@ -204,9 +206,13 @@ test "each unit of a module is an object of its own, naming the symbols of the o
 	assert maps == [false, false, true, false]
 	// and their records, as the linker reads them, the same (with shared symbols before local ones)
 	const shape = (o: Object) => [...o.sections.map(s => `${s.name} ${s.kind} ${s.size} ${s.fixups.length}`),
+		...o.sections.map(s => s.fixups.map(f => `${f.at} ${f.kind} ${o.symbols[f.symbol].name} ${f.addend}`)
+			.join(" ")),
 		...o.symbols.filter(s => s.binding != 0).map(s => `${s.name} ${s.binding} ${s.section} ${s.value}`),
 		...o.symbols.filter(s => s.binding == 0).map(s => `${s.name} ${s.binding} ${s.section} ${s.value}`)].join(", ")
-	const recObjs = b.objects(4).map(x => objectOf("m.o", objects[0].arch, x, data))
+	const arch = objects[0].arch
+	const l = new Linker(if (arch == "arm64") arm64 else x64, elf, null, data)
+	const recObjs = b.objects(4).map(x => l.readObject(l.addRecord("m.o", arch, x, [], [], false)))
 	assert recObjs.map(shape) == objects.map(shape)
 	for (const o of recObjs) {
 		let seenLocal = false

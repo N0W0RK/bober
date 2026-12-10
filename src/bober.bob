@@ -56,7 +56,7 @@ import { macho, named } from "./link/macho"
 import { pe } from "./link/pe"
 import { x64 } from "./link/x64"
 import { Bytes, store, u } from "./link/bytes"
-import { objectOf, stamp, stamped, storer } from "./link/keep"
+import { stamp, stamped, storer } from "./link/keep"
 import { Linker, Stale, key } from "./link/link"
 import { Const, Global, Kept, Object, Section, Sink, Symbol, Weak } from "./link/object"
 import { SyntaxError } from "./lex"
@@ -1940,7 +1940,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 		const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
 		const now = new Set[string]()
 		// of its version, at -O2 or -Og its own, else TPDE's or LLVM's
-		for (const x of apart(p, m, o, c, l.sink, defs[m], marks, bodies!, copies!, facts!, u => {
+		for (const x of apart(p, m, o, c, l, l.sink, defs[m], marks, bodies!, copies!, facts!, u => {
 			now.add(key(u))
 			return lacks(u, [key(u)], if (maker(c) != "O1") [u] else [u, madeBy(u, "O2")])
 		}, old == null)) {
@@ -2273,7 +2273,7 @@ export function reconcile(r: Reconcile) {
 		for (const m of r.unchanged.map(u => p.module(u)).filter(m => m >= 0 && !p.modules[m].kept)) {
 			const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
 			const of: [string, Object][] = []
-			for (const x of apart(p, m, o, f, sink, defs[m], marks, bodies, copies, facts,
+			for (const x of apart(p, m, o, f, null, sink, defs[m], marks, bodies, copies, facts,
 				u => held.has(madeBy(u, "O1")))) {
 				of.push([madeBy(x.name, "O1"), x])
 			}
@@ -2446,8 +2446,9 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 /// whichever makes it. The glue names names, each unit the marks of what its decls are made of (reads) but those it
 /// defines, and but the glue or a copy the anchor, so that it goes with the glue of another level or world; a copy goes
 /// once none names it (Linker.add).
-function apart(p: Program, m: i32, o: Options, f: Compile, sink: Sink, defs: u64[], names: string[], bodies: Bodies,
-	copies: HashMap[string, i32], facts: Facts, lacks: (name: string) => bool, drop = false): Object[] throws CompileError {
+function apart(p: Program, m: i32, o: Options, f: Compile, l: Linker | null, sink: Sink, defs: u64[], names: string[],
+	bodies: Bodies, copies: HashMap[string, i32], facts: Facts, lacks: (name: string) => bool,
+	drop = false): Object[] throws CompileError {
 	const by = maker(f)
 	const llvm = by != "O1"
 	const b: LLVM | Tpde = if (llvm) new LLVM(p.modules[m].path, if (by == "Og") 0 else 2)
@@ -2515,28 +2516,28 @@ function apart(p: Program, m: i32, o: Options, f: Compile, sink: Sink, defs: u64
 		if (!made) {
 			continue
 		}
-		let extra: string[] = []
-		if (!llvm && k != spec) {
-			for (const h of marks) {
-				extra.push(marker(h))
+		if (!llvm) {
+			// TPDE's record, linked as it is, the glue's defining its marks.
+			const glue = k == spec
+			const refs = marks.map(h => marker(h))
+			const j = l!.addRecord(name, machine.arch, objects[i], if (glue) [...defs.map(h => marker(h)), at] else [],
+				if (glue) [...names, ...refs] else if (home(k) != "") [...refs, at] else refs, home(name) == "")
+			objects[i] = ""
+			if (onUnit != null) {
+				onUnit!(l!.readObject(j), sink)
 			}
-			if (home(k) != "") {
-				extra.push(at)
-			}
+			continue
 		}
-		const x = if (llvm) format.read(name, objects[i], sink)
-			else objectOf(name, machine.arch, objects[i], sink, extra)
+		const x = format.read(name, objects[i], sink)
 		objects[i] = ""
 		// An object file's strings copied, lest they keep all of it until it is linked.
-		if (llvm) {
-			for (const s of x.sections) {
-				s.group = ""
-				s.name = s.name.copy()
-				s.order = s.order.copy()
-			}
-			for (const s of x.symbols) {
-				s.name = s.name.copy()
-			}
+		for (const s of x.sections) {
+			s.group = ""
+			s.name = s.name.copy()
+			s.order = s.order.copy()
+		}
+		for (const s of x.symbols) {
+			s.name = s.name.copy()
 		}
 		if (k == spec) {
 			x.sections.push(new Section(".rodata", Const))
@@ -2551,7 +2552,7 @@ function apart(p: Program, m: i32, o: Options, f: Compile, sink: Sink, defs: u64
 			for (const h of marks) {
 				x.symbols.push(new Symbol(marker(h), Global, -1))
 			}
-		} else if (llvm) {
+		} else {
 			for (const h of marks) {
 				x.symbols.push(new Symbol(marker(h), Global, -1))
 			}
