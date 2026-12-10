@@ -1,14 +1,14 @@
-import { SyntaxError, Tok } from "./lex"
-import { Parser, Tree } from "./parse"
+import { SyntaxError } from "./lex"
+import { Node, Parser } from "./parse"
 
 /// Writes each construct as (kind:token parts), leaving out :token where it is the kind itself or a bracket.
-function sexpr(src: string, p: Tree | Tok): string {
-	if (p instanceof Tok) {
-		return " " + src.slice(p.loc.pos, p.loc.end())
-	}
+function sexpr(src: string, p: Node): string {
 	const text = src.slice(p.t.loc.pos, p.t.loc.end())
+	if (p.kind == "token") {
+		return " " + text
+	}
 	let s = ` (${p.kind}` + (if (text == p.kind || text == "(" || text == "[" || text == "{") "" else ":" + text)
-	for (const q of p.parts) {
+	for (const q of p.parts!) {
 		s += sexpr(src, q)
 	}
 	return s + ")"

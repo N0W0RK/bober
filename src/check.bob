@@ -17,7 +17,7 @@ import * as dts from "./dts"
 import { CompileError } from "./error"
 import { Kind, Loc, SyntaxError, Tok } from "./lex"
 import { Bound, Lift, bound, hash, searched, source } from "./lift"
-import { Parser, Shape, Syntax, Tree, prec } from "./parse"
+import { Node, Parser, Ref, Shape, Syntax, prec } from "./parse"
 import { builtin, builtinPath, root, runtime } from "./root"
 import { treeOf } from "./cache"
 import { graph } from "./graph"
@@ -35,9 +35,6 @@ let first = ["array", "string", "type", "c", "tag", "error", "mem", "iter", "io"
 export const prelude = ["print", "readFile", "writeFile", "args", "targetOs", "targetArch", "now", "random", "idOf",
 	"chr", "String", "fromC", "C", "Deprecated", "Distinct", "Experimental", "Type", "IoError", "Trap", "trap",
 	"Iterator", "Iterable", "void"]
-
-/// The constructs a doc comment documents.
-const documented: Syntax[] = ["test", "var", "function", "class", "type", "method", "prop", "param", "typeParam"]
 
 /// What the compiler lowers the builtin types and the prelude to, which every program holds.
 export let lowered = [...first, ...["equal", "show", "math", "fiber"].map(builtinPath)]
@@ -372,34 +369,8 @@ export class Ignore implements Checked {
 /// has no source; a namespace's, its module's path.
 export type Origin = [string, Tok] | i32 | string
 
-/// A construct, or a token where kind is "token".
-export class Node {
-	kind: Syntax | "token"
-	t: Tok
-	/// Its parts, a token's none.
-	parts: Node[] | null = null
-	/// Where its closing token is, if it has one, as Tree's end.
-	end = 0
-	/// Its value's type once checked; of a type expression, declaration or pattern, the type it stands for.
-	type: Type | null = null
-	/// A declaration's or member's tags ([Classes and interfaces]), once typed.
-	tags: Type[] | null = null
-	/// What it names once checked: of a name, declared, imported or used, or `this`, its binding; of an import's spec
-	/// or namespace, its module's; of a member's declaration or name, or the string of a subscript by one, the member,
-	/// and of a new its constructor if the next stage is told (tellsNames); of a for over an Iterator or Iterable, the
-	/// calls it makes; else null.
-	ref: Binding | Access | Iteration | null = null
-	/// Of the name of a generic given type args or called, its type args: given, by default or inferred.
-	targs: Type[] | null = null
-
-	constructor(kind: Syntax | "token", t: Tok) {
-		this.kind = kind
-		this.t = t
-	}
-}
-
 /// The member a member's name names.
-export class Access {
+export class Access implements Ref {
 	member: Member
 	/// Of an instance's, the embedded fields it is promoted through from the object ([Classes and interfaces]),
 	/// outermost first.
@@ -412,11 +383,13 @@ export class Access {
 		this.path = path
 		this.owner = owner
 	}
+
+	astRef() {}
 }
 
 /// The methods a for over an Iterator, or the one an Iterable's iter() gives, calls without args ([for]): each a token
 /// named as a call's callee is, its ref the method's Access, its targs their defaults, its type the method's as called.
-export class Iteration {
+export class Iteration implements Ref {
 	/// Of an Iterable, else null.
 	iter: Node | null
 	next: Node
@@ -427,6 +400,8 @@ export class Iteration {
 		this.next = next
 		this.current = current
 	}
+
+	astRef() {}
 }
 
 /// The program's unique name of the top-level declaration name p names, as its module's path and its name; a
@@ -1212,7 +1187,7 @@ class Decl {
 type Init = { fns: Node[], b: Binding | null, user: Decl | null }
 
 /// What a name stands for: a value, or a type where isType. A top-level one is typed when first needed.
-export class Binding {
+export class Binding implements Ref {
 	type: Type | null
 	/// What a condition, jump or assignment narrowed it to ([Narrowing]).
 	narrowed: Type | null = null
@@ -1256,6 +1231,8 @@ export class Binding {
 		this.mutable = mutable
 		this.isType = isType
 	}
+
+	astRef() {}
 }
 
 /// A binding narrowed to type, or to none.
@@ -1477,9 +1454,9 @@ class Checker {
 		const imports: Node[] = []
 		const early = !builtin(this.m.path)
 		try {
-			let t = this.p.parse()
-			while (t != null) {
-				const n = this.node(t)
+			let n = this.p.parse()
+			while (n != null) {
+				this.prepare(n)
 				if (n.kind != "import") {
 					ds.push(this.declare(n))
 				} else {
@@ -1488,7 +1465,7 @@ class Checker {
 					}
 					imports.push(n)
 				}
-				t = this.p.parse()
+				n = this.p.parse()
 			}
 			this.p.strays((at, msg, warning) => this.report(at, msg, warning))
 		} catch (e: SyntaxError) {
@@ -1584,22 +1561,19 @@ class Checker {
 		}
 	}
 
-	/// t's construct, after reporting what in it [Binary operators] needs parenthesized.
-	private node(t: Tree): Node {
-		const n = new Node(t.kind, t.t)
-		n.end = t.end
-		const ps: Node[] = []
-		for (const p of t.parts) {
-			ps.push(if (p instanceof Tree) this.node(p) else new Node("token", p))
+	/// Takes the doc comments of n's constructs, and reports what in them [Binary operators] needs parenthesized.
+	private prepare(n: Node) {
+		if (n.kind == "token") {
+			return
 		}
-		n.parts = ps
-		if (documented.includes(t.kind)) {
-			this.p.doc(start(n).pos, stop(n), n.t.loc.pos)
+		for (const p of n.parts!) {
+			this.prepare(p)
 		}
-		if (n.kind == "binary" || n.kind == "chain") {
-			this.parens(n)
+		switch (n.kind) {
+			case "test", "var", "function", "class", "type", "method", "prop", "param", "typeParam":
+				this.p.doc(start(n).pos, stop(n), n.t.loc.pos)
+			case "binary", "chain": this.parens(n)
 		}
-		return n
 	}
 
 	/// Rejects what [Binary operators] forbids without parentheses: as or ?? mixed with other binary operators, a unary

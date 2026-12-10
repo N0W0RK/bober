@@ -98,8 +98,9 @@ export function bom(src: string): i32 { return if (startsWith(src, "\xEF\xBB\xBF
 export class Lexer {
 	private src = ""
 	private pos: i32 = 0
-	/// The token ahead, scanned when first needed.
-	private tok: Tok | null = null
+	/// The token ahead, scanned in place when first needed: taking it overwrites it.
+	private cur: ...Tok
+	private hasCur = false
 	private lines: i32[] = []
 	/// The last token taken other than a comment.
 	private last: Kind = ";"
@@ -109,12 +110,15 @@ export class Lexer {
 		this.pos = bom(src)
 	}
 
-	/// The token ahead, retagged as keyword `want` if it spells that contextual keyword.
+	/// The token ahead, retagged as keyword `want` if it spells that contextual keyword. It is the lexer's own, valid
+	/// until the next is scanned.
 	peek(want: Kind = "ident"): Tok throws SyntaxError {
-		const t = this.tok ?? this.scan()
-		this.tok = t
-		this.is(t, want)
-		return t
+		if (!this.hasCur) {
+			this.scan()
+			this.hasCur = true
+		}
+		this.is(this.cur, want)
+		return this.cur
 	}
 
 	/// Whether t is of kind `want`, retagging t first if it spells that contextual keyword.
@@ -125,23 +129,37 @@ export class Lexer {
 		return t.kind == want
 	}
 
+	/// A copy of the token ahead, then takes it.
 	next(): Tok throws SyntaxError {
+		const t: Tok = { ...this.peek() }
+		this.step()
+		return t
+	}
+
+	/// Takes the token ahead.
+	step() throws SyntaxError {
 		const t = this.peek()
 		if (t.kind != "comment") {
 			this.last = t.kind
 		}
-		this.tok = null
-		return t
+		this.hasCur = false
 	}
 
 	/// Takes a } ahead as where a template's text resumes after ${.
 	resume(): Tok throws SyntaxError {
+		this.retag()
+		return this.next()
+	}
+
+	/// Retags a } ahead as where a template's text resumes after ${.
+	retag() throws SyntaxError {
 		const t = this.peek()
 		if (t.kind == "}") {
 			this.pos = t.loc.pos
-			this.tok = new Tok(this.template("templateMid", "templateTail"), Loc.at(t.loc.pos, this.pos - t.loc.pos))
+			t.kind = this.template("templateMid", "templateTail")
+			t.loc.len = this.pos - t.loc.pos
+			t.nl = false
 		}
-		return this.next()
 	}
 
 	/// Lexes on from i, a line's end or the source's, as a parser recovering from a syntax error does.
@@ -156,7 +174,7 @@ export class Lexer {
 			this.pos++
 		}
 		this.pos = i
-		this.tok = null
+		this.hasCur = false
 		this.last = ";"
 	}
 
@@ -169,17 +187,15 @@ export class Lexer {
 		return [i + 1, pos - bol + 1]
 	}
 
-	private scan(): Tok {
+	private scan() {
 		this.blanks()
-		const nl = this.at(0) == lf
+		this.cur.nl = this.at(0) == lf
 		while (this.at(0) == lf) {
 			this.newline()
 			this.pos++
 			this.blanks()
 		}
-		const t = this.token()
-		t.nl = nl
-		return t
+		this.token()
 	}
 
 	private blanks() {
@@ -207,7 +223,7 @@ export class Lexer {
 	/// 'a' == "a"
 	/// "\x41\u{42}" == "AB"
 	/// ```
-	private token(): Tok {
+	private token() {
 		const start = this.pos
 		const cur = this.at(0)
 		const kind = switch (cur) {
@@ -219,7 +235,9 @@ export class Lexer {
 			case slash: if (this.at(1) == slash) this.comment() else this.punct()
 			default: this.punct()
 		}
-		return new Tok(kind, Loc.at(start, this.pos - start))
+		this.cur.kind = kind
+		this.cur.loc.pos = start
+		this.cur.loc.len = this.pos - start
 	}
 
 	private ident(): Kind {

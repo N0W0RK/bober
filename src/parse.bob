@@ -3,6 +3,7 @@
 import { comma, isBlank, isSpace, lf, rbrace, rbracket, rparen, semicolon, slash } from "../std/ascii"
 import { indexOf, partitionPoint, startsWith } from "../std/algo"
 import { Keyword, Kind, Lexer, Loc, SyntaxError, Tok, assigns, bom } from "./lex"
+import { Type } from "./type"
 
 /// A construct, entered at its keyword, operator or opening bracket, at the name of a typeParam, prop
 /// or method, or at the first token of a param. A block is the statements after { or a case's :, and
@@ -15,23 +16,43 @@ export type Syntax = "import" | "test" | "var" | "function" | "method" | "typePa
 /// What the last expression parsed is on the outside: a binary operator, as, await, ident, new, (,
 /// one of these, or "" for anything else.
 export type Shape = Kind | "unary" | "member" | "index" | "call" | "array" | ""
-type Part = Tree | Tok
 
-/// A construct and its parts in source order. Types, patterns, and statements without an assignment are
-/// expressions. A token part is a name, literal, operator, modifier or comment, or the token before an
-/// optional part.
-export class Tree {
-	kind: Syntax
+/// What a checked Node's ref holds: a Binding, Access or Iteration (src/check.bob).
+export interface Ref {
+	astRef(): void
+}
+
+/// A construct and its parts in source order, or a token where kind is "token", with what checking finds. Types,
+/// patterns, and statements without an assignment are expressions. A token part is a name, literal, operator, modifier
+/// or comment, or the token before an optional part.
+export class Node {
+	kind: Syntax | "token"
 	t: ...Tok
-	parts: Part[]
+	/// Its parts, a token's none.
+	parts: Node[] | null
 	/// Where its parts end, before its closing token, for a block, switch, parenthesized expression or one of items in
 	/// brackets.
 	end: i32 = 0
+	/// Its value's type once checked; of a type expression, declaration or pattern, the type it stands for.
+	type: Type | null = null
+	/// A declaration's or member's tags ([Classes and interfaces]), once typed.
+	tags: Type[] | null = null
+	/// What it names once checked: of a name, declared, imported or used, or `this`, its binding; of an import's spec
+	/// or namespace, its module's; of a member's declaration or name, or the string of a subscript by one, the member,
+	/// and of a new its constructor if the next stage is told (tellsNames); of a for over an Iterator or Iterable, the
+	/// calls it makes; else null.
+	ref: Ref | null = null
+	/// Of the name of a generic given type args or called, its type args: given, by default or inferred.
+	targs: Type[] | null = null
 
-	constructor(kind: Syntax, t: Tok, parts: Part[] = []) {
+	/// A construct's parts start empty if not given.
+	constructor(kind: Syntax | "token", t: Tok, parts: Node[] | null = null) {
 		this.kind = kind
 		this.t = { ...t }
 		this.parts = parts
+		if (parts == null && kind != "token") {
+			this.parts = []
+		}
 	}
 }
 
@@ -118,8 +139,8 @@ export class Parser {
 	}
 
 	/// The next of the file's imports and then declarations, or null at its end.
-	parse(): Tree | null throws SyntaxError {
-		let t: Tree | null = null
+	parse(): Node | null throws SyntaxError {
+		let t: Node | null = null
 		while (t == null && this.recover(() => {
 			const k = this.peek().kind
 			if (k != "eof") {
@@ -162,7 +183,8 @@ export class Parser {
 	/// The line and column of pos, from 1, within the source parsed so far.
 	lineCol(pos: i32): [i32, i32] { return this.l.lineCol(pos) }
 
-	/// The token ahead, after reading the comments before it; want may be a contextual keyword it spells.
+	/// The token ahead, after reading the comments before it; want may be a contextual keyword it spells. It is the
+	/// lexer's, overwritten as the next token is scanned.
 	private peek(want: Kind = "ident"): Tok {
 		let t = this.l.peek(want)
 		while (t.kind == "comment") {
@@ -173,168 +195,174 @@ export class Parser {
 		return t
 	}
 
-	/// Takes the token ahead, or where resume, the template part after the expression just parsed.
-	private next(resume = false): Tok {
-		this.peek()
-		const t = if (resume) this.l.resume() else this.l.next()
-		this.end = t.loc.end()
-		return t
+	/// Takes the token ahead.
+	private step() {
+		this.end = this.peek().loc.end()
+		this.l.step()
 	}
 
-	private imp(): Tree {
-		const n = new Tree("import", this.next())
+	/// Takes the token ahead as a construct of kind with parts, or as a token.
+	private next(kind: Syntax | "token" = "token", parts: Node[] | null = null): Node {
+		const n = new Node(kind, this.peek(), parts)
+		this.step()
+		return n
+	}
+
+	private imp(): Node {
+		const n = this.next("import")
 		if (this.peek().kind != "string") {
 			if (this.peek().kind == "{") {
-				n.parts.push(this.listOf("object", this.next(), "}", this.alias))
+				n.parts!.push(this.listOf("object", "{", "}", this.alias))
 			} else if (this.peek().kind == "ident") {
-				n.parts.push(this.expect("ident"))
+				n.parts!.push(this.expect("ident"))
 			} else {
-				n.parts.push(this.alias("*"))
+				n.parts!.push(this.alias("*"))
 			}
-			this.expect("from")
+			this.skip("from")
 		}
-		n.parts.push(this.expect("string"))
+		n.parts!.push(this.expect("string"))
 		this.tags(n)
 		return n
 	}
 
-	private alias(name: Kind = "ident"): Part {
+	private alias(name: Kind = "ident"): Node {
 		const x = this.expect(name)
-		const t = this.peek()
-		return if (this.eat("as")) new Tree("binary", t, [x, this.expect("ident")]) else x
+		if (this.peek("as").kind != "as") {
+			return x
+		}
+		const n = this.next("binary", [x])
+		n.parts!.push(this.expect("ident"))
+		return n
 	}
 
-	private top(): Tree {
+	private top(): Node {
 		if (this.peek("test").kind == "test") {
 			return this.testBlock(true)
 		}
-		const t = this.peek()
-		return this.decl(if (this.eat("export")) [t] else [])
+		return this.decl(if (this.peek().kind == "export") [this.next()] else [])
 	}
 
-	private decl(mods: Part[]): Tree {
-		const t = this.next()
-		switch (t.kind) {
+	private decl(mods: Node[]): Node {
+		const n = this.next("var", mods)
+		switch (n.t.kind) {
 			case "let", "const":
-				const n = new Tree("var", t, mods)
-				n.parts.push(this.pattern())
+				n.parts!.push(this.pattern())
 				this.optExpr(n, ":")
 				this.tags(n)
 				this.optExpr(n, "=")
 				return n
-			case "function": return this.fn("function", t, mods)
+			case "function": return this.fn("function", n)
 			case "type":
-				const n = new Tree("type", t, mods)
-				n.parts.push(this.expect("ident"))
+				n.kind = "type"
+				n.parts!.push(this.expect("ident"))
 				this.typeParams(n)
 				this.tags(n)
-				this.expect("=")
-				n.parts.push(this.expr())
+				this.skip("=")
+				n.parts!.push(this.expr())
 				return n
 			case "class", "interface":
-				const n = new Tree("class", t, mods)
-				n.parts.push(this.expect("ident"))
+				n.kind = "class"
+				n.parts!.push(this.expect("ident"))
 				this.typeParams(n)
-				if (this.opt(n, if (t.kind == "class") "implements" else "extends")) {
-					n.parts.push(this.expr())
+				if (this.opt(n, if (n.t.kind == "class") "implements" else "extends")) {
+					n.parts!.push(this.expr())
 				}
 				this.tags(n)
-				n.parts.push(this.object("members"))
+				n.parts!.push(this.object("members"))
 				return n
 		}
-		throw fail(t, "a declaration")
+		throw fail(n.t, "a declaration")
 	}
 
-	private testBlock(outer: bool): Tree {
-		const n = new Tree("test", this.next())
+	private testBlock(outer: bool): Node {
+		const n = this.next("test")
 		const k = this.peek().kind
 		if (k != "string" && (outer || k != "template" && k != "templateHead")) {
 			throw fail(this.peek(), "a test name")
 		}
-		n.parts.push(this.primary())
-		n.parts.push(this.block())
+		n.parts!.push(this.primary())
+		n.parts!.push(this.block())
 		return n
 	}
 
-	/// A function, after its name, or a method, which may lack a body.
-	private fn(kind: Syntax, t: Tok, mods: Part[]): Tree {
-		const n = new Tree(kind, t, mods)
+	/// A function, after its name, or a method, which may lack a body; n is at its token, with its modifiers.
+	private fn(kind: Syntax, n: Node): Node {
+		n.kind = kind
 		if (kind == "function") {
-			n.parts.push(this.expect("ident"))
+			n.parts!.push(this.expect("ident"))
 		}
 		this.typeParams(n)
-		n.parts.push(this.listOf("params", this.expect("("), ")", () => this.param(false)))
+		n.parts!.push(this.listOf("params", "(", ")", () => this.param(false)))
 		this.optExpr(n, ":")
 		this.errors(n)
 		this.tags(n)
 		if (kind == "function" && !this.header || this.peek().kind == "{") {
-			n.parts.push(this.block())
+			n.parts!.push(this.block())
 		}
 		return n
 	}
 
-	private typeParams(n: Tree) {
-		const t = this.peek()
-		if (!this.eat("[")) {
+	private typeParams(n: Node) {
+		if (this.peek().kind != "[") {
 			return
 		}
+		const ps = this.next("typeParams")
 		if (this.peek().kind == "]") {
 			throw fail(this.peek(), "a type parameter")
 		}
-		n.parts.push(this.listOf("typeParams", t, "]", this.typeParam))
+		this.list(ps, "]", this.typeParam)
+		n.parts!.push(ps)
 	}
 
-	private typeParam(): Tree {
-		const n = new Tree("typeParam", this.expect("ident"))
+	private typeParam(): Node {
+		const n = this.expect("ident", "typeParam")
 		this.optExpr(n, "extends")
 		this.optExpr(n, "=")
 		return n
 	}
 
-	private param(arrow: bool): Tree {
-		const t = this.peek()
+	private param(arrow: bool): Node {
+		const n = new Node("param", this.peek())
 		const rest = this.eat("...")
 		const name = if (arrow) this.expect("ident") else this.pattern()
-		const n = new Tree("param", t, [if (rest) new Tree("unary", t, [name]) else name])
+		n.parts!.push(if (rest) new Node("unary", n.t, [name]) else name)
 		if (this.header && this.opt(n, ":")) {
-			n.parts.push(this.arg()) // ...T, a C struct by value ([C headers])
+			n.parts!.push(this.arg()) // ...T, a C struct by value ([C headers])
 		}
 		this.typed(n)
 		return n
 	}
 
-	/// The param at t of the ident x parsed already, with its type and default.
-	private paramAt(t: Tok, x: Part): Tree {
-		const n = new Tree("param", t, [x])
+	/// The param of the ident x parsed already, with its type and default.
+	private paramAt(x: Node): Node {
+		const n = new Node("param", x.t, [x])
 		this.typed(n)
 		return n
 	}
 
 	/// A var's or param's type and default.
-	private typed(n: Tree) {
+	private typed(n: Node) {
 		this.optExpr(n, ":")
 		this.optExpr(n, "=")
 	}
 
 	/// A `throws` clause on the same line: the token and what follows.
-	private errors(n: Tree) {
-		const t = this.peek()
-		if (!t.nl && this.eat("throws")) {
-			n.parts.push(t)
+	private errors(n: Node) {
+		if (!this.peek().nl && this.opt(n, "throws")) {
 			this.eat("|")
-			n.parts.push(this.expr())
+			n.parts!.push(this.expr())
 		}
 	}
 
 	/// An object or the members of a class or interface, each ended by a comma or as in [Terminators].
-	private object(kind: Syntax = "object"): Tree {
-		const n = new Tree(kind, this.expect("{"))
+	private object(kind: Syntax = "object"): Node {
+		const n = this.expect("{", kind)
 		const step = () => {
 			const k = this.peek().kind
 			if (k == "}" || k == "eof") {
 				return false
 			}
-			n.parts.push(this.prop(kind == "members"))
+			n.parts!.push(this.prop(kind == "members"))
 			if (this.peek().kind != "}" && !this.eat(",") && !this.eat(";") && !this.peek().nl) {
 				throw fail(this.peek(), ",")
 			}
@@ -347,36 +375,37 @@ export class Parser {
 	}
 
 	/// Tags ([Classes and interfaces]), each a type after an @.
-	private tags(n: Tree) { while (this.optExpr(n, "@")) {} }
+	private tags(n: Node) { while (this.optExpr(n, "@")) {} }
 
-	private prop(member: bool): Part {
-		let key = this.next()
-		if (key.kind == "...") {
-			return new Tree("unary", key, [this.expr()])
+	private prop(member: bool): Node {
+		if (this.peek().kind == "...") {
+			return this.unary()
 		}
-		const mods: Part[] = []
-		while (!this.peek().nl && isKey(this.peek().kind) && this.modifier(key)) {
-			mods.push(key)
-			key = this.next()
+		const mods: Node[] = []
+		let n = this.next()
+		while (!this.peek().nl && isKey(this.peek().kind) && this.modifier(n.t)) {
+			mods.push(n)
+			n = this.next()
 		}
-		if (!isKey(key.kind)) {
-			throw fail(key, "a property")
+		if (!isKey(n.t.kind)) {
+			throw fail(n.t, "a property")
 		}
+		n.parts = mods
 		const k = this.peek().kind
 		if (k == "[" || k == "(") {
-			return this.fn("method", key, mods)
+			return this.fn("method", n)
 		}
-		const n = new Tree("prop", key, mods)
+		n.kind = "prop"
 		const value = this.opt(n, ":")
 		if (value) {
-			n.parts.push(this.arg())
+			n.parts!.push(this.arg())
 		}
 		if (member) {
 			this.tags(n)
 		}
 		const init = this.optExpr(n, "=")
-		if (key.kind != "ident" && !value && !init) {
-			throw fail(key, "an identifier")
+		if (n.t.kind != "ident" && !value && !init) {
+			throw fail(n.t, "an identifier")
 		}
 		return n
 	}
@@ -386,7 +415,7 @@ export class Parser {
 		return this.l.is(t, "static") || this.l.is(t, "private") || this.l.is(t, "readonly")
 	}
 
-	private pattern(): Part {
+	private pattern(): Node {
 		const t = this.peek()
 		if (t.kind != "ident" && t.kind != "[" && t.kind != "{") {
 			throw fail(t, "a pattern")
@@ -399,30 +428,31 @@ export class Parser {
 		return p
 	}
 
-	private block(): Tree {
-		const n = new Tree("block", this.expect("{"))
+	private block(): Node {
+		const n = this.expect("{", "block")
 		this.stmts(n)
 		this.close(n)
 		return n
 	}
 
 	/// Takes the } that ends n, or if recovering, at the end of the file, ends n with it.
-	private close(n: Tree) {
+	private close(n: Node) {
 		if (this.recovered != null && this.peek().kind == "eof") {
 			this.recovered!.push(fail(this.peek(), "}"))
 			n.end = this.src.length - 1
 		} else {
-			n.end = this.expect("}").loc.pos
+			n.end = this.want("}").loc.pos
+			this.step()
 		}
 	}
 
 	/// Statements up to a }, case or default.
-	private stmts(n: Tree) {
+	private stmts(n: Node) {
 		while (this.recover(() => {
 			if (ends(this.peek().kind)) {
 				return false
 			}
-			n.parts.push(this.stmt())
+			n.parts!.push(this.stmt())
 			this.term()
 			return true
 		})) {}
@@ -445,7 +475,7 @@ export class Parser {
 	/// Catch    = "catch" ["(" Pattern [":" Type] ")"] Block
 	/// Jump     = "return" [Expr] | "throw" Expr | "break" | "continue"
 	/// ```
-	private stmt(): Part {
+	private stmt(): Node {
 		const t = this.peek("test")
 		switch (t.kind) {
 			case "{": return this.block()
@@ -456,19 +486,18 @@ export class Parser {
 			case "switch": return this.switchOf(false)
 			case "try": return this.tryStmt()
 			case "while":
-				const n = new Tree("while", this.next())
+				const n = this.next("while")
 				this.paren(n)
-				n.parts.push(this.block())
+				n.parts!.push(this.block())
 				return n
 			case "break", "continue", "return", "throw", "assert":
-				const n = new Tree("jump", this.next())
+				const n = this.next("jump")
+				const j = n.t.kind
 				const k = this.peek()
-				if (t.kind != "break"
-					&& t.kind != "continue"
-					&& (t.kind != "return" || k.kind != ";" && !ends(k.kind) && !k.nl)) {
-					n.parts.push(this.expr())
+				if (j != "break" && j != "continue" && (j != "return" || k.kind != ";" && !ends(k.kind) && !k.nl)) {
+					n.parts!.push(this.expr())
 				}
-				if (t.kind == "assert") {
+				if (j == "assert") {
 					this.errors(n)
 				}
 				return n
@@ -486,7 +515,7 @@ export class Parser {
 	/// [x, y] = [y, x]      xs[0]++      x ??= 5      a.b[c] = 1
 	/// a = b = 1    a == 1    let b = a++    --a    { a, b } = c    // errors
 	/// ```
-	private simple(): Part {
+	private simple(): Node {
 		const x = this.expr()
 		const shape = this.shape
 		const t = this.peek()
@@ -495,8 +524,11 @@ export class Parser {
 			if (shape != "ident" && shape != "member" && shape != "index" && shape != "array") {
 				throw fail(t, "an assignable expression before it")
 			}
-			this.next()
-			return if (assign) new Tree("assign", t, [x, this.expr()]) else new Tree("assign", t, [x])
+			const n = this.next("assign", [x])
+			if (assign) {
+				n.parts!.push(this.expr())
+			}
+			return n
 		}
 		if (shape != "call" && shape != "new" && shape != "await") {
 			throw fail(t, "a call, await or new before it")
@@ -504,102 +536,107 @@ export class Parser {
 		return x
 	}
 
-	private ifStmt(): Tree {
-		const n = new Tree("if", this.next())
+	private ifStmt(): Node {
+		const n = this.next("if")
 		this.paren(n)
-		n.parts.push(this.block())
+		n.parts!.push(this.block())
 		if (this.opt(n, "else")) {
-			n.parts.push(if (this.peek().kind == "if") this.ifStmt() else this.block())
+			n.parts!.push(if (this.peek().kind == "if") this.ifStmt() else this.block())
 		}
 		return n
 	}
 
 	/// `for (init; cond; step) body` is a while of these four parts.
-	private forStmt(): Tree {
-		const n = new Tree("for", this.next())
-		this.expect("(")
+	private forStmt(): Node {
+		const n = this.next("for")
+		this.skip("(")
 		const k = this.peek().kind
 		const init = if (k == "let" || k == "const") this.decl([]) else this.simple()
-		if (init instanceof Tree && init.kind == "var" && init.parts.length == 1 && this.eat("of")) {
-			n.parts = [init.t, init.parts[0], this.range(1)]
+		if (init.kind == "var" && init.parts!.length == 1 && this.eat("of")) {
+			n.parts = [new Node("token", init.t), init.parts![0], this.range(1)]
 		} else {
 			n.kind = "while"
-			n.parts.push(init)
-			this.expect(";")
-			n.parts.push(this.expr())
-			this.expect(";")
-			n.parts.push(this.simple())
+			n.parts!.push(init)
+			this.skip(";")
+			n.parts!.push(this.expr())
+			this.skip(";")
+			n.parts!.push(this.simple())
 		}
-		this.expect(")")
-		n.parts.push(this.block())
+		this.skip(")")
+		n.parts!.push(this.block())
 		return n
 	}
 
 	/// An expression binding at least min, or a range of two.
-	private range(min: i32): Part {
+	private range(min: i32): Node {
 		const x = this.expr(min)
-		const t = this.peek()
-		return if (this.eat("...")) new Tree("binary", t, [x, this.expr(min)]) else x
+		return if (this.peek().kind == "...") this.pair(x, min) else x
 	}
 
-	private label(): Part { return this.range(As) }
+	private label(): Node { return this.range(As) }
 
-	private tryStmt(): Tree {
-		const n = new Tree("try", this.next())
-		n.parts.push(this.block())
+	private tryStmt(): Node {
+		const n = this.next("try")
+		n.parts!.push(this.block())
 		const caught = this.peek().kind == "catch"
 		if (caught) {
-			n.parts.push(this.catchClause())
+			n.parts!.push(this.catchClause())
 		}
 		if (this.opt(n, "finally")) {
-			n.parts.push(this.block())
+			n.parts!.push(this.block())
 		} else if (!caught) {
 			throw fail(this.peek(), "catch or finally")
 		}
 		return n
 	}
 
-	private catchClause(): Tree {
-		const n = new Tree("catch", this.next())
+	private catchClause(): Node {
+		const n = this.next("catch")
 		if (this.eat("(")) {
-			n.parts.push(this.pattern())
+			n.parts!.push(this.pattern())
 			this.optExpr(n, ":")
-			this.expect(")")
+			this.skip(")")
 		}
-		n.parts.push(this.block())
+		n.parts!.push(this.block())
 		return n
 	}
 
-	private switchOf(isExpr: bool): Tree {
-		const n = new Tree(if (isExpr) "switchExpr" else "switch", this.next())
+	private switchOf(isExpr: bool): Node {
+		const n = this.next(if (isExpr) "switchExpr" else "switch")
 		this.paren(n)
-		this.expect("{")
+		this.skip("{")
 		while (this.peek().kind != "}") {
-			n.parts.push(this.arm(isExpr))
+			n.parts!.push(this.arm(isExpr))
 		}
-		n.end = this.next().loc.pos
+		n.end = this.peek().loc.pos
+		this.step()
 		this.shape = ""
 		return n
 	}
 
-	private arm(isExpr: bool): Tree {
-		const c = this.next()
-		if (c.kind != "case" && c.kind != "default") {
-			throw fail(c, "case or default")
+	private arm(isExpr: bool): Node {
+		const c = this.peek().kind
+		if (c != "case" && c != "default") {
+			throw fail(this.peek(), "case or default")
 		}
-		const n = new Tree("case", c)
-		const colon = if (c.kind == "case") this.list(n, ":", this.label) else this.expect(":")
+		const n = this.next("case")
+		if (c == "case") {
+			this.items(n, ":", this.label)
+		} else {
+			this.want(":")
+		}
 		if (isExpr) {
-			n.parts.push(this.expr())
+			this.step()
+			n.parts!.push(this.expr())
 			this.term()
 			return n
 		}
+		const body = this.next("block")
 		if (ends(this.peek().kind)) {
 			throw fail(this.peek(), "a statement")
 		}
-		const body = new Tree("block", colon)
 		this.stmts(body)
-		n.parts.push(body)
+		n.parts!.push(body)
 		return n
 	}
 
@@ -621,94 +658,102 @@ export class Parser {
 	/// Paren   = FnType | ArrowParams [":" Type] "=>" ArrowBody | "(" Expr ")"
 	/// New     = "new" Primary {"." Ident | "[" [Expr {"," Expr} [","]] "]"} Args
 	/// ```
-	private expr(min = 1): Part {
-		const t = this.peek()
-		if (min == 1 && this.eat("if")) {
-			const n = new Tree("ifExpr", t)
+	private expr(min = 1): Node {
+		if (min == 1 && this.peek().kind == "if") {
+			const n = this.next("ifExpr")
 			this.paren(n)
-			n.parts.push(this.branch())
-			this.expect("else")
-			n.parts.push(this.branch())
+			n.parts!.push(this.branch())
+			this.skip("else")
+			n.parts!.push(this.branch())
 			this.shape = ""
 			return n
 		}
 		let x = this.prefix()
 		let shape = this.shape
 		while (continues(this.peek()) && power(this.peek("as").kind) >= min) {
-			const op = this.next()
-			x = if (prec(op.kind) == 0) this.suffix(x, op) else this.binary(x, op, shape)
+			const op = this.next("binary", [x])
+			x = if (prec(op.t.kind) == 0) this.suffix(op) else this.binary(op, shape)
 			shape = this.shape
 		}
 		this.shape = shape
 		return x
 	}
 
-	/// x op and its right, where x is of shape.
-	private binary(x: Part, op: Tok, shape: Shape): Tree {
-		const level = prec(op.kind)
-		const y = this.expr(if (op.kind == "**") level else level + 1)
-		this.shape = op.kind
-		return new Tree(if (level == 4 && prec(shape) == 4) "chain" else "binary", op, [x, y])
+	/// The binary n at its operator, its left of shape parsed already, with its right.
+	private binary(n: Node, shape: Shape): Node {
+		const op = n.t.kind
+		const level = prec(op)
+		n.parts!.push(this.expr(if (op == "**") level else level + 1))
+		this.shape = op
+		if (level == 4 && prec(shape) == 4) {
+			n.kind = "chain"
+		}
+		return n
 	}
 
-	private branch(): Part {
+	private branch(): Node {
 		if (this.peek().kind == "{") {
 			throw fail(this.peek(), "an expression")
 		}
 		return this.expr()
 	}
 
-	private prefix(): Part {
-		const t = this.peek()
-		const k = t.kind
+	private prefix(): Node {
+		const k = this.peek().kind
 		if (k != "!" && k != "-" && k != "~" && k != "typeof" && k != "async" && k != "spawn" && k != "await") {
 			return this.primary()
 		}
-		this.next()
-		const s = this.peek()
-		const x = if (k == "await" && this.eat("...")) new Tree("unary", s, [this.expr(Suffix)]) else this.expr(Suffix)
+		const n = this.next("unary")
+		n.parts!.push(if (k == "await" && this.peek().kind == "...") this.unary(Suffix) else this.expr(Suffix))
 		this.shape = if (k == "await") "await" else "unary"
-		return new Tree("unary", t, [x])
+		return n
 	}
 
-	/// x and the suffix after it at op: as, !, ., ?. or an opening bracket.
-	private suffix(x: Part, op: Tok): Tree {
-		const k = if (op.kind == "?." && (this.peek().kind == "[" || this.peek().kind == "(")) this.next().kind
-			else op.kind
-		const optional = this.shape == "?." || op.kind == "?."
+	/// n at its operator, its operand parsed already, and the suffix after it: as, !, ., ?. or an opening bracket.
+	private suffix(n: Node): Node {
+		const op = n.t.kind
+		const optional = this.shape == "?." || op == "?."
+		let k = op
+		if (op == "?." && (this.peek().kind == "[" || this.peek().kind == "(")) {
+			k = this.peek().kind
+			this.step()
+		}
 		switch (k) {
 			case "[":
-				const n = new Tree("index", op, [x])
+				n.kind = "index"
 				this.list(n, "]", this.expr)
 				this.shape = if (optional) "?." else "index"
 				return n
 			case "(":
-				const n = new Tree("call", op, [x])
+				n.kind = "call"
 				this.list(n, ")", this.arg)
 				this.shape = "call"
 				return n
 			case ".", "?.":
 				this.shape = if (optional) "?." else "member"
-				return new Tree("member", op, [x, this.expect("ident")])
+				n.kind = "member"
+				n.parts!.push(this.expect("ident"))
+				return n
 			case "!":
 				this.shape = ""
-				return new Tree("postfix", op, [x])
+				n.kind = "postfix"
+				return n
 		}
-		const y = this.expr(Suffix)
+		n.parts!.push(this.expr(Suffix))
 		if (this.shape == "unary" || this.shape == "await") {
-			throw fail(op, "a type without a unary operator")
+			throw fail(n.t, "a type without a unary operator")
 		}
 		this.shape = "as"
-		return new Tree("binary", op, [x, y])
+		return n
 	}
 
-	private primary(): Part {
+	private primary(): Node {
 		const t = this.peek()
 		switch (t.kind) {
 			case "ident":
 				const x = this.next()
 				if (!this.result && this.peek().kind == "=>") {
-					return this.arrow(new Tree("params", t, [this.paramAt(t, x)]))
+					return this.arrow(new Node("params", x.t, [this.paramAt(x)]))
 				}
 				this.shape = "ident"
 				return x
@@ -718,16 +763,16 @@ export class Parser {
 			case "templateHead": return this.template()
 			case "(": return this.group()
 			case "[":
-				const n = this.listOf("array", this.next(), "]", this.elem)
+				const n = this.listOf("array", "[", "]", this.elem)
 				this.shape = "array"
 				return n
 			case "{": return this.object()
 			case "switch": return this.switchOf(true)
 			case "new":
-				const n = new Tree("new", this.next())
-				n.parts.push(this.expr(Member))
+				const n = this.next("new")
+				n.parts!.push(this.expr(Member))
 				if (!this.eat("(")) {
-					const at = Loc.at(t.loc.pos, this.end - t.loc.pos)
+					const at = Loc.at(n.t.loc.pos, this.end - n.t.loc.pos)
 					throw new SyntaxError(at, `new needs arguments: ${this.src.slice(at.pos, at.end())}()`)
 				}
 				this.list(n, ")", this.arg)
@@ -737,99 +782,120 @@ export class Parser {
 		throw fail(t, "an expression")
 	}
 
-	private template(): Tree {
-		const head = this.next()
-		const n = new Tree("template", head)
-		let part = head
-		while (part.kind != "templateTail") {
-			n.parts.push(this.expr())
-			part = this.next(true)
-			if (part.kind != "templateMid" && part.kind != "templateTail") {
-				throw fail(part, "}")
+	private template(): Node {
+		const n = this.next("template")
+		let k = n.t.kind
+		while (k != "templateTail") {
+			n.parts!.push(this.expr())
+			this.peek()
+			this.l.retag()
+			const part = this.next()
+			k = part.t.kind
+			if (k != "templateMid" && k != "templateTail") {
+				throw fail(part.t, "}")
 			}
-			n.parts.push(part)
+			n.parts!.push(part)
 		}
 		this.shape = ""
 		return n
 	}
 
 	/// A parenthesized expression, or an arrow with its parameters.
-	private group(): Part {
-		const t = this.expect("(")
-		const first = this.peek()
-		if (first.kind == ")" || first.kind == "...") {
-			return this.arrow(this.listOf("params", t, ")", () => this.param(true)))
+	private group(): Node {
+		const n = this.expect("(", "params")
+		const first = this.peek().kind
+		if (first == ")" || first == "...") {
+			this.list(n, ")", () => this.param(true))
+			return this.arrow(n)
 		}
 		const x = this.expr()
 		const bare = this.shape == "ident"
 		if (bare && this.peek().kind != ")") {
-			const n = new Tree("params", t, [this.paramAt(first, x)])
+			n.parts!.push(this.paramAt(x))
 			if (this.peek().kind != ")") {
-				this.expect(",")
+				this.skip(",")
 			}
 			this.list(n, ")", () => this.param(true))
 			return this.arrow(n)
 		}
-		const close = this.expect(")")
+		const close = this.want(")").loc.pos
+		this.step()
 		if (bare && this.peek().kind == "=>") {
-			return this.arrow(new Tree("params", t, [this.paramAt(first, x)]))
+			n.parts!.push(this.paramAt(x))
+			return this.arrow(n)
 		}
 		this.shape = "("
-		const n = new Tree("paren", t, [x])
-		n.end = close.loc.pos
+		n.kind = "paren"
+		n.parts!.push(x)
+		n.end = close
 		return n
 	}
 
-	private arrow(params: Tree): Tree {
-		const colon = this.peek()
-		const parts: Part[] = [params]
-		if (this.eat(":")) {
+	private arrow(params: Node): Node {
+		const parts = [params]
+		if (this.peek().kind == ":") {
 			const outer = this.result
 			this.result = true
-			parts.push(colon)
+			parts.push(this.next())
 			parts.push(this.expr())
 			this.result = outer
 		}
-		const n = new Tree("arrow", this.expect("=>"), parts)
-		n.parts.push(if (this.peek().kind == "{") this.block() else this.expr())
+		this.want("=>")
+		const n = this.next("arrow", parts)
+		n.parts!.push(if (this.peek().kind == "{") this.block() else this.expr())
 		this.errors(n)
 		this.shape = ""
 		return n
 	}
 
-	private elem(): Part {
+	private elem(): Node {
 		const x = this.arg()
-		const t = this.peek()
-		return if (this.eat("=")) new Tree("binary", t, [x, this.expr()]) else x
+		return if (this.peek().kind == "=") this.pair(x, 1) else x
 	}
 
-	private arg(): Part {
-		const t = this.peek()
-		return if (this.eat("...")) new Tree("unary", t, [this.expr()]) else this.expr()
+	private arg(): Node { return if (this.peek().kind == "...") this.unary() else this.expr() }
+
+	/// The unary at the token ahead, taken, and its operand binding at least min.
+	private unary(min = 1): Node {
+		const n = this.next("unary")
+		n.parts!.push(this.expr(min))
+		return n
+	}
+
+	/// The binary of x and, at the token ahead, taken, the operand after it binding at least min.
+	private pair(x: Node, min: i32): Node {
+		const n = this.next("binary", [x])
+		n.parts!.push(this.expr(min))
+		return n
 	}
 
 	/// An expression in parentheses, added to n.
-	private paren(n: Tree) {
-		this.expect("(")
-		n.parts.push(this.expr())
-		this.expect(")")
+	private paren(n: Node) {
+		this.skip("(")
+		n.parts!.push(this.expr())
+		this.skip(")")
 	}
 
 	/// Adds to n the items up to close, separated by commas, and takes close.
-	private list[E](n: Tree, close: Kind, item: () => Part throws E): Tok throws E | SyntaxError {
+	private list[E](n: Node, close: Kind, item: () => Node throws E) throws E | SyntaxError {
+		this.items(n, close, item)
+		this.step()
+	}
+
+	/// Adds to n the items up to close, separated by commas, leaving close ahead.
+	private items[E](n: Node, close: Kind, item: () => Node throws E) throws E | SyntaxError {
 		while (this.peek().kind != close) {
-			n.parts.push(item())
+			n.parts!.push(item())
 			if (this.peek().kind != close && !this.eat(",")) {
 				throw fail(this.peek(), ",")
 			}
 		}
 		n.end = this.peek().loc.pos
-		return this.next()
 	}
 
-	/// A construct of kind at t of a list.
-	private listOf[E](kind: Syntax, t: Tok, close: Kind, item: () => Part throws E): Tree throws E | SyntaxError {
-		const n = new Tree(kind, t)
+	/// A construct of kind at open, the token ahead, of a list.
+	private listOf[E](kind: Syntax, open: Kind, close: Kind, item: () => Node throws E): Node throws E | SyntaxError {
+		const n = this.expect(open, kind)
 		this.list(n, close, item)
 		return n
 	}
@@ -862,26 +928,25 @@ export class Parser {
 	private term() {
 		const t = this.peek()
 		if (!t.nl && t.kind != "}" && t.kind != "eof") {
-			this.expect(";")
+			this.skip(";")
 		}
 	}
 
 	/// Whether kind is next, adding it and the expression after it to n.
-	private optExpr(n: Tree, kind: Kind): bool {
+	private optExpr(n: Node, kind: Kind): bool {
 		const ok = this.opt(n, kind)
 		if (ok) {
-			n.parts.push(this.expr())
+			n.parts!.push(this.expr())
 		}
 		return ok
 	}
 
 	/// Whether kind is next, adding it to n.
-	private opt(n: Tree, kind: Kind): bool {
-		const t = this.peek()
-		if (!this.eat(kind)) {
+	private opt(n: Node, kind: Kind): bool {
+		if (this.peek(kind).kind != kind) {
 			return false
 		}
-		n.parts.push(t)
+		n.parts!.push(this.next())
 		return true
 	}
 
@@ -889,17 +954,29 @@ export class Parser {
 		if (this.peek(kind).kind != kind) {
 			return false
 		}
-		this.next()
+		this.step()
 		return true
 	}
 
-	private expect(kind: Kind): Tok {
-		this.peek(kind)
-		const t = this.next()
+	/// The token ahead, which shall be of kind.
+	private want(kind: Kind): Tok {
+		const t = this.peek(kind)
 		if (t.kind != kind) {
 			throw fail(t, kind)
 		}
 		return t
+	}
+
+	/// Takes the token ahead, which shall be of kind.
+	private skip(kind: Kind) {
+		this.want(kind)
+		this.step()
+	}
+
+	/// Takes the token ahead, which shall be of kind, as a construct of syntax, or as a token.
+	private expect(kind: Kind, syntax: Syntax | "token" = "token"): Node {
+		this.want(kind)
+		return this.next(syntax)
 	}
 }
 
@@ -944,16 +1021,18 @@ function continues(t: Tok): bool {
 	return !t.nl || t.kind != "(" && t.kind != "[" && t.kind != "instanceof" && t.kind != "ident"
 }
 
-/// The token of the first part of p that is no pattern: a pattern is a name, or an array or object of one or more.
-function unpatterned(p: Part): Tok | null {
-	if (p instanceof Tok) {
-		return if (p.kind == "ident") null else p
+/// The token of the first part of p that is no pattern: a pattern is a name, or an array or object of one or more. A
+/// property element names its key unless a pattern follows a colon.
+function unpatterned(p: Node): Tok | null {
+	const key = p.kind == "prop" && (p.parts!.length == 0 || p.parts![0].t.kind == "=")
+	if (p.kind == "token" || key) {
+		return if (p.t.kind == "ident") null else p.t
 	}
-	if (p.kind != "array" && p.kind != "object" || p.parts.length == 0) {
+	if (p.kind != "array" && p.kind != "object" || p.parts!.length == 0) {
 		return p.t
 	}
-	for (const e of p.parts) {
-		const bad = unpatterned(element(e, p.kind))
+	for (const e of p.parts!) {
+		const bad = unpatterned(element(e, p.kind == "array"))
 		if (bad != null) {
 			return bad
 		}
@@ -961,26 +1040,13 @@ function unpatterned(p: Part): Tok | null {
 	return null
 }
 
-/// The pattern element e of an array or object pattern of kind k binds, else e: of an array's, itself or what it rests
-/// or defaults; of an object's, what its rest or property names, by a pattern after a colon or else by its key.
-function element(e: Part, k: Syntax): Part {
-	if (e instanceof Tok) {
-		return e
+/// The pattern element e of an array pattern, else of an object pattern, binds, else e: of an array's, itself or what
+/// it rests or defaults; of an object's, what its rest names, or the pattern after a property's colon.
+function element(e: Node, array: bool): Node {
+	if (e.kind == "unary" && e.t.kind == "..." || array && e.kind == "binary" && e.t.kind == "=") {
+		return e.parts![0]
 	}
-	if (e.kind == "unary" && e.t.kind == "...") {
-		return e.parts[0]
-	}
-	if (k == "array") {
-		return if (e.kind == "binary" && e.t.kind == "=") e.parts[0] else e
-	}
-	const q = e.parts.at(0)
-	if (e.kind != "prop" || q instanceof Tree) {
-		return e
-	}
-	if (q == null || q.kind == "=") {
-		return e.t
-	}
-	return if (q.kind == ":") e.parts[1] else e
+	return if (!array && e.kind == "prop" && e.parts!.length > 1 && e.parts![0].t.kind == ":") e.parts![1] else e
 }
 
 function fail(t: Tok, want: string): SyntaxError { return new SyntaxError(t.loc, `expected ${want}, got ${t.kind}`) }

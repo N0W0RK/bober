@@ -33,9 +33,9 @@ import * as yaml from "../std/encoding/yaml"
 import { mkdirAll, readFile as read, writeFile } from "../std/fs"
 import { base, dir, isAbs, join } from "../std/fs/path"
 import { run } from "../std/process"
-import { Binding, Checked, Node, after, check, isTypeValue, normal, show } from "../src/check"
+import { Binding, Checked, after, check, isTypeValue, normal, show } from "../src/check"
 import { Lexer, Loc, SyntaxError, Tok } from "../src/lex"
-import { Parser } from "../src/parse"
+import { Node, Parser } from "../src/parse"
 import { parseInt, replace, split } from "../std/string"
 
 class Flags {

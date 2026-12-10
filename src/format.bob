@@ -6,7 +6,7 @@ import { HashMap } from "../std/collections/hashmap"
 import { Set } from "../std/collections/set"
 import { CompileError } from "./error"
 import { Keyword, Kind, Loc, SyntaxError, Tok } from "./lex"
-import { Parser, Syntax, Tree, leads, prec } from "./parse"
+import { Node as Tree, Parser, Syntax, leads, prec } from "./parse"
 
 /// Rewrites the file at path in place; throws why it cannot, as a CompileError.
 export function formatFile(path: string) throws CompileError {
@@ -247,13 +247,9 @@ class Formatter {
 	}
 
 	/// Notes the text of p's tokens as used, but of a member's name, which no import declares.
-	private uses(p: Tree | Tok) {
-		if (p instanceof Tok) {
-			this.used.add(this.t(p))
-			return
-		}
-		this.uses(p.t)
-		for (const q of if (p.kind == "member") [p.parts[0]] else p.parts) {
+	private uses(p: Tree) {
+		this.used.add(this.t(p.t))
+		for (const q of if (p.kind == "member") [p.parts![0]] else p.parts ?? []) {
 			this.uses(q)
 		}
 	}
@@ -274,9 +270,9 @@ class Formatter {
 			}
 			const lead: Part[] = []
 			this.take(lead, end, start(t))
-			const names = t.parts[0]
-			const list = names instanceof Tree && names.kind == "object"
-			const from = t.parts[if (names instanceof Tok && names.kind == "string") 0 else 1]
+			const names = t.parts![0]
+			const list = names.kind == "object"
+			const from = t.parts![if (names.t.kind == "string") 0 else 1]
 			const key = this.src.slice(start(from), stop(t)) // its module and tags
 			const into = if (list) lists.get(key) else null
 			const i = into ?? new Imported(t, this.src.slice(start(from), stop(from)))
@@ -287,7 +283,7 @@ class Formatter {
 					lists.set(key, i)
 				}
 			} else {
-				(into.tree.parts[0] as Tree).parts.append((names as Tree).parts)
+				into.tree.parts![0].parts!.append(names.parts!)
 				this.take(i.lead, start(t), stop(t))
 			}
 			const next = if (j + 1 < ts.length) start(ts[j + 1]) else this.src.length
@@ -321,11 +317,11 @@ class Formatter {
 	/// Whether import i still imports names: those used, in braces sorted by name and then alias in byte order, each
 	/// once. The others are noted as unused, and where its names change, the comments among them go before it.
 	private keeps(i: Imported): bool {
-		const names = i.tree.parts[0]
-		const list = names instanceof Tree && names.kind == "object"
-		const qs = if (list) (names as Tree).parts else [names]
+		const names = i.tree.parts![0]
+		const list = names.kind == "object"
+		const qs = if (list) names.parts! else [names]
 		const was = qs.map(q => this.name(q)).join(",")
-		const kept: (Tree | Tok)[] = []
+		const kept: Tree[] = []
 		for (const q of qs) {
 			if (this.kept(q)) {
 				kept.push(q)
@@ -334,14 +330,14 @@ class Formatter {
 			}
 		}
 		stableSort(kept, (a, b) => this.name(a) < this.name(b))
-		const now: (Tree | Tok)[] = []
+		const now: Tree[] = []
 		for (const q of kept) {
 			if (now.length == 0 || this.name(now[now.length - 1]) != this.name(q)) {
 				now.push(q)
 			}
 		}
 		if (list) {
-			(names as Tree).parts = now
+			names.parts = now
 		}
 		if (now.map(q => this.name(q)).join(",") != was) {
 			this.take(i.lead, start(i.tree), stop(i.tree))
@@ -350,16 +346,16 @@ class Formatter {
 	}
 
 	/// Whether q, what an import names, stays: its module itself, all its names, or a name used.
-	private kept(q: Tree | Tok): bool {
-		if (q instanceof Tok && (q.kind == "string" || q.kind == "*")) {
+	private kept(q: Tree): bool {
+		if (q.kind == "token" && (q.t.kind == "string" || q.t.kind == "*")) {
 			return true
 		}
-		return this.used.has(if (q instanceof Tree) this.t(q.parts[1] as Tok) else this.t(q))
+		return this.used.has(this.t(if (q.kind == "token") q.t else q.parts![1].t))
 	}
 
 	/// An imported name, and its alias if it has one.
-	private name(q: Tree | Tok): string {
-		return if (q instanceof Tree) `${this.t(q.parts[0] as Tok)} as ${this.t(q.parts[1] as Tok)}` else this.t(q)
+	private name(q: Tree): string {
+		return if (q.kind == "token") this.t(q.t) else `${this.t(q.parts![0].t)} as ${this.t(q.parts![1].t)}`
 	}
 
 	/// f's parts laid out. Where f holds lines or items in brackets, so do the comments in it. Its parts that hold
@@ -368,11 +364,11 @@ class Formatter {
 		const lines = ["block", "members", "switch", "switchExpr", "array", "object", "params", "typeParams", "call",
 			"index", "new"].includes(f.kind)
 		const out: Part[] = []
-		for (const p of f.parts) {
+		for (const p of f.parts!) {
 			if (lines) {
 				this.take(out, f.t.loc.end(), start(p))
 			}
-			out.push(if (p instanceof Tree) this.node(p, this.parts(p), f.kind) else n([this.t(p)], p.kind))
+			out.push(if (p.kind == "token") n([this.t(p.t)], p.t.kind) else this.node(p, this.parts(p), f.kind))
 		}
 		if (lines) {
 			this.take(out, f.t.loc.end(), f.end)
@@ -395,7 +391,7 @@ class Formatter {
 		}
 	}
 
-	private node(f: Tree, parts: Part[], parent: Syntax | null): Node {
+	private node(f: Tree, parts: Part[], parent: Syntax | "token" | null): Node {
 		const xs: Node[] = []
 		for (const p of parts) {
 			if (p instanceof Node) {
@@ -435,7 +431,7 @@ class Formatter {
 				if (f.t.kind == "{") {
 					// A block of only a break or continue stays on one line.
 					const b = n(["{", this.lines(parts, false), "}"])
-					return if (f.parts.length == 1 && isLoopJump(f.parts[0])) short(b) else b
+					return if (f.parts!.length == 1 && isLoopJump(f.parts![0])) short(b) else b
 				}
 				const stmts = n([this.lines(parts, false)])
 				stmts.items = xs
@@ -466,7 +462,7 @@ class Formatter {
 				}
 				// The comments among the labels lead the body, but one trailing them trails the colon.
 				const lead: Part[] = []
-				this.take(lead, f.t.loc.end(), start(f.parts[f.parts.length - 1]))
+				this.take(lead, f.t.loc.end(), start(f.parts![f.parts!.length - 1]))
 				const b = body.doc[0] as Body
 				if (b.trail != null) {
 					lead.push(b.trail)
@@ -618,21 +614,18 @@ function list(xs: Node[]): Node {
 }
 
 /// Where p's first token is: its token's or, as parts go in source order, its first part's.
-function start(p: Tree | Tok): i32 {
-	if (p instanceof Tok) {
-		return p.loc.pos
+function start(p: Tree): i32 {
+	if (p.kind == "token" || p.parts!.length == 0) {
+		return p.t.loc.pos
 	}
-	const first = if (p.parts.length > 0) start(p.parts[0]) else p.t.loc.pos
+	const first = start(p.parts![0])
 	return if (first < p.t.loc.pos) first else p.t.loc.pos
 }
 
 /// Where p's last token ends, as far as its parts tell; a construct in brackets ends past them.
-function stop(p: Tree | Tok): i32 {
-	if (p instanceof Tok) {
-		return p.loc.end()
-	}
+function stop(p: Tree): i32 {
 	let end = if (p.end > p.t.loc.pos) p.end + 1 else p.t.loc.end()
-	for (const q of p.parts) {
+	for (const q of p.parts ?? []) {
 		const e = stop(q)
 		end = if (e > end) e else end
 	}
@@ -649,7 +642,7 @@ function short(x: Node): Node {
 	return x
 }
 
-function isLoopJump(p: Tree | Tok): bool { return p instanceof Tree && (p.t.kind == "break" || p.t.kind == "continue") }
+function isLoopJump(p: Tree): bool { return p.kind != "token" && (p.t.kind == "break" || p.t.kind == "continue") }
 function isModifier(k: string): bool { return k == "export" || k == "static" || k == "private" || k == "readonly" }
 function isDoc(p: Part): bool { return p instanceof Comment && p.text.length >= 3 && p.text.slice(0, 3) == "//!" }
 
