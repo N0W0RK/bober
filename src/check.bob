@@ -7,6 +7,7 @@ import { HashMap } from "../std/collections/hashmap"
 import { ScopedMap } from "../std/collections/scopedmap"
 import { Set } from "../std/collections/set"
 import { join } from "../std/fs/path"
+import { Identity as Identical } from "../std/hash"
 import { codePoint, quoted, split, trim, unquoted } from "../std/string"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
@@ -48,6 +49,7 @@ export function check(paths: string[], includes: string[] = [],
 	read: (path: string) => string | null = p => readFile(p), next: Checked = new Ignore(), lift = new Lift(),
 	more: () => string[] = () => [], keep = true): TypeError[] {
 	info = new HashMap[i32, HashMap[string, Member]]()
+	told = new HashMap[Node, Told, Identical[Node]]()
 	fills = new HashMap[i32, () => void]()
 	fillWith(t => {
 		const f = fills.get(t.id)
@@ -301,17 +303,18 @@ function about(t: Type, name: string, static = false): Member {
 	return m
 }
 
-/// Gives t the members of st it extends, each declared where st's is if the next stage is told (tellsNames).
+/// Gives t the members of st it extends, each declared where st's is, and a method of the params named as st's, if
+/// the next stage is told (tellsNames).
 function inherit(t: Type, st: Type) {
 	t.fields ??= []
 	t.fields!.push(...members(st))
 	if (tellsNames) {
 		for (const f of members(st)) {
-			about(t, f.name, f.static).declared = about(st, f.name, f.static).declared
+			const a = about(t, f.name, f.static)
+			const b = about(st, f.name, f.static)
+			a.declared = b.declared
+			a.params = b.params
 		}
-	}
-	for (const f of members(st)) {
-		about(t, f.name, f.static).params = about(st, f.name, f.static).params
 	}
 }
 
@@ -378,6 +381,20 @@ export class Ignore implements Checked {
 /// has no source; a namespace's, its module's path.
 export type Origin = [string, Tok] | i32 | string
 
+/// What the next stage is told of a node checked, if it is told (tellsNames), as a language server's completion asks.
+export class Told {
+	/// Whether it was checked as a type expression, or the name of one: an annotation, type arg, what as converts to,
+	/// or what a class implements or an interface or type param extends.
+	isType = false
+	/// Of a name checked as a value or the name of a member, also one not declared or a hole, the class whose body it
+	/// is in, and what `this` is there, null in a static member; else both null.
+	host: Type | null = null
+	self: Type | null = null
+}
+
+/// What the next stage is told of each node of the last check, if it is told (tellsNames); else none.
+export let told = new HashMap[Node, Told, Identical[Node]]()
+
 /// The member a member's name names.
 export class Access implements Ref {
 	member: Member
@@ -433,14 +450,16 @@ export class TypeError {
 	fix: Fix | null
 	/// The classes and interfaces the fix names that its module does not, each by the module declaring it and its name,
 	/// for the fix to import too.
-	needs: [string, string][] = []
+	needs: [string, string][]
 
-	constructor(path: string, loc: Loc, msg: string, warning = false, fix: Fix | null = null) {
+	constructor(path: string, loc: Loc, msg: string, warning = false, fix: Fix | null = null,
+		needs: [string, string][] = []) {
 		this.path = path
 		this.loc = { ...loc }
 		this.msg = msg
 		this.warning = warning
 		this.fix = fix
+		this.needs = needs
 	}
 
 	toString(): string {
@@ -2753,7 +2772,7 @@ class Checker {
 			}), true)[1]
 			const a = about(t, f.name, f.static)
 			a.declared = this.declares(m.t)
-			a.params = if (m.kind == "method") this.paramNames(m) else null
+			a.params = if (m.kind == "method" && (t.kind == "interface" || tellsNames)) this.paramNames(m) else null
 			m.ref = new Access(a, none, null)
 			const own = cDecl(this.m.path, f.name, false)
 			a.c = if (own != "") own else c
@@ -4170,20 +4189,8 @@ class Checker {
 
 	private name(p: Node): Type {
 		const n = p.t
-		p.host = this.host
-		p.self = this.self
-		const k = this.text(n)
-		if (n.loc.len > 0 && this.find(k) == null) {
-			const on = if (this.self?.member(k) != null) "this"
-				else if (this.host?.member(k, true) != null) show(this.host!)
-				else null
-			if (on != null) {
-				const fix: Fix = [`Change to ${on}.${k}`, Loc.at(n.loc.pos, 0), `${on}.`]
-				this.report(n.loc, `${k} is not declared`, false, fix)
-				throw new Failed()
-			}
-		}
-		const b = this.lookup(n)
+		this.inBody(p)
+		const b = this.lookup(n, true, null, true)
 		if (b.exports != null) {
 			throw this.error(n.loc, `${this.text(n)} is a namespace, not a value`)
 		}
@@ -4193,15 +4200,23 @@ class Checker {
 	}
 
 	/// The binding of a name, or of the export of a namespace import's exports, recording a top-level one as a
-	/// reference of the declaration being checked, and a use if uses.
-	private lookup(t: Tok, uses = true, exports: HashMap[string, Binding] | null = null): Binding {
+	/// reference of the declaration being checked, and a use if uses. A value's name not declared that is a member
+	/// of the class whose body it is in, if members, is fixed by reaching it on `this`, or on the class if static.
+	private lookup(t: Tok, uses = true, exports: HashMap[string, Binding] | null = null, members = false): Binding {
 		if (t.loc.len == 0) {
 			throw new Failed() // a hole, a syntax error already (src/parse.bob, Parser.recovered)
 		}
 		const name = this.text(t)
 		const b = if (exports == null) this.find(name) else exports.get(name)
 		if (b == null) {
-			throw this.error(t.loc, `${name} is not ${if (exports == null) "declared" else "exported"}`)
+			const on = if (!members) null
+				else if (this.self?.member(name) != null) "this"
+				else if (this.host?.member(name, true) != null) show(this.host!)
+				else null
+			const fix: Fix | null = if (on == null) null
+				else [`Change to ${on}.${name}`, Loc.at(t.loc.pos, 0), `${on}.`]
+			this.report(t.loc, `${name} is not ${if (exports == null) "declared" else "exported"}`, false, fix)
+			throw new Failed()
 		}
 		const d = b.decl
 		if (d == null && !b.isType && b.depth <= this.wall && this.locals.get(name) == b) {
@@ -4241,6 +4256,29 @@ class Checker {
 			}
 			this.use(a.decl)
 		}
+	}
+
+	/// Tells the next stage, if it is told (tellsNames), that p is checked as a type (Told.isType).
+	private typing(p: Node) {
+		if (tellsNames) {
+			this.tell(p).isType = true
+		}
+	}
+
+	/// Tells the next stage, if it is told (tellsNames), of the class whose body name p is in (Told.host).
+	private inBody(p: Node) {
+		if (tellsNames) {
+			const t = this.tell(p)
+			t.host = this.host
+			t.self = this.self
+		}
+	}
+
+	/// What the next stage is told of p, made if not yet.
+	private tell(p: Node): Told {
+		const t = told.get(p) ?? new Told()
+		told.set(p, t)
+		return t
 	}
 
 	/// The place of name t declared here; null unless the next stage is told (tellsNames).
@@ -5030,6 +5068,7 @@ class Checker {
 
 	private member(o: Type, n: Node, assigned = false, own = false): Type {
 		const name = n.t
+		this.inBody(n)
 		if (name.loc.len == 0) {
 			throw new Failed() // a hole, a syntax error already (src/parse.bob, Parser.recovered)
 		}
@@ -5701,7 +5740,7 @@ class Checker {
 
 	/// The type that type expression p stands for.
 	private typeExpr(p: Node, inferFixed = false): Type {
-		p.isType = true // first, as a hole (src/parse.bob, Parser.recovered) fails
+		this.typing(p) // first, as a hole (src/parse.bob, Parser.recovered) fails
 		const t = this.refine(this.typeOfExpr(p, inferFixed))
 		p.type = t
 		return t
@@ -5849,7 +5888,7 @@ class Checker {
 	/// The type that name p, or ns.name of a namespace import, stands for, and its type params, if it is a generic or an
 	/// alias that has some.
 	private named(p: Node): [Type, Type[]] {
-		p.isType = true
+		this.typing(p)
 		if (p.kind == "member") {
 			const m = this.expr(p, null)
 			const t = standsFor(m)
@@ -6339,9 +6378,7 @@ class Checker {
 		const key = `${at.pos} ${msg}`
 		if (!this.reported.has(key)) {
 			this.reported.add(key)
-			const e = new TypeError(this.m.path, at, msg, warning, fix)
-			e.needs = needs
-			this.errors.push(e)
+			this.errors.push(new TypeError(this.m.path, at, msg, warning, fix, needs))
 			this.modules.failed = this.modules.failed || !warning && !handsOnFailed
 		}
 	}
