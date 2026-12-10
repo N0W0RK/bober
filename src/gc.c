@@ -64,7 +64,18 @@ static uint32_t top = 1;       // the pages ever used, from 1, so that 0 is no p
 static uint32_t hint = 1;      // where the first free page may be
 static uint32_t frozen_top;    // top once bober_freeze froze isolate 0's pages, 0 before
 static uint32_t isolates = 1;  // the last isolate's id: 0 the consts', 1 the program's, then those spawned
-static uint32_t sizes[3 * CLASSES], classOf[SMALL / 16 + 1];
+/// The 16 sizes up to 256 bytes, then 4 for each doubling up to SMALL, each paired with its 24-bit fixed-point
+/// reciprocal in 16-byte units so in-page slot rounding is a multiply, never a division; repeated for the 3 families.
+#define SZ(s) { (s), ((1u << 24) + (s) / 16 - 1) / ((s) / 16) }
+#define SIZE_CLASSES                                                                                     \
+  SZ(16), SZ(32), SZ(48), SZ(64), SZ(80), SZ(96), SZ(112), SZ(128), SZ(144), SZ(160), SZ(176), SZ(192), \
+  SZ(208), SZ(224), SZ(240), SZ(256), SZ(320), SZ(384), SZ(448), SZ(512), SZ(640), SZ(768), SZ(896),    \
+  SZ(1024), SZ(1280), SZ(1536), SZ(1792), SZ(2048), SZ(2560), SZ(3072), SZ(3584), SZ(4096), SZ(5120),   \
+  SZ(6144), SZ(7168), SZ(8192)
+static const struct { uint32_t size, inv; } classes[3 * CLASSES] = { SIZE_CLASSES, SIZE_CLASSES, SIZE_CLASSES };
+#undef SIZE_CLASSES
+#undef SZ
+static uint8_t classOf[SMALL / 16 + 1];
 static int64_t every = 32 << 20;  // how much allocated collects
 static bool verify;
 static int64_t allocs, allocated, collections, majors;  // in all, for BOBER_GC_STATS, allocs of an isolate once it ends
@@ -80,6 +91,7 @@ typedef struct { char *young, *old; } Id;
 /// An isolate's heap: what it allocates, promotes and collects in, and the roots of it but its frames'.
 typedef struct {
   uint32_t id, owned;            // the isolate's, and its first page, which links its others
+  uint32_t end;                  // past the last page it took, of which all its are below
   uint32_t bumped[3 * CLASSES];  // the young page of each class being bumped through
   char *spare[3 * CLASSES];      // the old slots of each class free, each linked through its first word
   int64_t reserved;  // what young may reach without a collection, as bober_reserve promised
@@ -124,6 +136,14 @@ static uint64_t word(char *p) { return (uint64_t)(p - heap) / 8; }
 static uint64_t cell(char *p) { return (uint64_t)(p - heap) / 16; }
 static bool bit(const uint64_t *map, uint64_t i) { return map[i / 64] >> i % 64 & 1; }
 static void put(uint64_t *map, uint64_t i, bool b) { map[i / 64] = (map[i / 64] & ~(1ull << i % 64)) | (uint64_t)b << i % 64; }
+/// Sets the bits of map from i to end to b, a word at a time.
+static void fill(uint64_t *map, uint64_t i, uint64_t end, bool b) {
+  for (; i < end; i = (i | 63) + 1) {
+    uint64_t m = ~0ull << i % 64;
+    if (end - i / 64 * 64 < 64) m &= (1ull << end % 64) - 1;
+    map[i / 64] = b ? map[i / 64] | m : map[i / 64] & ~m;
+  }
+}
 /// The 64 bits of map from bit i on, and setting those of them set in b.
 static uint64_t get64(const uint64_t *map, uint64_t i) {
   return map[i / 64] >> i % 64 | (i % 64 ? map[i / 64 + 1] << (64 - i % 64) : 0);
@@ -157,11 +177,8 @@ void bober_gc_isolate(void **at) {
 /// The 16 sizes up to 256 bytes, then 4 for each doubling, of up to SMALL; the heap's address space, its cards before,
 /// and its bits after: bober_start's first (src/rt.c), with the frame pointer of the program's entry.
 void bober_gc_start(void **at) {
-  for (int c = 0; c < CLASSES; c++)
-    sizes[c] = sizes[c + CLASSES] = sizes[c + 2 * CLASSES] =
-      c < 16 ? 16 * (c + 1) : (64 << (c - 16) / 4) * (5 + (c - 16) % 4);
   for (int n = 0, c = 0; n <= SMALL / 16; n++) {
-    while (16 * n > sizes[c]) c++;
+    while (16 * n > (int)classes[c].size) c++;
     classOf[n] = c;
   }
   int64_t n = bober_heap_size;
@@ -210,6 +227,7 @@ static uint32_t take(int n, int kind) {
   for (int i = 0; i < n; i++) pages[p + i] = (Page){i ? REST : kind, 0, 0, i ? i : n, h_.id};
   next[p] = h_.owned;
   pthread_mutex_unlock(&page_mu);
+  if (p + n > h_.end) h_.end = p + n;
   return h_.owned = p;
 }
 
@@ -243,14 +261,22 @@ static void release(uint32_t p, int n) {
 
 /// An old slot of class c, its bits 0, counted in olds, from its free list, which a new page refills.
 static char *promoted(int c) {
+  uint32_t sz = classes[c].size;
   if (!h_.spare[c]) {
     uint32_t p = take(1, OLD);
     pages[p].class = c;
-    for (char *h = at(p); h + sizes[c] <= at(p + 1); h += sizes[c]) *(char **)h = h_.spare[c], h_.spare[c] = h;
+    for (char *h = at(p); h + sz <= at(p + 1); h += sz) *(char **)h = h_.spare[c], h_.spare[c] = h;
   }
   char *h = h_.spare[c];
-  h_.spare[c] = *(char **)h, h_.olds += sizes[c];
+  h_.spare[c] = *(char **)h, h_.olds += sz;
   return h;
+}
+
+/// The start of the object in page i (of Page *g) that heap-relative offset a points into.
+static inline char *slotAt(uintptr_t a, Page *g, uint32_t i) {
+  if (g->kind == BIG) return at(i);
+  uint32_t c = g->class;
+  return at(i) + (((uint64_t)(a % PAGE / 16) * classes[c].inv >> 24) * classes[c].size);
 }
 
 /// The start of the object p points into, and its page, or null if p is not into the running isolate's heap, as into
@@ -258,12 +284,12 @@ static char *promoted(int c) {
 /// cell's: an array of no room is 24 bytes, and no struct is of none (src/emit.bob).
 static char *object(void *p, Page **page) {
   uintptr_t a = (uintptr_t)p - (uintptr_t)heap;
-  if (a >= (uintptr_t)__atomic_load_n(&top, __ATOMIC_RELAXED) * PAGE) return 0;
+  if (a >= (uintptr_t)h_.end * PAGE) return 0;
   uint32_t i = a / PAGE;
   if (pages[i].kind == REST) i -= pages[i].pages;
   Page *g = *page = &pages[i];
   if (g->owner != h_.id) return 0;
-  return g->kind == BIG ? at(i) : at(i) + a % PAGE / sizes[g->class] * sizes[g->class];
+  return slotAt(a, g, i);
 }
 
 // Ids. An object's id is where it is once old, which it then never leaves: an old or big one's own address, and a young
@@ -306,17 +332,17 @@ uint64_t bober_id(void *p) {
 
 // Tracing.
 
-/// The place of what p points into once traced: a young object moved, an old one marked unless in a minor, where only
-/// a new one is, each first reached with refs put on gray. p not into the heap stays.
-static void *trace(void *p) {
-  Page *g;
-  char *h = object(p, &g);
-  if (!h || g->kind != YOUNG && (h_.minor && !g->used || bit(marks, cell(h)))) return p;
+/// The place of what heap-relative offset a (in page i, owned by this isolate) points into once traced: a young object
+/// moved, an old one marked unless in a minor, where only a new one is, each first reached with refs put on gray.
+__attribute__((noinline)) static void *trace(uintptr_t a, Page *g, uint32_t i) {
+  if (g->kind == REST) i -= g->pages, g = &pages[i];
+  char *p = heap + a, *h = slotAt(a, g, i);
+  if (g->kind != YOUNG && (h_.minor && !g->used || bit(marks, cell(h)))) return p;
   if (h_.verifying) fputs("gc: a young ref where a minor collection does not look\n", stderr), abort();
-  intptr_t into = (char *)p - h;
+  intptr_t into = p - h;
   if (g->kind == YOUNG) {
     if (bit(marks, cell(h))) return *(char **)h + into;
-    int64_t size = sizes[g->class];
+    int64_t size = classes[g->class].size;
     char *n = given(h);
     if (!n) n = promoted(g->class);
     memcpy(n, h, size);
@@ -334,10 +360,15 @@ static void *trace(void *p) {
   return h + into;
 }
 
-/// trace of the ref in p's low 7 bytes, its top byte kept, where a packed union may keep its tag ([Unions]).
-static void *traced(void *p) {
-  uintptr_t top = (uintptr_t)p >> 56 << 56;
-  return (void *)((uintptr_t)trace((void *)((uintptr_t)p - top)) + top);
+/// trace of the ref in p's low 7 bytes, its top byte kept, where a packed union may keep its tag ([Unions]); what is
+/// not into the running isolate's pages, or in a minor into an old one, at once, as most refs a minor scans are.
+static inline void *traced(void *p) {
+  uintptr_t top = (uintptr_t)p >> 56 << 56, a = (uintptr_t)p - top - (uintptr_t)heap;
+  if (a >= (uintptr_t)h_.end * PAGE) return p;
+  uint32_t i = a / PAGE;
+  Page *g = &pages[i];
+  if (g->owner != h_.id || h_.minor && (g->kind == OLD || g->kind == BIG && !g->used)) return p;
+  return (void *)((uintptr_t)trace(a, g, i) + top);
 }
 
 /// Traces the refs in the bytes at p, outside the heap, values laid out as l.
@@ -356,8 +387,8 @@ static void scan(char *lo, char *hi) {
     uint64_t bits = refs[i / 64] >> i % 64;
     if (end - i < 64) bits &= (1ull << (end - i)) - 1;
     for (; bits; bits &= bits - 1) {
-      void **r = (void **)heap + i + __builtin_ctzll(bits);
-      *r = traced(*r);
+      void **r = (void **)heap + i + __builtin_ctzll(bits), *p = *r, *q = traced(p);
+      if (q != p) *r = q;  // what stays, as all in a major, leaves its line clean
     }
   }
 }
@@ -365,17 +396,35 @@ static void scan(char *lo, char *hi) {
 /// Traces the refs of object h.
 static void values(char *h) {
   Page *g = &pages[(h - heap) / PAGE];
-  scan(h, h + (g->kind == BIG ? (int64_t)g->pages * PAGE : sizes[g->class]));
+  scan(h, h + (g->kind == BIG ? (int64_t)g->pages * PAGE : classes[g->class].size));
 }
 
-/// Traces the refs of the running isolate's old objects on a dirty card, or on any card if all.
+/// Traces the refs of the running isolate's old objects on a dirty card, or on any card if all. The cards of a page
+/// are words of 8, from a multiple of 128 bytes, each word of them clean skipping 4 KiB.
 static void dirty(bool all) {
   for (uint32_t p = h_.owned; p; p = next[p]) {
     Page *g = &pages[p];
-    if (g->kind == YOUNG || g->used) continue;  // a new big one is traced whole if reached
-    for (char *lo = at(p), *hi = at(p + (g->kind == BIG ? g->pages : 1)); lo < hi; lo += 1 << CARD)
-      if (all || cards[(lo - heap) >> CARD]) scan(lo, lo + (1 << CARD) + REACH < hi ? lo + (1 << CARD) + REACH : hi);
+    // A new big one is traced whole if reached, and one of objects without refs has none.
+    if (g->kind == YOUNG || g->used || g->class >= CLASSES) continue;
+    char *lo = at(p), *hi = at(p + (g->kind == BIG ? g->pages : 1)), *done = lo;
+    const uint64_t *w = (const uint64_t *)(cards + ((lo - heap) >> CARD));
+    if (all) scan(lo, hi);
+    for (int64_t i = 0; !all && i < (hi - lo) >> CARD >> 3; i++)
+      for (uint64_t b = w[i]; b; b &= ~(0xffull << (__builtin_ctzll(b) & 56))) {
+        char *c = lo + ((i * 8 + __builtin_ctzll(b) / 8) << CARD), *e = c + (1 << CARD) + REACH;
+        if (e > hi) e = hi;
+        scan(c > done ? c : done, e), done = e;  // the REACH bytes after the card before not again
+      }
   }
+}
+
+/// Cleans the cards of n pages from p, writing only the words of them dirty, lest it dirty or fault in clean ones. Those
+/// of a page without refs, or freed, stay as written: dirty never scans the first, and of the second, taken again, it
+/// scans at most a card more once.
+static void clean(uint32_t p, int n) {
+  uint64_t *w = (uint64_t *)(cards + ((int64_t)p * PAGE >> CARD));
+  for (int64_t i = 0; i < (int64_t)n * PAGE >> CARD >> 3; i++)
+    if (w[i]) w[i] = 0;
 }
 
 // The stack maps, by which a call's return address, as an offset into its function, tells where the refs live across
@@ -577,7 +626,7 @@ static void collect(bool freezing) {
       }
       put(marks, cell(at(p)), 0), live += size, h_.olds += g->used ? size : 0, g->used = 0;
     } else if (g->kind == OLD) {
-      int64_t n = 0, size = sizes[g->class];
+      int64_t n = 0, size = classes[g->class].size;
       for (char *h = at(p); h + size <= at(p + 1); h += size) n += bit(marks, cell(h));
       if (!n) {
         *pp = next[p], release(p, 1);
@@ -587,11 +636,11 @@ static void collect(bool freezing) {
       for (char *h = at(p); h + size <= at(p + 1); h += size)
         if (bit(marks, cell(h))) put(marks, cell(h), 0);
         else {
-          for (int64_t w = 0; g->class < CLASSES && w < size / 8; w++) put(refs, word(h) + w, 0);
+          if (g->class < CLASSES) fill(refs, word(h), word(h + size), 0);
           *(char **)h = h_.spare[g->class], h_.spare[g->class] = h;
         }
     }
-    memset(cards + ((int64_t)p * PAGE >> CARD), 0, (int64_t)(g->kind == BIG ? g->pages : 1) * PAGE >> CARD);
+    if (g->class < CLASSES) clean(p, g->kind == BIG ? g->pages : 1);
     pp = &next[p];
   }
   if (!h_.minor) {
@@ -621,7 +670,7 @@ void bober_freeze(void) {
   collect(true);
   for (uint32_t p = h_.owned; p; p = next[p]) {
     int n = pages[p].kind == BIG ? pages[p].pages : 1;
-    int64_t size = pages[p].kind == BIG ? n * PAGE : sizes[pages[p].class];
+    int64_t size = pages[p].kind == BIG ? n * PAGE : classes[pages[p].class].size;
     for (char *h = at(p); pages[p].class >= 2 * CLASSES && h + size <= at(p + n); h += size)
       ((int64_t *)h)[1] = -1;  // a string's buffer, used up to past its end, so that none appends to it
     for (int i = 0; i < n; i++) pages[p + i].kind = FROZEN;
@@ -645,6 +694,10 @@ __attribute__((noinline)) static void lay(char *p, int64_t n, const bober_layout
   if ((uintptr_t)l & 1) put(refs, word(p) + 2, 1), p += 24, n -= 24, l = (const bober_layout *)((uintptr_t)l - 1);
   if (!l) return;
   uint64_t k = l->size / 8, i = word(p), end = word(p + n);  // the words of a value, and where they are
+  if (k == 1) {  // each a ref, as the elements of an array of refs, or none
+    if (l->refs[0] & 1) fill(refs, i, end, 1);
+    return;
+  }
   if (k > 64) {
     for (; i < end; i += k)
       for (uint64_t w = 0; w < k; w += 64) or64(refs, i + w, l->refs[w / 64]);
@@ -670,13 +723,13 @@ __attribute__((noinline, cold)) static void *slow(int64_t n, int64_t size, int c
     pages[p].used = 1, pages[p].class = c, h = at(p);
   } else {
     Page *g = &pages[h_.bumped[c]];
-    if (!h_.bumped[c] || g->used + sizes[c] > PAGE) {
+    if (!h_.bumped[c] || g->used + classes[c].size > PAGE) {
       h_.bumped[c] = take(1, YOUNG);
       g = &pages[h_.bumped[c]];
       g->class = c;
     }
     h = at(h_.bumped[c]) + g->used;
-    g->used += sizes[c];
+    g->used += classes[c].size;
   }
   if (l) lay(h, n, l);
   return h;
@@ -701,12 +754,13 @@ static inline void *bump(int64_t n, int c, const bober_layout *l) {
   int big = (uint64_t)size > SMALL;  // a negative size, as one that overflowed, too
   c += big ? 0 : classOf[size / 16];
   Page *g = &pages[h_.bumped[c]];
-  if (__builtin_expect(big || h_.young + size > every || !h_.bumped[c] || g->used + sizes[c] > PAGE, 0))
+  if (__builtin_expect(big || h_.young + size > every || !h_.bumped[c] || g->used + classes[c].size > PAGE, 0))
     return slow(n, size, c, l);
   h_.young += size;
   char *h = at(h_.bumped[c]) + g->used;
-  g->used += sizes[c];
+  g->used += classes[c].size;
   if (l && !((uintptr_t)l & 1) && n == l->size && n <= 512) or64(refs, word(h), l->refs[0]);
+  else if (l == (const bober_layout *)1) put(refs, word(h) + 2, 1);  // an array of no refs, as i32[] or u8[]
   else if (l) lay(h, n, l);
   return h;
 }
@@ -774,7 +828,7 @@ static bober_transfer *copy(char *p, int64_t size, const bober_layout *l, bober_
 
 /// A copy of object h of page g, laid out as the collector's bits of it say.
 static bober_transfer *whole(char *h, Page *g, int nested) {
-  int64_t size = g->kind == BIG ? (int64_t)g->pages * PAGE : sizes[g->class];
+  int64_t size = g->kind == BIG ? (int64_t)g->pages * PAGE : classes[g->class].size;
   bober_layout *made = 0;
   if (g->class < CLASSES) {
     made = calloc(1, sizeof *made + (size / 512 + 1) * 8);
