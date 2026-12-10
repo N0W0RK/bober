@@ -41,7 +41,7 @@ import { link, object } from "./c/bobcc"
 import { cache } from "./cache"
 import { doc } from "./doc"
 import { Facts, Options, Tune, emit, emitUnits, entry, learn, symbolPath } from "./emit"
-import { check, checking, deflation, loads, lowered as always, normal } from "./check"
+import { Ignore, check, checking, deflation, loads, lowered as always, normal } from "./check"
 import { CompileError, Unkept } from "./error"
 import { formatFile } from "./format"
 import { located } from "./graph"
@@ -432,7 +432,8 @@ function command(c: Command): i32 {
 		}
 		case Check: if (c.args.length > 0 || here != null) {
 			let status = 0
-			for (const e of check(sourcesOf(c.args), c.headers.I.map(given))) {
+			for (const e of check(sourcesOf(c.args), c.headers.I.map(given), readSource, new Ignore(), new Lift(),
+				() => [], false)) {
 				print(e)
 				status = if (e.warning) status else 1
 			}

@@ -361,7 +361,7 @@ export interface Checked {
 	embed(path: string, value: Binding, bytes: string, inflate: Binding | null, src: string)
 }
 
-class Ignore implements Checked {
+export class Ignore implements Checked {
 	decl(n: Node, path: string, src: string) {}
 	declare(n: Node, path: string, src: string) {}
 	done(path: string, p: Parser) {}
