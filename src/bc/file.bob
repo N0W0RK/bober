@@ -81,7 +81,7 @@ import { indexOf, sort, unique } from "../../std/algo"
 import { HashMap } from "../../std/collections/hashmap"
 import { Reader, Writer } from "../../std/encoding/binary"
 import { isAbs, join } from "../../std/fs/path"
-import { combine, fnv } from "../../std/hash"
+import { combine } from "../../std/hash"
 import { min } from "../../std/math"
 import { ParseError } from "../../std/types"
 import { CompileError } from "../error"
@@ -1294,10 +1294,10 @@ class Abi {
 		this.done.set(d, true)
 		const x = this.p.decls[d]
 		this.h = combine(combine(combine(this.h, x.hash), x.kind), x.mods)
-		const doc = if (x.kind == decl.Function && this.p.classOf(d) < 0) 0 else fnv(this.p.strings[x.doc])
+		const doc = if (x.kind == decl.Function && this.p.classOf(d) < 0) 0 else this.p.strHash(x.doc)
 		this.h = combine(combine(this.h, doc), if (x.coded()) 1 else 0)
 		for (const t of x.params) {
-			this.h = combine(this.h, fnv(this.p.strings[t.name]))
+			this.h = combine(this.h, this.p.strHash(t.name))
 			this.type(t.exactConstraint) // which the inexact one is made of
 			this.type(t.exactFallback)
 		}
@@ -1335,7 +1335,7 @@ class Abi {
 		for (const l of c.locals) {
 			this.type(l.type)
 			if (exact) {
-				this.h = combine(combine(this.h, fnv(this.p.strings[l.name])), l.mods)
+				this.h = combine(combine(this.h, this.p.strHash(l.name)), l.mods)
 			}
 		}
 		for (const l of if (exact) c.captures else []) {
@@ -1359,7 +1359,7 @@ class Abi {
 					case op.DeclId:
 						this.h = combine(this.h, this.p.decls[x].hash)
 						this.named(x)
-					case op.StrId: this.h = combine(this.h, fnv(this.p.strings[x]))
+					case op.StrId: this.h = combine(this.h, this.p.strHash(x))
 					case op.IntId: this.h = combine(this.h, this.p.ints[x])
 					case op.ConstId: this.constVal(x)
 					case op.LocalList, op.NumList: for (const y of c.items(x)) {

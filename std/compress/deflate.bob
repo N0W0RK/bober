@@ -613,17 +613,35 @@ function rev(c: i32, k: i32): i32 {
 	return r
 }
 
+/// f of each i below n.
+function table(n: i32, f: (i: i32) => i32): i32[] {
+	const t = new i32[](n)
+	for (const i of 0 ... n - 1) {
+		t[i] = f(i)
+	}
+	return t
+}
+
+/// By match length, from 3, its length code.
+const lenCode = table(259, l => code(lenBase, if (l < 3) 3 else l))
+/// By distance up to 256, its distance code.
+const distLow = table(257, d => code(distBase, if (d < 1) 1 else d))
+/// By (d - 1) >> 7 of a distance d beyond 256, its distance code, as the codes from 16 on span multiples of 128.
+const distHigh = table(256, k => code(distBase, (k << 7) + 1))
+/// By symbol of the fixed literal and length code, its code as written << 4 | its length: of the symbols from 0, 144,
+/// 256 and 280, the codes from 0x30, 0x190, 0 and 0xc0.
+const litCodes = table(288, sym => {
+	const k = fixed[0][sym]
+	const c = sym + (if (sym < 144) 0x30 else if (sym < 256) 0x190 - 144 else if (sym < 280) -256 else 0xc0 - 280)
+	return rev(c, k) << 4 | k
+})
+/// By distance code, its fixed code as written.
+const distCodes = table(30, d => rev(d, 5))
+
 /// Symbol sym of the fixed literal and length code.
 function symbol(w: BitWriter, sym: i32) {
-	if (sym < 144) {
-		w.put(rev(0x30 + sym, 8), 8)
-	} else if (sym < 256) {
-		w.put(rev(0x190 + sym - 144, 9), 9)
-	} else if (sym < 280) {
-		w.put(rev(sym - 256, 7), 7)
-	} else {
-		w.put(rev(0xc0 + sym - 280, 8), 8)
-	}
+	const c = litCodes[sym]
+	w.put(c >> 4, c & 15)
 }
 
 /// A deflate stream of s: one block of fixed Huffman codes. Level 0 stores; 1 to 9 search ever longer hash chains
@@ -678,11 +696,11 @@ export function deflate(s: string, level = 6): string {
 			}
 		}
 		if (best >= 3) {
-			const l = code(lenBase, best)
+			const l = lenCode[best]
 			symbol(w, 257 + l)
 			w.put(best - lenBase[l], lenExtra[l])
-			const d = code(distBase, bestDist)
-			w.put(rev(d, 5), 5)
+			const d = if (bestDist <= 256) distLow[bestDist] else distHigh[(bestDist - 1) >> 7]
+			w.put(distCodes[d], 5)
 			w.put(bestDist - distBase[d], distExtra[d])
 		} else {
 			symbol(w, s[i] as i32)

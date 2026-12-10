@@ -1776,21 +1776,42 @@ test "a build continued, once a module its program lacks no longer compiles, low
 }
 
 test "a build continued after an edit of a file embedded or a C header imported holds the units a build anew does" {
-	const lib = "import d from \"./d.txt\" @Embed\nimport { K } from \"./k.h\"\n\nexport function n(): string { return `${d.length} ${K}` }\n"
+	const lib = "import d from \"./d.txt\" @Embed\nimport f from \"./f.txt\" @Embed[\"deflate\"]\n"
+		+ "import { K } from \"./k.h\"\n\nexport function n(): string { return `${d.length} ${f} ${K}` }\n"
 	const main = "import { n } from \"./lib\"\n\nfunction main() { print(n()) }\n"
 	const o = "import e from \"./e.txt\" @Embed\n\nfunction main() { print(`o${e.length}`) }\n"
 	anew()
 	parted([
 		["d.txt", "ab"],
+		["f.txt", "xy"],
 		["k.h", "#define K 1\n"],
 		["e.txt", "a"],
 		["lib.bob", lib],
 		["o.bob", o],
 		["main.bob", main]
 	])
-	for (const files of [[["d.txt", "abc"]], [["k.h", "#define K 2\n"]], [["e.txt", "ab"]]] as [string, string][][]) {
+	const edits: [string, string][][] = [[["d.txt", "abc"]], [["f.txt", "xyz"]], [["k.h", "#define K 2\n"]],
+		[["e.txt", "ab"]]]
+	for (const files of edits) {
 		parted(files)
 	}
+}
+
+test "a file embedded runs as its bytes, deflated or not, its Bound in the image holding but their hash" {
+	let big = ""
+	for (const i of 0 ... 999) {
+		big += `${i * 7919 % 1000}\n`
+	}
+	const main = "import a from \"./a.txt\" @Embed\nimport z from \"./a.txt\" @Embed[\"deflate\"]\n\n"
+		+ "function main() { print(`${a == z} ${z.length}`) }\n"
+	anew()
+	assert process.run(built([["a.txt", big], ["main.bob", main]]), `${home()}/out`) == 0
+	assert readFile(`${home()}/out`)! == `true ${big.length}\n`
+	const image = open(`${home()}/build/image.so`)
+	const binds = new Linker(machine, format, new Bytes(image.map())).sections("bober_bind")
+		.filter(b => indexOf(b, "a.txt: value @Embed") >= 0).map(b => b.length)
+	image.close()
+	assert binds.length == 2 && binds.every(n => n < 200)
 }
 
 test "a build continued after a body edit of a generic another program copies holds the units a build anew does" {

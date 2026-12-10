@@ -136,6 +136,7 @@ class Server implements Checked {
 
 	done(path: string, p: Parser) { this.parsers.set(path, p) }
 	declare(n: Node, path: string, src: string) {}
+	embed(path: string, value: Binding, bytes: string, inflate: Binding | null, src: string) {}
 
 	decl(n: Node, path: string, src: string) {
 		if (indexOf(path, ": ") >= 0) {

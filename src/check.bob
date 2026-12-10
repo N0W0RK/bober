@@ -6,7 +6,6 @@ import { minus } from "../std/ascii"
 import { HashMap } from "../std/collections/hashmap"
 import { ScopedMap } from "../std/collections/scopedmap"
 import { Set } from "../std/collections/set"
-import { deflate } from "../std/compress/deflate"
 import { join } from "../std/fs/path"
 import { codePoint, quoted, split, trim, unquoted } from "../std/string"
 import * as decl from "./bc/decl"
@@ -356,12 +355,16 @@ export interface Checked {
 	/// The module at path checked, after the modules it imports: each of its declarations handed on, or failed; p parsed
 	/// it, with its comments.
 	done(path: string, p: Parser)
+	/// The module at path of a file embedded ([Modules]), its source src the hash of the file's bytes, which it exports
+	/// as value: inflated as it starts by inflate if given, else as they are.
+	embed(path: string, value: Binding, bytes: string, inflate: Binding | null, src: string)
 }
 
 class Ignore implements Checked {
 	decl(n: Node, path: string, src: string) {}
 	declare(n: Node, path: string, src: string) {}
 	done(path: string, p: Parser) {}
+	embed(path: string, value: Binding, bytes: string, inflate: Binding | null, src: string) {}
 }
 
 /// Where a name is declared: its module's path and its token there, or its decl in the bundle (src/lift.bob), which
@@ -491,8 +494,8 @@ export class TypeError {
 /// `@TypeScript`, of another's: its names are those of a package's TypeScript typings (src/dts.bob); or `@Embed`, of a
 /// file of any other kind, by `import x from "p" @Embed`, which declares `x` a `const` string of the file's bytes.
 /// `@Embed["deflate"]` holds them deflated in the program, inflated as it starts, into a string of the size they had,
-/// trading the time that takes for a smaller program, a release build's the smallest; else `x` is a string literal, its
-/// bytes mapped from the program as they are read.
+/// trading the time that takes for a smaller program, a release build's the smallest; else its bytes are mapped from
+/// the program as they are read.
 ///
 /// Top-level declarations may appear in any order and may refer to each other. A variable's *dependencies* are what
 /// running its initializer may run, found lexically, whether reached at run time or not: the functions and variables
@@ -618,12 +621,13 @@ class Modules {
 		const m = this.loaded.get(key) ?? this.bundled(key) ?? this.reused(key)
 		if (m != null) {
 			return m
+		} else if (embed) {
+			return this.embedded(key, at, deflated)
 		}
 		try {
 			if (!(bound.get(key)?.current(includes, p => hash(this.read(p))) ?? false)) {
 				const b = new Bound(includes)
 				b.src = if (ts) dts.bind(at, names, b.reader(this.read))
-					else if (embed) embedded(at, deflated, b.reader(this.read))
 					else bind(importer, spec, names, this.includes, b.reader(this.read))
 				bound.set(key, b)
 			}
@@ -631,6 +635,45 @@ class Modules {
 		} catch (e: CompileError) {
 			return e.msg
 		}
+	}
+
+	/// The module at key of the file at path embedded, exporting value, or why there is none. Its Bound's src, and so
+	/// its source, is the hash of the file's bytes, which are not checked but handed on (Checked.embed).
+	private embedded(key: string, path: string, deflated: bool): Module | string {
+		const s = this.read(path)
+		if (s == null) {
+			return `cannot read ${path}`
+		}
+		const b = new Bound(searched(this.includes))
+		const h = hash(s)
+		b.reads.push([path, h])
+		b.src = `${h}`
+		bound.set(key, b)
+		checking(key)
+		const m = new Module(key)
+		this.loaded.set(key, m)
+		loads[1]++
+		let inflate: Binding | null = null
+		if (deflated) {
+			const z = this.load(normal(join(root, "std/compress/deflate.bob")))
+			if (z instanceof string) {
+				return z
+			}
+			m.imports.push(z.bound())
+			inflate = z.exports.get("inflate")!
+		}
+		const value = new Binding(String, false, false)
+		value.symbol = `${key}:value`
+		m.names.push("value")
+		m.tops.set("value", value)
+		m.exports.set("value", value)
+		m.done = true
+		this.handOn(key, n => n.embed(key, value, s!, inflate, b.src))
+		if (this.keep) {
+			m.src = b.src
+			kept.set(key, m)
+		}
+		return m
 	}
 
 	/// The path of spec, imported from the module at importer: relative to importer's directory if it starts with a
@@ -6506,20 +6549,6 @@ function newable(t: Type): bool {
 
 /// The level @Embed["deflate"] deflates at: 1, the fastest, or a release build's 9, the smallest.
 export let deflation = 1
-
-/// The source of the module of a file embedded ([Modules]), of the file at path: `value`, its bytes, deflated at
-/// deflation in the program and inflated as it starts, into their length, if deflated.
-function embedded(path: string, deflated: bool, read: (path: string) => string | null): string throws CompileError {
-	const s = read(path)
-	if (s == null) {
-		throw new CompileError(`cannot read ${path}`)
-	}
-	if (!deflated) {
-		return `export const value = ${quoted(s!)}\n`
-	}
-	const z = quoted(deflate(s!, deflation))
-	return `import { inflate } from "std/compress/deflate"\nexport const value = inflate(${z}, ${s!.length})\n`
-}
 
 /// path without . and with each .. but leading ones applied.
 export function normal(path: string): string {

@@ -264,3 +264,21 @@ test "a stream after again does not reach back into the one before" {
 	r.again()
 	assert drain(r, 100) throws new IoError("Protocol", "inflate", "byte 9")
 }
+
+test "deflate writes a match of each length and distance by its code, at the bounds of each code" {
+	assert deflate("abcabcabcabcabcabcxyzxyz", 1) == "\x4b\x4c\x4a\x46\x43\x15\x95\x55\x40\x04\x00"
+	const b = [...noise(40000)]
+	for (const d of [1, 2, 4, 5, 8, 9, 256, 257, 384, 385, 24576, 24577, 32768]) {
+		for (const l of [3, 4, 10, 11, 12, 13, 130, 131, 257, 258]) {
+			for (const k of 1 ... l) {
+				b.push(b[b.length - d])
+			}
+			b.push(0xfe)
+			b.push(0xff)
+		}
+	}
+	const s = String.fromBytes(b)
+	for (const level of [1, 9]) {
+		assert inflate(deflate(s, level)) == s
+	}
+}

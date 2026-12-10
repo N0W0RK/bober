@@ -242,6 +242,7 @@ export class Program {
 	private listHashes: u64[] = []
 	private listFlags: u8[] = []
 	private nameHashes: u64[] = []
+	private strHashes: u64[] = []
 	/// Per kind, each type by pair(a, b).
 	private typeIds: HashMap[i64, i32][] = []
 	private stringIds = new HashMap[string, i32]()
@@ -275,6 +276,17 @@ export class Program {
 		for (const k of 0 ... (kind.Float as i32)) {
 			this.row(k as kind.Kind, 0, 0)
 		}
+	}
+
+	/// The fnv of strings[id], made once.
+	strHash(id: i32): u64 {
+		while (this.strHashes.length <= id) {
+			this.strHashes.push(0)
+		}
+		if (this.strHashes[id] == 0) {
+			this.strHashes[id] = fnv(this.strings[id])
+		}
+		return this.strHashes[id]
 	}
 
 	intern(s: string): i32 {
