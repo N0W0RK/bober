@@ -1,4 +1,4 @@
-import { combine, fnv, Identity } from "../hash"
+import { hash, Identity } from "../hash"
 import { lower } from "../string"
 import { HashMap } from "./hashmap"
 
@@ -21,7 +21,7 @@ class Same {
 
 /// Strings compared without case.
 class Caseless {
-	static hash(k: string): u64 { return fnv(lower(k)) }
+	static hash(k: string): u64 { return hash(lower(k)) }
 	static eq(a: string, b: string): bool { return lower(a) == lower(b) }
 }
 
@@ -221,12 +221,6 @@ test "sets and deletes at random agree with a list" {
 	for (const i of 0 ... ks.length - 1) {
 		assert m.get(ks[i]) == vs[i]
 	}
-}
-
-test "fnv-1a" {
-	assert fnv("") == 14695981039346656037
-	assert fnv("a") == 0xaf63dc4c8601ec8c
-	assert combine(fnv(""), 0x61) == fnv("a")
 }
 
 test "a cursor made before deletes gives the keys left" {

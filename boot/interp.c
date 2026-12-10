@@ -1471,11 +1471,51 @@ static Val bi_fromBytes(Val self, Val *a, int n, Node *site) {
   return S(s);
 }
 
-/// builtin/hash's rapidhash, FNV-1a of the seed and bytes in its stead, as boot needs hashes only the same each run.
+static void rapid_mum(uint64_t *a, uint64_t *b) {
+  __uint128_t r = (__uint128_t)*a * *b;
+  *a = r, *b = r >> 64;
+}
+static uint64_t rapid_mix(uint64_t a, uint64_t b) { return rapid_mum(&a, &b), a ^ b; }
+static uint64_t rapid_read64(const uint8_t *p) { uint64_t x; return memcpy(&x, p, 8), x; }
+static uint64_t rapid_read32(const uint8_t *p) { uint32_t x; return memcpy(&x, p, 4), x; }
+
+/// builtin/hash's rapidhash V1, matching src/rt.c.
 static Val bi_rapidhash(Val self, Val *a, int n, Node *site) {
-  uint64_t h = 14695981039346656037ull ^ a[1].i;
-  for (int i = 0; i < a[0].s->len; i++) h = (h ^ (uint8_t)a[0].s->p[i]) * 1099511628211ull;
-  return I(K_U64, h);
+  const uint64_t s0 = 0x2d358dccaa6c78a5ull, s1 = 0x8bb84b93962eacc9ull, s2 = 0x4b33a62ed433d4a3ull;
+  const uint8_t *p = (const uint8_t *)a[0].s->p;
+  uint64_t len = (uint64_t)a[0].s->len, seed = (uint64_t)a[1].i;
+  seed ^= rapid_mix(seed ^ s0, s1) ^ len;
+  uint64_t x = 0, y = 0;
+  if (len <= 16) {
+    if (len >= 4) {
+      const uint8_t *last = p + len - 4;
+      uint64_t d = (len & 24) >> (len >> 3);
+      x = rapid_read32(p) << 32 | rapid_read32(last);
+      y = rapid_read32(p + d) << 32 | rapid_read32(last - d);
+    } else if (len > 0) {
+      x = (uint64_t)p[0] << 56 | (uint64_t)p[len >> 1] << 32 | p[len - 1];
+    }
+  } else {
+    uint64_t i = len;
+    if (i > 48) {
+      uint64_t see1 = seed, see2 = seed;
+      do {
+        seed = rapid_mix(rapid_read64(p) ^ s0, rapid_read64(p + 8) ^ seed);
+        see1 = rapid_mix(rapid_read64(p + 16) ^ s1, rapid_read64(p + 24) ^ see1);
+        see2 = rapid_mix(rapid_read64(p + 32) ^ s2, rapid_read64(p + 40) ^ see2);
+        p += 48, i -= 48;
+      } while (i >= 48);
+      seed ^= see1 ^ see2;
+    }
+    if (i > 16) {
+      seed = rapid_mix(rapid_read64(p) ^ s2, rapid_read64(p + 8) ^ seed ^ s1);
+      if (i > 32) seed = rapid_mix(rapid_read64(p + 16) ^ s2, rapid_read64(p + 24) ^ seed);
+    }
+    x = rapid_read64(p + i - 16), y = rapid_read64(p + i - 8);
+  }
+  x ^= s1, y ^= seed;
+  rapid_mum(&x, &y);
+  return I(K_U64, rapid_mix(x ^ s0 ^ len, y ^ s1));
 }
 
 /// The run time's C memory, arguments and entropy, none, as boot links one image, once, which rt.c gives and boot does

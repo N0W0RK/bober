@@ -2,7 +2,7 @@
 
 import { endsWith, indexOf, partitionPoint, sort, startsWith } from "../../std/algo"
 import { makeTempDir, open, removeAll } from "../../std/fs"
-import { fnv } from "../../std/hash"
+import { hash } from "../../std/hash"
 import { File } from "../../std/io"
 import { alignUp } from "../../std/math"
 import { split } from "../../std/string"
@@ -772,16 +772,16 @@ function version(i: u64, v: u64): Object {
 	}
 	const fixups: Fixup[] = []
 	for (const k of 0 ... 2) {
-		const n = fnv(`${i}.${v}.${k}`) % 13
+		const n = hash(`${i}.${v}.${k}`) % 13
 		const name = if (n < 10) `n${n}` else `w${n - 10}`
 		if (symbols.every(s => s.name != name)) {
-			symbols.push(new Symbol(name, if (fnv(`${i}.${v}.${k}.`) % 4 == 0) Global else Weak))
+			symbols.push(new Symbol(name, if (hash(`${i}.${v}.${k}.`) % 4 == 0) Global else Weak))
 		}
 		fixups.push(new Fixup(4 * (words.length as u64), if (i % 2 == 0) Call else Abs64,
 			symbols.map(s => s.name).indexOf(name), 0))
 		words.push(...[if (i % 2 == 0) 0x94000000 else 0, 0])
 	}
-	words.push(...new u64[]((fnv(`${i}.${v}`) % 8) as i32))
+	words.push(...new u64[]((hash(`${i}.${v}`) % 8) as i32))
 	const o = named(`s${i}`, obj(`o${i}@${v}`, if (i % 2 == 0) Code else Data, words, symbols, fixups))
 	o.sections[0].align = if (v % 2 == 0) 8 else 16
 	return listing(o)
@@ -878,13 +878,13 @@ test "a kept image continued, by objects added, removed and replaced, reaches wh
 		let held = l.objects()
 		const added: Object[] = []
 		for (const k of 0 ... step % 2) {
-			const i = (fnv(`${step}`) + 3 * (k as u64)) % 10
+			const i = (hash(`${step}`) + 3 * (k as u64)) % 10
 			const was = held.find(h => startsWith(h, `o${i}@`))
 			if (was != null) {
 				l.remove(was!)
 				held = held.filter(h => h != was)
 			}
-			if (was == null || fnv(`${step}.${k}`) % 3 != 0) {
+			if (was == null || hash(`${step}.${k}`) % 3 != 0) {
 				versions[i]++
 				added.push(version(i, versions[i]))
 			}
@@ -933,7 +933,7 @@ test "a kept image continued, by objects added, removed and replaced, reaches wh
 		linked++
 	}
 	const errors = stales.filter(m => indexOf(m, " is not defined, but ") >= 0).length
-	assert linked > 600 && remade > 0 && supplied > 0 && stales.length == 15 && errors == 15
+	assert linked > 600 && remade > 0 && supplied > 0 && stales.length == 14 && errors == 14
 }
 
 test "a kept image's sections a name bounds once laid out are stale, and a run has those added once nothing bounds them" {

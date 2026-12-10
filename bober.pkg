@@ -47,7 +47,7 @@
 			"src": "vendor/tpde",
 			"patches": ["src/backend/tpde/tpde.patch"],
 			"cmake": {
-				"version": 6,
+				"version": 7,
 				"cacheVariables": {
 					"CMAKE_BUILD_TYPE": "Release",
 					"TPDE_ENABLE_LLVM": "OFF",
@@ -60,13 +60,13 @@
 		},
 		"tpde-c": {
 			"src": "src/backend/tpde",
-			"cmake": { "version": 6, "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
+			"cmake": { "version": 7, "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
 			"toolchain": "src/backend/clang.cmake",
 			"include": ["."]
 		},
 		"lld-c": {
 			"src": "src/backend/llvm",
-			"cmake": { "version": 6, "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
+			"cmake": { "version": 7, "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
 			"toolchain": "src/backend/clang.cmake",
 			"include": ["."]
 		},
@@ -74,7 +74,7 @@
 			"src": ["https://github.com/WebAssembly/binaryen/archive/refs/tags/version_133.tar.gz",
 				"2f3e3d9edc56751499571da073a8a81943ca3fcbc08a945d2c619a7a1d4eb88b"],
 			"cmake": {
-				"version": 6,
+				"version": 7,
 				"cacheVariables": {
 					"CMAKE_BUILD_TYPE": "Release",
 					"BUILD_SHARED_LIBS": "OFF",

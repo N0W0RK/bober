@@ -7,7 +7,7 @@ import { lastIndexOf, merge, partitionPoint, sort, sortBy, stableSort, startsWit
 import { HashMap } from "../../std/collections/hashmap"
 import { bytes as random } from "../../std/crypto/random"
 import { Reader, Writer, get, put } from "../../std/encoding/binary"
-import { combine, hash } from "../../std/hash"
+import { hash } from "../../std/hash"
 import { alignUp, max, min } from "../../std/math"
 import { Arch } from "../../std/os"
 import { ParseError } from "../../std/types"
@@ -2855,25 +2855,11 @@ export class Linker {
 		this.sr.reset(this.records, at)
 		return this.sr.str()
 	}
-	/// The hash of key(called(k)), read straight from records without copying the name.
+	/// The hash of key(called(k)).
 	private keyHash(k: i32): u64 {
 		const b = this.records
 		const r = this.recs[k]
-		const f = this.sr
-		f.reset(b, r + b.get(r + 24, 4))
-		const len = f.uleb() as i32
-		let h = this.seed
-		let at = h
-		let seen = false
-		for (const _ of 1 ... len) {
-			const c = f.u8()
-			if (c == 64) { // '@'
-				at = h
-				seen = true
-			}
-			h = combine(h, c)
-		}
-		return if (seen) at else h
+		return this.hash(key(this.text(r + b.get(r + 24, 4))))
 	}
 	/// For messages, where at of section i of unit k is.
 	private where(k: i32, i: i32, at: u64): string { return `${this.called(k)}: ${this.secName(k, i)}+${at}` }
@@ -3040,13 +3026,7 @@ export class Linker {
 
 	/// The hash of name; that of another name may be the same, which is not noticed, but for the seed of an image linked
 	/// anew.
-	private hash(name: string): u64 {
-		let h = this.seed
-		for (const c of name) {
-			h = combine(h, c)
-		}
-		return h
-	}
+	private hash(name: string): u64 { return hash(name, this.seed) }
 
 	/// Where the table's slot of hash h is, of 12 bytes: h and the index of its name plus 1; else the free one it takes.
 	private slot(h: u64): u64 {

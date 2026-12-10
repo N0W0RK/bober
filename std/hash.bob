@@ -88,14 +88,5 @@ function part[T](x: T): u64 {
 /// a map unless seed is secret.
 export function hash(s: string, seed: u64 = 0): u64 { return rapidhash(s, seed) }
 
-/// FNV-1a of the bytes of s.
-export function fnv(s: string): u64 {
-	let h: u64 = 14695981039346656037
-	for (const c of s) {
-		h = combine(h, c)
-	}
-	return h
-}
-
-/// h with x combined into it by a step of FNV-1a, to hash several values into one.
+/// h with x combined into it, to hash several values into one.
 export function combine[T extends Integral](h: u64, x: T): u64 { return (h ^ (x as u64)) * 1099511628211 }

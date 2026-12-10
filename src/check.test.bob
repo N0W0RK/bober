@@ -1,6 +1,6 @@
 import { indexOf, sort, startsWith } from "../std/algo"
 import { Writer } from "../std/encoding/binary"
-import { fnv } from "../std/hash"
+import { hash as hashBytes } from "../std/hash"
 import { HashMap } from "../std/collections/hashmap"
 import { split } from "../std/string"
 import { head, write } from "./bc/file"
@@ -1024,7 +1024,7 @@ function built(src: string, files: string[], image: string[][] = [[], []]): [str
 
 /// The hashes of image's files and Bounds, in order.
 function units(image: string[][]): string {
-	const xs = [...image[0], ...image[1]].map(f => `${fnv(f)}`)
+	const xs = [...image[0], ...image[1]].map(f => `${hashBytes(f)}`)
 	sort(xs)
 	return xs.join(" ")
 }

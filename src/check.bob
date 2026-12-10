@@ -2620,7 +2620,7 @@ class Checker {
 	///   static eq(a: K, b: K): bool
 	/// }
 	/// class Caseless {
-	///   static hash(k: string): u64 { return fnv(lower(k)) }
+	///   static hash(k: string): u64 { return hash(lower(k)) }
 	///   static eq(a: string, b: string): bool { return lower(a) == lower(b) }
 	/// }
 	/// class HashMap[K, V, H extends Hasher[K] = Auto[K]] { … H.hash(k) … }

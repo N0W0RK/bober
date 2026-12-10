@@ -25,7 +25,7 @@ import { HashMap } from "../std/collections/hashmap"
 import { max, min } from "../std/math"
 import { Set } from "../std/collections/set"
 import { isDigit, isLower } from "../std/ascii"
-import { combine, fnv, hash } from "../std/hash"
+import { combine, hash } from "../std/hash"
 import { File, stderr, stdin, stdout } from "../std/io"
 import { ParseError } from "../std/types"
 import { arch, cross, host, os } from "./target"
@@ -2932,11 +2932,11 @@ function cmake(h: string) {
 				last.set(l.slice(0, i), l.slice(i + 1, l.length))
 			}
 		}
-		// Per file, its path, its time and size, and its hash, fnv, as the stamps CI keys its caches by hold it.
+		// Per file, its path, its time and size, and its hash, as the stamps CI keys its caches by hold it.
 		const hashed = files.map(f => {
 			const s = stat(f)
 			const k = `${s.modified} ${s.size}`
-			return [f, k, (if (s.modified < t) last.get(`${f} ${k}`) else null) ?? `${fnv(mapFile(f))}`]
+			return [f, k, (if (s.modified < t) last.get(`${f} ${k}`) else null) ?? `${hash(mapFile(f))}`]
 		})
 		made.push(...[...files, ...c.patches, c.toolchain].filter(f => f != "").map(f => under(cwd, f)))
 		mkdirAll(o)
@@ -2945,7 +2945,7 @@ function cmake(h: string) {
 		rename(tmp, sides) // whole, if at all
 		const entry = encode(src) + encode(c.cmake) + c.patches.map(x => readFile(x)).join("")
 			+ (if (c.toolchain == "") "" else readFile(c.toolchain)) + tools
-			+ before.map(b => `${b} ${fnv(readFile(`${b}/stamp`))}\n`).join("")
+			+ before.map(b => `${b} ${hash(readFile(`${b}/stamp`))}\n`).join("")
 			+ hashed.map(h => `${h[0]} ${h[2]}\n`).join("")
 		const prefixes = before.map(b => under(cwd, b)).join(";")
 		before.push(o)
