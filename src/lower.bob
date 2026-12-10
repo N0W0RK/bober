@@ -27,7 +27,7 @@ import { Lift, hashed } from "./lift"
 import { Parser, leads } from "./parse"
 import { holdsType } from "./resolve"
 import { builtinPath, runtime } from "./root"
-import { Bool, Empty, Null, String, Type, elementOf, erased, members, spells } from "./type"
+import { Bool, Empty, Null, String, Type, elementOf, erased, members, noFields, noTypes, spells } from "./type"
 
 /// The bytes of the file at path, or null if it cannot be read: lower's reading, unless given another.
 export function readSource(path: string): string | null { return readFile(path) }
@@ -283,7 +283,7 @@ class Unit {
 			| (if (n.t.kind == "const") decl.Readonly else 0)
 		const t = n.type ?? Type.function([], Null)
 		// A function's, with those of its `T[readonly]` params, or an alias's.
-		const ps = if (n.kind == "function") t.params else child(n, "typeParams")?.parts?.map(p => p.type!) ?? []
+		const ps = if (n.kind == "function") t.params ?? noTypes else child(n, "typeParams")?.parts?.map(p => p.type!) ?? []
 		switch (n.kind) {
 			case "test":
 				const d = this.l.newDecl(this.m, -1, unquoted(text), decl.Test, 0, t)
@@ -302,7 +302,7 @@ class Unit {
 					this.prog.decls[d].throws = this.throws(n)
 					this.prog.decls[d].tags = this.tags(n)
 					this.define(d, this.fn(t, child(n, "params")),
-						this.body(d, t, null, child(n, "params"), body, t.params))
+						this.body(d, t, null, child(n, "params"), body, t.params ?? noTypes))
 				})
 			case "var":
 				const d = this.entry(symbolOf(name), -1, text, decl.Var, mods, t, n, this.vars)
@@ -339,7 +339,7 @@ class Unit {
 		if (this.l.lift.nominals.get(t.id) == null) {
 			// not declared ahead
 			this.l.lift.nominals.set(t.id, d)
-			this.generic(t.params, d)
+			this.generic(t.params ?? noTypes, d)
 		}
 		// A local one is declared as its function is lowered, after listing: list its statics now.
 		const listing = this.listing
@@ -350,7 +350,7 @@ class Unit {
 		this.listing = listing
 		this.later(() => {
 			const x = this.prog.decls[d]
-			x.params = this.typeParams(t.params)
+			x.params = this.typeParams(t.params ?? noTypes)
 			const s = supers(n)
 			x.supers = this.prog.list(s.map(u => this.ty(u.type!)))
 			x.tags = this.tags(n)
@@ -385,12 +385,12 @@ class Unit {
 			this.prog.decls[md].tags = this.tags(p)
 		})
 		if (k == decl.Function) {
-			this.generic(pt.params, md)
+			this.generic(pt.params ?? noTypes, md)
 			this.later(() => {
-				this.prog.decls[md].params = this.typeParams(pt.params)
+				this.prog.decls[md].params = this.typeParams(pt.params ?? noTypes)
 				this.prog.decls[md].throws = this.throws(p)
 				this.define(md, this.fn(pt),
-					this.body(md, pt, self, child(p, "params"), bodyOf(p), [...this.args(t), ...pt.params]))
+					this.body(md, pt, self, child(p, "params"), bodyOf(p), [...this.args(t), ...pt.params ?? noTypes]))
 			})
 		} else {
 			this.later(() => this.define(md, this.ty(pt, true),
@@ -605,7 +605,7 @@ class Unit {
 		}
 		if (t.alias != null) {
 			return p.type(kind.Alias, this.l.nominal(t.alias!),
-				p.list(t.alias!.params.map(a => this.ty(a, true, g, all))))
+				p.list((t.alias!.params ?? noTypes).map(a => this.ty(a, true, g, all))))
 		}
 		switch (t.kind) {
 			case "null", "bool", "int", "float", "string": return primitive(t)
@@ -618,29 +618,29 @@ class Unit {
 					else if (base == kind.Bool) (if (t.text == "true") 1 else 0)
 					else p.int(integer(t.text))
 				return p.type(kind.Literal, base, v)
-			case "array": return p.type(kind.Array, this.ty(t.params[0], all, g, all))
+			case "array": return p.type(kind.Array, this.ty(t.params![0], all, g, all))
 			case "async": return p.type(kind.Named, this.l.builtin("Future"), p.list([this.ty(t.base!, true, g, all)]))
 			case "fixed":
 				const e = this.ty(t.base!, all, g, all)
-				return if (t.params.length > 0) p.type(kind.Sized, e, this.param(t.params[0], g))
+				return if (t.params != null) p.type(kind.Sized, e, this.param(t.params![0], g))
 					else p.type(kind.FixedArray, e, t.n)
-			case "tuple": return p.type(kind.Tuple, this.list(t.types, t.rest, g, all))
+			case "tuple": return p.type(kind.Tuple, this.list(t.types ?? noTypes, t.rest, g, all))
 			case "function": return this.fn(t, null, g, all)
-			case "union": return p.union(t.types.map(u => this.ty(u, true, g, all)))
+			case "union": return p.union((t.types ?? noTypes).map(u => this.ty(u, true, g, all)))
 			case "object":
 				const names: i32[] = []
-				for (const f of t.fields) {
+				for (const f of t.fields ?? noFields) {
 					names.push(p.intern(f.name))
 					names.push((if (f.embedded) decl.Embed else 0) | (if (f.mixin) decl.Mixin else 0)
 						| (if (f.readonly) decl.Readonly else 0))
 				}
-				return p.type(kind.Object, this.list(t.fields.map(f => f.type), false, g, all), p.nameList(names))
+				return p.type(kind.Object, this.list((t.fields ?? noFields).map(f => f.type), false, g, all), p.nameList(names))
 		}
 		return p.type(kind.Named, this.l.nominal(t), p.list(this.args(t).map(a => this.ty(a, true, g, all))))
 	}
 
 	/// The type args of class or interface t: the type params of the code it is local to, then its own.
-	args(t: Type): Type[] { return [...(this.outer.get((t.generic ?? t).id) ?? []), ...t.params] }
+	args(t: Type): Type[] { return [...(this.outer.get((t.generic ?? t).id) ?? []), ...t.params ?? noTypes] }
 
 	/// The type type param t stands for: in code g, the Type a local of it holds; a param a static branch narrows
 	/// ([Reflection]) is that param, and one's elem its Member.
@@ -649,7 +649,7 @@ class Unit {
 		if (known != null) {
 			return known!
 		}
-		const of = if (t.params.length > 0) t.params[0] else null
+		const of = t.params?.at(0)
 		if (of != null && t.text == "") {
 			return this.ty(of!, false, g)
 		}
@@ -672,17 +672,17 @@ class Unit {
 	/// if all, in a Throws of the Sum of its errors where it lists some.
 	fn(t: Type, params: Node | null = null, g: Gen | null = null, all = false): i32 {
 		const ps: i32[] = []
-		for (const i of 0 ... t.types.length - 1) {
-			const p = this.ty(t.types[i], all, g, all)
+		for (const i of 0 ... (t.types?.length ?? 0) - 1) {
+			const p = this.ty(t.types![i], all, g, all)
 			const embed = params != null && after(params.parts![i], ":")?.kind == "unary"
-			ps.push(if (t.rest && i == t.types.length - 1) this.prog.type(kind.Rest, p)
+			ps.push(if (t.rest && i == t.types!.length - 1) this.prog.type(kind.Rest, p)
 				else if (i >= t.n) this.prog.type(kind.Optional, p)
 				else if (embed) this.prog.type(kind.Embed, p)
 				else p)
 		}
 		const f = this.prog.type(kind.Func, this.prog.list(ps), this.ty(t.base!, all, g, all))
-		return if (!all || t.errors.length == 0) f
-			else this.prog.type(kind.Throws, f, this.prog.type(kind.Sum, this.list(t.errors, false, g, all)))
+		return if (!all || t.errors == null) f
+			else this.prog.type(kind.Throws, f, this.prog.type(kind.Sum, this.list(t.errors!, false, g, all)))
 	}
 
 	private typeParams(ps: Type[]): TypeParam[] {
@@ -1823,7 +1823,7 @@ class Gen {
 				if (pt.rest) {
 					throw this.fail(q, "a rest of a tuple with a rest")
 				}
-				const n = if (pt.kind == "tuple") pt.types.length else pt.n
+				const n = if (pt.kind == "tuple") pt.types?.length ?? 0 else pt.n
 				for (const j of i ... n - 1) {
 					this.read(pt, `${j}`, element(pt, j)!, true)
 					this.op(op.Local, tmp)
@@ -2328,7 +2328,7 @@ class Gen {
 
 	/// The literal type of side-effect-free constant reference p (plain ident, or module/static member), else null.
 	private literalType(p: Node): Type | null {
-		if (p.type!.kind != "literal" || p.type!.params.length != 0) {
+		if (p.type!.kind != "literal" || p.type!.params != null) {
 			return null
 		}
 		if (isTok(p, "ident")) {
@@ -2444,7 +2444,7 @@ class Gen {
 		if (c != null && (d == null || this.names(d!))) {
 			// A generic class named without args is the generic itself, which its instances have as base
 			// ([Reflection]).
-			const generic = d != null && c.kind == "class" && c.params.length > 0
+			const generic = d != null && c.kind == "class" && c.params != null
 			return this.typeOf(p, if (generic) this.prog.type(kind.Named, this.u.l.nominal(c!)) else this.ty(c!))
 		}
 		if (d == null) {
@@ -2468,7 +2468,7 @@ class Gen {
 	private varType(d: i32, p: Node): i32 {
 		const c = this.staticOwner(p)
 		const t = this.u.l.lift.types.get(d)!
-		return this.ty(if (c?.generic == null) t else t.in(c!.generic!, c!.params))
+		return this.ty(if (c?.generic == null) t else t.in(c!.generic!, c!.params ?? noTypes))
 	}
 
 	/// Pushes the value of link p of an access chain, which branches out of the block at level chain where it is null
@@ -2484,7 +2484,7 @@ class Gen {
 				const o = this.promote(this.receiver(p, chain), p.parts![1])
 				// A builtin's or generic method, bound here; a class's other methods emit binds.
 				const m = this.methodOf(p.parts![1])
-				if (m != null && (o.kind != "class" || this.u.l.lift.types.get(m!)!.params.length > 0)) {
+				if (m != null && (o.kind != "class" || this.u.l.lift.types.get(m!)!.params != null)) {
 					return this.bound(o, m!, p)
 				}
 				// The member's declared type, which expr casts to p's narrowed one ([Narrowing]).
@@ -2547,9 +2547,9 @@ class Gen {
 		this.op(op.Fresh, r)
 		this.op(op.SetLocal, r)
 		this.nested(this.prog.strings[this.prog.decls[m].name], f, 0, p.t.loc.pos, g => {
-			const ps = f.types.map(_ => g.local("", kind.None))
+			const ps = (f.types ?? noTypes).map(_ => g.local("", kind.None))
 			for (const i of 0 ... ps.length - 1) {
-				const t = g.ty(f.types[i])
+				const t = g.ty(f.types![i])
 				g.code.locals[ps[i]].type = if (i < f.n) t else this.prog.type(kind.Optional, t)
 			}
 			g.op(op.Local, g.capture(r))
@@ -2630,7 +2630,7 @@ class Gen {
 			// Of a local function, as v[W](), its closure, whose code takes no type args.
 			this.callee(named, p, chain)
 			this.args(f, args)
-			this.op(op.CallRef, f.types.length)
+			this.op(op.CallRef, f.types?.length ?? 0)
 			return r
 		}
 		if (named.kind == "member" && p.t.kind != "?.") {
@@ -2654,7 +2654,7 @@ class Gen {
 		}
 		this.callee(callee, p, chain)
 		this.args(f, args)
-		this.op(op.CallRef, f.types.length)
+		this.op(op.CallRef, f.types?.length ?? 0)
 		return r
 	}
 
@@ -2668,13 +2668,13 @@ class Gen {
 		}
 		this.args(f, args)
 		if (m == null) {
-			this.op(op.CallMethod, this.prog.intern(name), f.types.length)
+			this.op(op.CallMethod, this.prog.intern(name), f.types?.length ?? 0)
 			this.op(op.Cast, r) // of the type it has, which an operator on it goes by; emit's callMethod gives any
 		} else if (this.prog.decls[m!].kind == decl.Function) {
 			this.op(op.Call, this.ref(m!), this.exact([...this.u.args(methodsOf(o)!), ...this.inferred(m!, callee)]))
 			this.spellArgs(callee)
 		} else {
-			this.op(op.CallRef, f.types.length)
+			this.op(op.CallRef, f.types?.length ?? 0)
 		}
 	}
 
@@ -2698,9 +2698,9 @@ class Gen {
 	/// Pushes args as the params of function f take them: converted, a left-out one Missing, and those of a rest param
 	/// in an array.
 	private args(f: Type, args: Node[]) {
-		const n = f.types.length
+		const n = f.types?.length ?? 0
 		for (const i of 0 ... n - 1) {
-			const t = f.types[i]
+			const t = f.types![i]
 			if (f.rest && i == n - 1) {
 				const rest = if (i < args.length) args.slice(i, args.length) else []
 				this.spread(op.Array, t, rest, (q: Node, j: i32) => this.value(q, element(t, 0)!))
@@ -2754,7 +2754,7 @@ class Gen {
 	private outline(t: Type, ps: Node[]) {
 		if (t.kind == "array") {
 			this.int(kind.I32, ps.length)
-			this.callBuiltin("newArray", this.u.list(t.params, false, this))
+			this.callBuiltin("newArray", this.u.list(t.params!, false, this))
 		} else {
 			this.op(op.New, this.ty(t))
 		}
@@ -2773,7 +2773,7 @@ class Gen {
 				this.op(op.Local, l)
 				if (array) {
 					this.int(kind.I32, i)
-					this.value(ps[i], t.params[0])
+					this.value(ps[i], t.params![0])
 					this.op(op.SetSubscript)
 				} else {
 					this.prop(ps[i])
@@ -2818,7 +2818,7 @@ class Gen {
 	/// A call of method name of the string or array o, with it and the args on the stack.
 	private method(o: Type, name: string) {
 		const c = methodsOf(o)!
-		this.op(op.Call, this.ref(this.u.l.member(c, name)!), this.u.list(c.params, false, this))
+		this.op(op.Call, this.ref(this.u.l.member(c, name)!), this.u.list(c.params ?? noTypes, false, this))
 	}
 
 	/// A call of builtin/'s function name with type args ts.
@@ -2845,7 +2845,7 @@ class Gen {
 		const ts = (if (p.kind == "index") p.parts![0] else p).targs ?? []
 		const args: Type[] = []
 		for (const i of 0 ... ts.length - 1) {
-			args.push(if (g.mentions([g.params[i]]) && !valued(g, g.params[i])) Empty else ts[i])
+			args.push(if (g.mentions([g.params![i]]) && !valued(g, g.params![i])) Empty else ts[i])
 		}
 		return args
 	}
@@ -2868,12 +2868,12 @@ class Gen {
 				} else {
 					this.int(kind.I32, 0)
 				}
-				this.callBuiltin("newArray", this.u.list(t.params, false, this))
+				this.callBuiltin("newArray", this.u.list(t.params!, false, this))
 			case "tuple":
-				for (const e of t.types) {
+				for (const e of t.types ?? noTypes) {
 					this.zero(e)
 				}
-				this.op(op.Array, this.ty(t), t.types.length, 0)
+				this.op(op.Array, this.ty(t), t.types?.length ?? 0, 0)
 			default:
 				if (t.kind == "class") {
 					this.ref(this.u.l.nominal(t)) // so that a variable initialized by it comes after what its new runs
@@ -2958,7 +2958,7 @@ class Gen {
 			case "await":
 				if (x.t.kind == "...") {
 					const fs = x.parts![0]
-					const f = Type.async(t.types[1])
+					const f = Type.async(t.types![1])
 					if (fs.kind != "array" || fs.parts!.some(q => q.kind == "unary" && q.t.kind == "...")) {
 						this.expr(fs)
 					} else if (fs.parts!.some(q => q.type != f)) {
@@ -2967,7 +2967,7 @@ class Gen {
 					} else {
 						this.spread(op.Array, Type.array(f), fs.parts!, (q: Node, i: i32) => this.value(q, f))
 					}
-					this.callBuiltin("race", this.u.list([t.types[1]], false, this))
+					this.callBuiltin("race", this.u.list([t.types![1]], false, this))
 					return id
 				}
 				this.expr(x)
@@ -2996,7 +2996,7 @@ class Gen {
 		const i = this.temp(kind.I32)
 		this.op(op.SetLocal, i)
 		this.op(op.Local, i)
-		const v = this.ty(t.types[1])
+		const v = this.ty(t.types![1])
 		const wait = (k: i32) => {
 			const r = fs[k].type!.base!
 			this.op(op.Local, ls[k])
@@ -3240,11 +3240,11 @@ function eached(t: Type): bool {
 	return t.kind == "array" || t.kind == "param" && t.each(m => m.kind == "array" || m.kind == "fixed")
 }
 
-function holdsTypes(t: Type): bool { return isTypeValue(t) || t.kind == "array" && holdsTypes(t.params[0]) }
+function holdsTypes(t: Type): bool { return isTypeValue(t) || t.kind == "array" && holdsTypes(t.params![0]) }
 
 /// Whether t holds p but among the errors of a function type, which its code does not tell apart.
 function valued(t: Type, p: Type): bool {
-	const ps = if (t.kind == "function") [...t.types, t.base ?? Null] else t.parts()
+	const ps = if (t.kind == "function") [...t.types ?? noTypes, t.base ?? Null] else t.parts()
 	return t == p || ps.some(u => valued(u, p))
 }
 

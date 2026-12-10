@@ -26,7 +26,7 @@ import { Keyword, Loc, SyntaxError, Tok, isIdentChar } from "./lex"
 import { Lift, compilerId, stdBundle } from "./lift"
 import { Parser } from "./parse"
 import { builtin, root } from "./root"
-import { Null, Type, basics } from "./type"
+import { Null, Type, basics, noTypes } from "./type"
 import { getcwd } from "unistd.h"
 
 /// The kinds of names semantic tokens tell, by index, and a keyword, which completion offers.
@@ -920,13 +920,13 @@ function shown(src: string, v: Node, at: Tok, t: Type | null): string {
 	}
 	const tps = child(v, "typeParams")
 	const out: string[] = []
-	for (const i of 0 ... min(ps!.length, t.types.length) - 1) {
+	for (const i of 0 ... min(ps!.length, t.types?.length ?? 0) - 1) {
 		const d = after(ps![i], "=")
-		out.push(`${sourceOf(src, ps![i].parts![0])}: ${show(t.types[i])}${if (d == null) "" else " = " + sourceOf(src, d!)}`)
+		out.push(`${sourceOf(src, ps![i].parts![0])}: ${show(t.types![i])}${if (d == null) "" else " = " + sourceOf(src, d!)}`)
 	}
-	return name + (if (t.params.length > 0 && tps != null) sourceOf(src, tps!) else "") + `(${out.join(", ")})`
+	return name + (if (t.params != null && tps != null) sourceOf(src, tps!) else "") + `(${out.join(", ")})`
 		+ (if (t.base == null || t.base == Null) "" else `: ${show(t.base!)}`)
-		+ (if (t.errors.length == 0) "" else ` throws ${t.errors.map(show).join(" | ")}`)
+		+ (if (t.errors == null) "" else ` throws ${t.errors!.map(show).join(" | ")}`)
 }
 
 /// The construct in n that declares the name at, the outermost: a declaration, param, catch or for whose pattern has

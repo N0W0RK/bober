@@ -46,7 +46,7 @@ export class Type {
 	/// itself ([Reflection]).
 	text = ""
 	/// The order made, which orders a union's members.
-	id = fresh()
+	id: i32
 	/// The type this is built on: a literal's base, a string's or array's class in builtin/, a fixed array's or async's
 	/// element, a function's result, null while unknown, a param's constraint, null if none, or the type a type set
 	/// extends.
@@ -54,12 +54,12 @@ export class Type {
 	/// The generic an instance is of.
 	generic: Type | null = null
 	/// A tuple's elements, a union's members by id, or a function's params' types.
-	types: Type[] = []
+	types: Type[] | null = null
 	/// A generic's type params, an instance's type args, the param a derived one is of ([Reflection]), the type a
 	/// literal of one is, or the param a fixed array's length is the value of ([Generics]).
-	params: Type[] = []
+	params: Type[] | null = null
 	/// An object's, class's or interface's members, its statics among them.
-	fields: Field[] = []
+	fields: Field[] | null = null
 	/// An int's or float's width in bits, 0 for an untyped constant's; a string's code unit's; a fixed array's length;
 	/// or how many of a function's params are required.
 	n: i32 = 0
@@ -72,13 +72,18 @@ export class Type {
 	/// Of a distinct type ([Type aliases]), its base's copy: the class standing for its alias, of its args.
 	alias: Type | null = null
 	/// A function's errors, those its type lists, in a union's order ([Function types]).
-	errors: Type[] = []
+	errors: Type[] | null = null
 	/// This without the errors its function types list, once asked for (bare).
 	bare: Type | null = null
 
-	constructor(kind: Kind) { this.kind = kind }
+	/// A type and its id, a structural one's -1 until it is interned (intern).
+	constructor(kind: Kind, id = fresh()) {
+		this.kind = kind
+		this.id = id
+	}
+
 	/// A union's members, or this alone.
-	alternatives(): Type[] { return if (this.kind == "union") this.types else [this] }
+	alternatives(): Type[] { return if (this.kind == "union") this.types ?? noTypes else [this] }
 
 	/// The type its values are of: a param's constraint's, null if it has none; what a type set ([Generics]) extends;
 	/// else itself.
@@ -91,7 +96,10 @@ export class Type {
 	}
 
 	/// Whether f holds for each alternative of its underlying type.
-	each(f: (m: Type) => bool): bool { return this.underlying()?.alternatives().every(f) ?? false }
+	each(f: (m: Type) => bool): bool {
+		const u = this.underlying()
+		return if (u == null) false else if (u.kind == "union") (u.types ?? noTypes).every(f) else f(u)
+	}
 
 	isNumber(): bool {
 		return this.each(m => m.kind == "int" || m.kind == "float" || m.kind == "literal" && m.base!.kind == "int")
@@ -112,7 +120,7 @@ export class Type {
 			case "null", "bool", "int", "float", "string", "array": true
 			case "union": this.hasNull()
 			case "fixed": this.base!.isElemZero()
-			case "tuple": this.types.every(m => m.hasZero())
+			case "tuple": (this.types ?? noTypes).every(m => m.hasZero())
 			case "class": this.member("constructor")?.n == 0
 			case "param": this.each(m => m.hasZero())
 			default: false
@@ -122,7 +130,7 @@ export class Type {
 	/// Whether a `T[n]` of it has a zero value: it has one and is no class, which a `T[n]` holds in place, nor may be one, if a param.
 	isElemZero(): bool { return if (this.kind == "param") this.each(m => m.isElemZero()) else this.kind != "class" && this.hasZero() }
 
-	hasNull(): bool { return this == Null || this.kind == "union" && among(Null, this.types) }
+	hasNull(): bool { return this == Null || this.kind == "union" && among(Null, this.types ?? noTypes) }
 	nullable(): Type { return Type.union([this, Null]) }
 	nonNull(): Type { return if (this.hasNull()) Type.union(this.alternatives().filter(m => m != Null)) else this }
 
@@ -153,7 +161,7 @@ export class Type {
 			case "param": return this.underlying()?.member(name, static)
 			case "union":
 				const ts: Type[] = []
-				for (const m of this.types) {
+				for (const m of this.types ?? noTypes) {
 					const u = m.member(name, static)
 					if (u == null) {
 						return null
@@ -185,26 +193,27 @@ export class Type {
 	called(): Type | null {
 		const fs = this.types
 		if (this.kind != "union"
-			|| fs.length == 0
-			|| !fs.every(f => f.kind == "function" && f.params.length == 0 && !f.rest && f.base != null)) {
+			|| fs == null
+			|| !fs.every(f => f.kind == "function" && f.params == null && !f.rest && f.base != null)) {
 			return null
 		}
-		let n = fs[0].types.length
+		let n = fs[0].types?.length ?? 0
 		let required = 0
 		for (const f of fs) {
-			n = min(n, f.types.length)
+			n = min(n, f.types?.length ?? 0)
 			required = max(required, f.n)
 		}
 		const ps: Type[] = []
 		for (const i of 0 ... n - 1) {
-			const p = fs.map(f => f.types[i]).find(p => fs.every(f => p.fits(f.types[i])))
+			const p = fs.map(f => f.types![i]).find(p => fs.every(f => p.fits(f.types![i])))
 			if (p == null) {
 				return null
 			}
 			ps.push(p!)
 		}
 		const r = Type.union(fs.map(f => f.base!))
-		return if (required > n) null else Type.function(ps, r, required, false, [], fs.map(f => Type.union(f.errors)))
+		return if (required > n) null else Type.function(ps, r, required, false, noTypes,
+			fs.map(f => Type.union(f.errors ?? noTypes)))
 	}
 
 	/// Whether it has members, all static: a class never instantiated, or an interface no value fits.
@@ -240,13 +249,13 @@ export class Type {
 			return true
 		}
 		if (s.kind == "union") {
-			return s.types.every(m => m.fits(t))
+			return (s.types ?? noTypes).every(m => m.fits(t))
 		}
 		if (setOf(t) != null && s.kind != "param") {
 			return fitsRecursive(s, t)
 		}
 		if (t.kind == "union") {
-			if (t.types.some(m => s.fits(m))) {
+			if ((t.types ?? noTypes).some(m => s.fits(m))) {
 				return true
 			}
 			return s.kind == "param" && s.each(m => m.fits(t))
@@ -264,30 +273,34 @@ export class Type {
 			case "int": return t.kind == "int" && (s.n == 0 || t.n > s.n && (t.signed || !s.signed))
 			case "float": return t.kind == "float" && (s.n == 0 || t.n > s.n)
 			case "async": return t.kind == "async" && s.base!.fits(t.base!)
-			case "array": return t.kind == "array" && s.params[0].fits(t.params[0]) && (s.isLoose() || s != plain(s))
+			case "array": return t.kind == "array" && s.params![0].fits(t.params![0]) && (s.isLoose() || s != plain(s))
 			case "fixed": return t.kind == "fixed" && s.n == t.n && s.isLoose() && s.base!.fits(t.base!)
 			case "tuple":
-				if (t.kind != "tuple" || s.rest != t.rest || s.types.length != t.types.length) {
+				const ss = s.types ?? noTypes
+				const ts = t.types ?? noTypes
+				if (t.kind != "tuple" || s.rest != t.rest || ss.length != ts.length) {
 					return false
 				}
-				for (const i of 0 ... s.types.length - 1) {
-					if (!s.types[i].same(t.types[i]) && !(s.types[i].isLoose() && s.types[i].fits(t.types[i]))) {
+				for (const i of 0 ... ss.length - 1) {
+					if (!ss[i].same(ts[i]) && !(ss[i].isLoose() && ss[i].fits(ts[i]))) {
 						return false
 					}
 				}
 				return true
 			case "function":
 				const r = s.base
+				const ss = s.types ?? noTypes
+				const ts = t.types ?? noTypes
 				if (t.kind != "function"
-					|| s.types.length < t.types.length
+					|| ss.length < ts.length
 					|| s.n > t.n
 					|| s.rest != t.rest
 					|| r != null && t.base != null && !r.fits(t.base!)
-					|| strict && !s.errors.every(e => t.errors.some(x => e.fits(x)))) {
+					|| strict && !(s.errors ?? noTypes).every(e => (t.errors ?? noTypes).some(x => e.fits(x)))) {
 					return false
 				}
-				for (const i of 0 ... t.types.length - 1) {
-					if (!t.types[i].fits(s.types[i])) {
+				for (const i of 0 ... ts.length - 1) {
+					if (!ts[i].fits(ss[i])) {
 						return false
 					}
 				}
@@ -315,7 +328,8 @@ export class Type {
 	join(b: Type): Type | null {
 		const t = if (this.fitsStrictly(b)) b else if (b.fits(this)) this else if (this.fits(b)) b else null
 		if (t != null && this.kind == "function" && b.kind == "function") {
-			return Type.function(t.types, t.base, t.n, t.rest, t.params, [...this.errors, ...b.errors])
+			return Type.function(t.types ?? noTypes, t.base, t.n, t.rest, t.params ?? noTypes,
+				[...this.errors ?? noTypes, ...b.errors ?? noTypes])
 		} else if (t != null) {
 			return t
 		}
@@ -335,7 +349,7 @@ export class Type {
 		switch (this.kind) {
 			case "int": return if (this.n == 0) I32 else this
 			case "float": return if (this.n == 0) F64 else this
-			case "literal": return if (literals && this.params.length == 0) this.base! else this
+			case "literal": return if (literals && this.params == null) this.base! else this
 			case "array", "object", "union": return this.map(p => p.widen(false))
 		}
 		return this
@@ -348,17 +362,18 @@ export class Type {
 			return [...erased(this).parts(), this.alias!]
 		}
 		switch (this.kind) {
-			case "literal": return [this.base!, ...this.params]
-			case "fixed": return [this.base!, ...this.params]
+			case "literal", "fixed": return [this.base!, ...this.params ?? noTypes]
 			case "async": return [this.base!]
-			case "tuple", "union": return this.types
+			case "tuple", "union": return this.types ?? noTypes
 			case "function":
+				const ts = this.types ?? noTypes
+				const es = this.errors ?? noTypes
 				const r = this.base
-				return if (r == null) [...this.types, ...this.errors] else [...this.types, r, ...this.errors]
-			case "class", "interface", "array": return this.params
-			case "object": return this.fields.map(f => f.type)
+				return if (r == null) [...ts, ...es] else [...ts, r, ...es]
+			case "class", "interface", "array": return this.params ?? noTypes
+			case "object": return (this.fields ?? noFields).map(f => f.type)
 		}
-		return []
+		return noTypes
 	}
 
 	/// This with each of its parts as f makes it; a class or interface itself.
@@ -367,19 +382,19 @@ export class Type {
 			return Type.distinct(erased(this).map(f), f(this.alias!))
 		}
 		switch (this.kind) {
-			case "array": return Type.array(f(this.params[0]))
-			case "fixed": return if (this.params.length == 0) Type.fixed(f(this.base!), this.n)
-				else Type.sized(f(this.base!), f(this.params[0]))
+			case "array": return Type.array(f(this.params![0]))
+			case "fixed": return if (this.params == null) Type.fixed(f(this.base!), this.n)
+				else Type.sized(f(this.base!), f(this.params![0]))
 			case "async": return Type.async(f(this.base!))
-			case "literal": return if (this.params.length == 0) this
-				else Type.literal("", this.base!, [f(this.params[0])])
-			case "tuple": return Type.tuple(this.types.map(f), this.rest)
-			case "union": return Type.union(this.types.map(f))
-			case "object": return Type.object(this.fields.map(x => ({ ...x, type: f(x.type) })))
+			case "literal": return if (this.params == null) this
+				else Type.literal("", this.base!, [f(this.params![0])])
+			case "tuple": return Type.tuple((this.types ?? noTypes).map(f), this.rest)
+			case "union": return Type.union((this.types ?? noTypes).map(f))
+			case "object": return Type.object((this.fields ?? noFields).map(x => ({ ...x, type: f(x.type) })))
 			case "function":
 				const r = this.base
-				return Type.function(this.types.map(f), if (r == null) null else f(r), this.n, this.rest,
-					this.params.map(f), this.errors.map(f))
+				return Type.function((this.types ?? noTypes).map(f), if (r == null) null else f(r), this.n, this.rest,
+					(this.params ?? noTypes).map(f), (this.errors ?? noTypes).map(f))
 		}
 		return this
 	}
@@ -447,32 +462,36 @@ export class Type {
 	instantiate(args: Type[]): Type {
 		if (this.kind == "function") {
 			// rebuilt even for its own params, so the instance has none left to infer
-			return Type.function(this.types.map(p => p.in(this, args)), this.base?.in(this, args), this.n, this.rest,
-				[], this.errors.map(e => e.in(this, args)))
+			return Type.function((this.types ?? noTypes).map(p => p.in(this, args)), this.base?.in(this, args), this.n,
+				this.rest, noTypes, (this.errors ?? noTypes).map(e => e.in(this, args)))
 		}
-		if (args.equals(this.params)) {
+		if (equal(nonEmpty(args), this.params)) {
 			return this
 		}
 		// Made once, its members taken from its generic's when first asked (members), as they may refer to it.
-		return intern({ ...new Type(this.kind), generic: this, params: args })
+		const t = new Type(this.kind, -1)
+		t.generic = this
+		t.params = nonEmpty(args)
+		return intern(t)
 	}
 
 	/// This as it is in generic g's instance for args: with g's params as args, those past args left.
 	in(g: Type, args: Type[]): Type {
 		switch (this.kind) {
 			case "param":
-				const i = g.params.indexOf(this)
+				const gs = g.params ?? noTypes
+				const i = gs.indexOf(this)
 				// A param of g's method, its constraint or default naming g's params, is one standing for it with those
 				// filled in: one level deep, as they may name it.
 				if (i < 0 && !deriving
-					&& (this.base?.mentions(g.params) == true || this.fallback?.mentions(g.params) == true)) {
+					&& (this.base?.mentions(gs) == true || this.fallback?.mentions(gs) == true)) {
 					deriving = true
 					const d = Type.derived(this, "", this.base?.in(g, args), this.fallback?.in(g, args))
 					deriving = false
 					return d
 				}
 				return if (i < 0 || i >= args.length) this else args[i]
-			case "class", "interface": return (this.generic ?? this).instantiate(this.params.map(p => p.in(g, args)))
+			case "class", "interface": return (this.generic ?? this).instantiate((this.params ?? noTypes).map(p => p.in(g, args)))
 		}
 		return this.map(p => p.in(g, args))
 	}
@@ -500,8 +519,8 @@ export class Type {
 				// Of a type set's param, a function also infers by the one function member it may be called as, by its
 				// count of params.
 				const set = if (v.kind == "function" && this.base != null) setOf(this.base!) else null
-				const ms = set?.alternatives().filter(m => m.kind == "function" && v.n <= m.types.length
-					&& m.types.length <= v.types.length) ?? []
+				const ms = set?.alternatives().filter(m => m.kind == "function" && v.n <= (m.types?.length ?? 0)
+					&& (m.types?.length ?? 0) <= (v.types?.length ?? 0)) ?? noTypes
 				if (ms.length == 1) {
 					ms[0].unify(v, params, found)
 				}
@@ -522,29 +541,31 @@ export class Type {
 				unifying.pop()
 			}
 			case "union":
-				const bare = this.types.filter(m => m.kind == "param")
-				const open = if (bare.length > 0) bare else this.types.filter(m => m.mentions(params))
-				const closed = Type.union(this.types.filter(m => !open.includes(m)))
+				const ms = this.types ?? noTypes
+				const bare = ms.filter(m => m.kind == "param")
+				const open = if (bare.length > 0) bare else ms.filter(m => m.mentions(params))
+				const closed = Type.union(ms.filter(m => !open.includes(m)))
 				const rest = v.alternatives().filter(m => !m.fits(closed))
 				if (open.length == 1 && rest.length > 0) {
 					open[0].unify(Type.union(rest), params, found)
 				}
 			case "function": if (v.kind == "function") {
-				unifyAll(this.types, v.types, params, found)
+				unifyAll(this.types ?? noTypes, v.types ?? noTypes, params, found)
 				if (v.base != null) {
 					this.base!.unify(v.base, params, found)
 				}
 				// the one param among its errors as those of v it does not list otherwise
-				const open = this.errors.filter(e => params.includes(e))
+				const es = this.errors ?? noTypes
+				const open = es.filter(e => params.includes(e))
 				if (open.length == 1) {
 					const i = params.indexOf(open[0])
-					const rest = v.errors.filter(e => !this.errors.some(x => x != open[0] && e.fits(x)))
+					const rest = (v.errors ?? noTypes).filter(e => !es.some(x => x != open[0] && e.fits(x)))
 					found[i] = Type.union([found[i] ?? Empty, ...rest])
 				}
 			}
 			case "fixed": if (v.kind == "fixed") {
 				// T[N]'s N as v's length
-				unifyAll(this.parts(), [v.base!, v.params.at(0) ?? Type.literal(`${v.n}`, I32)], params, found)
+				unifyAll(this.parts(), [v.base!, v.params?.at(0) ?? Type.literal(`${v.n}`, I32)], params, found)
 			}
 			default: if (v.kind == this.kind && (v.generic == this.generic || v.generic == this || v == this.generic)) {
 				unifyAll(this.parts(), v.parts(), params, found)
@@ -558,7 +579,7 @@ export class Type {
 		if (this.alias != null) {
 			return show(this.alias)
 		}
-		const ts = this.types.map(show)
+		const ts = (this.types ?? noTypes).map(show)
 		if (this.rest) {
 			ts[ts.length - 1] = "..." + ts[ts.length - 1]
 		}
@@ -568,29 +589,29 @@ export class Type {
 			case "int": return if (this.n == 0) "untyped int" else `${if (this.signed) "i" else "u"}${this.n}`
 			case "float": return if (this.n == 0) "untyped float" else `f${this.n}`
 			case "string": return if (this.n == 8) "string" else `string${this.n}`
-			case "literal": return if (this.params.length == 0) this.text else show(this.base)
+			case "literal": return if (this.params == null) this.text else show(this.base)
 			case "class", "interface", "param":
 				const g = this.generic
-				return name(this) ?? (if (g == null) this.kind else `${show(g)}[${this.params.map(show).join(", ")}]`)
-			case "array": return elem(this.params[0]) + "[]"
+				return name(this) ?? (if (g == null) this.kind else `${show(g)}[${(this.params ?? noTypes).map(show).join(", ")}]`)
+			case "array": return elem(this.params![0]) + "[]"
 			case "fixed":
-				const n = if (this.params.length > 0) show(this.params[0]) else if (this.n < 0) "_" else `${this.n}`
+				const n = if (this.params != null) show(this.params![0]) else if (this.n < 0) "_" else `${this.n}`
 				return `${elem(this.base!)}[${n}]`
 			case "async": return "async " + elem(this.base!)
 			case "tuple": return `[${ts.join(", ")}]`
 			case "union": return if (ts.length == 0) "never" else ts.join(" | ")
 			case "function":
-				const es = if (this.errors.length == 0) "" else ` throws ${this.errors.map(show).join(" | ")}`
+				const es = if (this.errors == null) "" else ` throws ${this.errors!.map(show).join(" | ")}`
 				return `(${ts.join(", ")}) => ${show(this.base)}${es}`
 			case "object":
-				const fs = this.fields.map(f => `${if (f.readonly) "readonly " else ""}${f.name}: ${show(f.type)}`)
+				const fs = (this.fields ?? noFields).map(f => `${if (f.readonly) "readonly " else ""}${f.name}: ${show(f.type)}`)
 				return if (fs.length == 0) "{}" else `{ ${fs.join(", ")} }`
 		}
 		return this.kind
 	}
 
 	/// The type set that extends t.
-	static interface(t: Type): Type { return intern({ ...new Type("interface"), base: t }) }
+	static interface(t: Type): Type { return intern(on("interface", t)) }
 
 	/// ## Literal types
 	///
@@ -628,17 +649,24 @@ export class Type {
 	/// ```
 	///
 	/// A type used as a value is a literal too, of builtin/type.bob's Type, holding the type in params ([Reflection]).
-	static literal(text: string, base: Type, params: Type[] = []): Type {
-		return intern({ ...new Type("literal"), text: text, base: base, params: params })
+	static literal(text: string, base: Type, params: Type[] = noTypes): Type {
+		const t = on("literal", base)
+		t.text = text
+		t.params = nonEmpty(params)
+		return intern(t)
 	}
 
 	/// Base t as a distinct type ([Type aliases]) of alias a, made once.
-	static distinct(t: Type, a: Type): Type { return intern({ ...t, id: fresh(), alias: a, bare: null }) }
+	static distinct(t: Type, a: Type): Type { return intern({ ...t, id: -1, alias: a, bare: null }) }
 
 	/// A param standing for member of param p, or for p itself where member is "", constrained by c, of default d
 	/// ([Reflection], [Generics]): made once.
 	static derived(p: Type, member: string, c: Type | null, d: Type | null = null): Type {
-		return intern({ ...new Type("param"), text: member, params: [p], base: c, fallback: d })
+		const t = on("param", c)
+		t.text = member
+		t.params = [p]
+		t.fallback = d
+		return intern(t)
 	}
 
 	/// An array of t.
@@ -689,16 +717,30 @@ export class Type {
 	/// count("abc", 98)  count([1, 2], 1)  count(buf, 0)
 	/// ```
 	static array(t: Type): Type { return Array.instantiate([t]) }
-	static async(t: Type): Type { return intern({ ...new Type("async"), base: t }) }
-	static fixed(t: Type, len: i32): Type { return intern({ ...new Type("fixed"), base: t, n: len }) }
+	static async(t: Type): Type { return intern(on("async", t)) }
+	static fixed(t: Type, len: i32): Type {
+		const f = on("fixed", t)
+		f.n = len
+		return intern(f)
+	}
 
 	/// A fixed array of t of type param n's value, of its literal's once it has one.
 	static sized(t: Type, n: Type): Type {
-		return if (n.kind == "literal") Type.fixed(t, small(n.text)!)
-			else intern({ ...new Type("fixed"), base: t, params: [n] })
+		if (n.kind == "literal") {
+			return Type.fixed(t, small(n.text)!)
+		}
+		const f = on("fixed", t)
+		f.params = [n]
+		return intern(f)
 	}
 
-	static tuple(ts: Type[], rest: bool): Type { return intern({ ...new Type("tuple"), types: ts, rest: rest }) }
+	static tuple(ts: Type[], rest: bool): Type {
+		const t = on("tuple", null)
+		t.types = nonEmpty(ts)
+		t.rest = rest
+		return intern(t)
+	}
+
 	/// An object type of fields.
 	///
 	/// ## Objects and interfaces
@@ -740,7 +782,11 @@ export class Type {
 	/// which copies it with the fields the literal names replaced: `{ ...p, x: 2 }`. Such a literal shall name only fields
 	/// of the class and spread no other class. Only a value of the class fits it. A class value is an 8-byte reference to
 	/// its fields in declaration order ([Classes and interfaces]).
-	static object(fields: Field[]): Type { return intern({ ...new Type("object"), fields: fields.map(internField) }) }
+	static object(fields: Field[]): Type {
+		const t = on("object", null)
+		t.fields = nonEmpty(fields)?.map(internField)
+		return intern(t)
+	}
 
 	/// A function of params, all required unless fewer are, with a rest if rest, and a generic's type params.
 	///
@@ -767,17 +813,15 @@ export class Type {
 	/// const f: (s: string) => i32 throws ParseError | IoError = parse
 	/// const g: (s: string) => i32 = parse    // warning: expected (string) => i32, got …, whose errors differ
 	/// ```
-	static function(types: Type[], result: Type | null, required: i32 = types.length, rest = false, params: Type[] = [],
-		errors: Type[] = []): Type {
-		return intern({
-			...new Type("function"),
-			types: types,
-			base: result,
-			n: required,
-			rest: rest,
-			params: params,
-			errors: Type.union(errors).alternatives()
-		})
+	static function(types: Type[], result: Type | null, required: i32 = types.length, rest = false,
+		params: Type[] = noTypes, errors: Type[] = noTypes): Type {
+		const t = on("function", result)
+		t.types = nonEmpty(types)
+		t.n = required
+		t.rest = rest
+		t.params = nonEmpty(params)
+		t.errors = nonEmpty(Type.union(errors).alternatives())
+		return intern(t)
 	}
 
 	/// The union of ts, flattened and without duplicates, its members in order.
@@ -812,20 +856,54 @@ export class Type {
 	/// n ?? 0                         // ok
 	/// ```
 	static union(ts: Type[]): Type {
-		let ms: Type[] = []
-		for (const t of ts) {
-			const mid = ms.length
-			if (t.kind == "union") {
-				ms.append(t.types)
-			} else {
-				ms.push(t)
-			}
-			merge(ms, mid, (a, b) => a.id < b.id)
+		if (ts.length < 2) {
+			return ts.at(0) ?? Empty
 		}
-		ms = unique(ms)
-		return if (ms.length == 1) ms[0] else if (ms.length == 0) Empty else intern({ ...new Type("union"), types: ms })
+		let ms: Type[] = []
+		if (ts.length == 2 && ts[0].kind != "union" && ts[1].kind != "union") {
+			const a = ts[0]
+			const b = ts[1]
+			if (a == b) {
+				return a
+			}
+			ms = if (b.id < a.id) [b, a] else [a, b]
+		} else {
+			for (const t of ts) {
+				const mid = ms.length
+				if (t.kind == "union") {
+					ms.append(t.types ?? noTypes)
+				} else {
+					ms.push(t)
+				}
+				merge(ms, mid, (a, b) => a.id < b.id)
+			}
+			ms = unique(ms)
+			if (ms.length < 2) {
+				return ms.at(0) ?? Empty
+			}
+		}
+		const u = on("union", null)
+		u.types = ms
+		return intern(u)
 	}
 }
+
+/// A structural type of kind on base, before its other parts are set and it is interned.
+function on(kind: Kind, base: Type | null): Type {
+	const t = new Type(kind, -1)
+	t.base = base
+	return t
+}
+
+/// xs, or null for none, as a type holds no empty parts.
+export function nonEmpty[T](xs: T[] | null): T[] | null { return if (xs == null || xs.length == 0) null else xs }
+
+/// Whether parts a and b, null as none, are the same.
+function equal[T](a: T[] | null, b: T[] | null): bool { return a == b || a != null && b != null && a!.equals(b!) }
+
+/// No types and no fields, as a type without them reads them. Frozen, so never written.
+export const noTypes: Type[] = []
+export const noFields: Field[] = []
 
 export class Field {
 	name: string
@@ -911,7 +989,7 @@ export let basics: Type[] = [Bool, I8, I16, I32, I64, U8, U16, U32, U64, F32, F6
 
 /// The param that param t narrows, through those narrowing it, else t ([Reflection]).
 function origin(t: Type): Type {
-	return if (t.kind == "param" && t.params.length > 0 && t.text == "") origin(t.params[0]) else t
+	return if (t.kind == "param" && t.params != null && t.text == "") origin(t.params![0]) else t
 }
 
 /// Whether `instanceof t` tests a value of type l by what it spells: l a string and t string literal types
@@ -923,7 +1001,7 @@ export function spells(l: Type, t: Type): bool {
 /// The union s stands for one of the members of, as each of its `members` does ([Reflection]), else null.
 export function membersOf(s: Type): Type | null {
 	const o = origin(s)
-	return if (o.kind == "param" && o.text == "members") o.params[0] else null
+	return if (o.kind == "param" && o.text == "members") o.params![0] else null
 }
 
 /// Whether s stands for one of the members of union t, as each of `t.members` does ([Reflection]).
@@ -935,7 +1013,7 @@ export function memberOf(s: Type, t: Type): bool {
 /// The T of p, a `T[readonly]` param: a function's type param of its own, constrained by `T[] | string`, which no
 /// constraint written is, as it is a union ([Generics]); else null.
 export function readonlyOf(p: Type): Type | null {
-	return if (p.kind == "param" && p.base?.kind == "union") p.base!.types.find(m => m.kind == "array")?.params[0]
+	return if (p.kind == "param" && p.base?.kind == "union") p.base!.types?.find(m => m.kind == "array")?.params![0]
 		?? null
 		else null
 }
@@ -944,7 +1022,7 @@ export function readonlyOf(p: Type): Type | null {
 /// union of literals' as of its bases, or a `T[readonly]`'s T; else null.
 export function elementOf(t: Type): Type | null {
 	return switch (t.kind) {
-		case "array": t.params[0]
+		case "array": t.params![0]
 		case "fixed": t.base
 		case "string": if (t == String) U8 else null
 		case "literal", "union": if (bases(t) != t) elementOf(bases(t)) else readonlyOf(t)
@@ -986,11 +1064,11 @@ export function calledOf(t: Type, name: string): Type | null {
 export function defaults(t: Type, name: string, f: Type): Type[] | null {
 	const o = ownerOf(t, name)
 	const ts: Type[] = []
-	for (const p of f.params) {
+	for (const p of f.params ?? noTypes) {
 		if (p.fallback == null) {
 			return null
 		}
-		ts.push(p.fallback!.in(o.generic ?? o, o.params).in(f, ts))
+		ts.push(p.fallback!.in(o.generic ?? o, o.params ?? noTypes).in(f, ts))
 	}
 	return ts
 }
@@ -1062,7 +1140,7 @@ let fill = (t: Type) => {}
 export function fillWith(f: (t: Type) => void) { fill = f }
 /// The members of t, its class or interface filled in first if it is not yet, and an instance's taken from its
 /// generic's where those have grown or been typed since they were last taken.
-export function members(t: Type): Field[] { return filled(t).fields }
+export function members(t: Type): Field[] { return filled(t).fields ?? noFields }
 /// The type set ([Generics]) interface t holds, null if it holds members, or if t is not an interface.
 export function setOf(t: Type): Type | null { return if (t.kind == "interface") filled(t).base else null }
 
@@ -1075,11 +1153,13 @@ function filled(t: Type): Type {
 	fill(g)
 	strict = was
 	forget(n)
-	if (g != t
-		&& (t.fields.length != g.fields.length || t.base == null && g.base != null || behind(t.fields, g.fields))) {
-		t.fields = g.fields.map(f => ({ ...new Field(f.name, f.type.in(g, t.params), f.embedded, f.static, f.mixin),
+	const fs = t.fields ?? noFields
+	const gs = g.fields ?? noFields
+	if (g != t && (fs.length != gs.length || t.base == null && g.base != null || behind(fs, gs))) {
+		const args = t.params ?? noTypes
+		t.fields = nonEmpty(gs)?.map(f => ({ ...new Field(f.name, f.type.in(g, args), f.embedded, f.static, f.mixin),
 			made: f.made }))
-		t.base = g.base?.in(g, t.params)
+		t.base = g.base?.in(g, args)
 	}
 	return t
 }
@@ -1153,18 +1233,18 @@ function inInterface(s: Type, t: Type): bool {
 		return true
 	}
 	for (const m of ts) {
-		const e = if (m.kind == "array") m.params[0]
-			else if (m.rest && m.types.length == 1 && m.types[0].kind == "array") m.types[0].params[0]
+		const e = if (m.kind == "array") m.params![0]
+			else if (m.rest && m.types?.length == 1 && m.types![0].kind == "array") m.types![0].params![0]
 			else null
 		switch (m.kind) {
 			case "object", "interface": if (s.fits(m)) {
 				return true
 			}
-			case "array": if (s.kind == "array" && s.params[0].fits(e!)
+			case "array": if (s.kind == "array" && s.params![0].fits(e!)
 				|| s.kind == "fixed" && s.base!.fits(zeros(e!))) {
 				return true
 			}
-			case "tuple": if (e != null && s.kind == "tuple" && s.types.every(x => x.fits(e!))) {
+			case "tuple": if (e != null && s.kind == "tuple" && (s.types ?? noTypes).every(x => x.fits(e!))) {
 				return true
 			}
 		}
@@ -1180,7 +1260,7 @@ function zeros(t: Type): Type {
 /// The type distinct type t is stored as, a basic type or an array, else t ([Type aliases]).
 export function erased(t: Type): Type {
 	return if (t.alias == null) t
-		else if (t.kind == "array") Type.array(t.params[0])
+		else if (t.kind == "array") Type.array(t.params![0])
 		else basics.find(b => b.kind == t.kind && b.n == t.n && b.signed == t.signed)!
 }
 
@@ -1189,15 +1269,16 @@ export function erased(t: Type): Type {
 function bare(t: Type): Type {
 	if (t.bare == null) {
 		const u = if (t.kind == "literal") t
-			else if (t.generic != null && t.alias == null) t.generic!.instantiate(t.params.map(bare))
+			else if (t.generic != null && t.alias == null) t.generic!.instantiate((t.params ?? noTypes).map(bare))
 			else t.map(bare)
-		t.bare = if (u.kind == "function") Type.function(u.types, u.base, u.n, u.rest, u.params) else u
+		t.bare = if (u.kind == "function") Type.function(u.types ?? noTypes, u.base, u.n, u.rest, u.params ?? noTypes)
+			else u
 	}
 	return t.bare!
 }
 
 /// t with each type's literal type in it, as a static Type has ([Reflection]), as its base.
-function plain(t: Type): Type { return if (t.kind == "literal" && t.params.length > 0) t.base! else t.map(plain) }
+function plain(t: Type): Type { return if (t.kind == "literal" && t.params != null) t.base! else t.map(plain) }
 
 /// t with literals as their base types.
 export function bases(t: Type): Type {
@@ -1238,6 +1319,7 @@ function intern(t: Type): Type {
 	if (u != null) {
 		return u
 	}
+	t.id = fresh()
 	t.text = t.text.copy() // as it outlives the source
 	made.set(t, t)
 	return t
@@ -1259,18 +1341,18 @@ function internField(f: Field): Field {
 class Structure {
 	static hash(t: Type): u64 {
 		let h = combine(combine(combine(hash(t.text), t.n), t.generic?.id ?? -1), t.alias?.id ?? -1)
-		for (const p of t.params) {
+		for (const p of t.params ?? noTypes) {
 			h = combine(h, p.id)
 		}
 		if (t.generic == null) {
 			h = combine(h, t.base?.id ?? -1)
-			for (const p of t.types) {
+			for (const p of t.types ?? noTypes) {
 				h = combine(h, p.id)
 			}
-			for (const f of t.fields) {
+			for (const f of t.fields ?? noFields) {
 				h = combine(h, f.type.id)
 			}
-			for (const e of t.errors) {
+			for (const e of t.errors ?? noTypes) {
 				h = combine(h, e.id)
 			}
 		}
@@ -1279,7 +1361,7 @@ class Structure {
 
 	static eq(a: Type, b: Type): bool {
 		if (a.generic != null || b.generic != null) {
-			return a.generic == b.generic && a.params.equals(b.params) && a.alias == b.alias
+			return a.generic == b.generic && equal(a.params, b.params) && a.alias == b.alias
 		}
 		return a.kind == b.kind
 			&& a.text == b.text
@@ -1289,9 +1371,9 @@ class Structure {
 			&& a.signed == b.signed
 			&& a.alias == b.alias
 			&& a.rest == b.rest
-			&& a.params.equals(b.params)
-			&& a.types.equals(b.types)
-			&& a.fields.equals(b.fields)
-			&& a.errors.equals(b.errors)
+			&& equal(a.params, b.params)
+			&& equal(a.types, b.types)
+			&& equal(a.fields, b.fields)
+			&& equal(a.errors, b.errors)
 	}
 }

@@ -24,7 +24,7 @@ import { graph } from "./graph"
 import { Dir, Identity, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, String, String16, String32, Type, U8,
 	UntypedFloat, UntypedInt, bases, basics, calledOf, defaults, elementOf, erased, fillWith, itemOf, iterOf, magnitude,
-	members, membersOf, readonlyOf, setOf, small, spells } from "./type"
+	members, membersOf, noFields, noTypes, nonEmpty, readonlyOf, setOf, small, spells } from "./type"
 
 /// The modules of builtin/ every module outside builtin/ and C's loads first: those declaring the classes of a string's
 /// and an array's methods, then those exporting the prelude's names. A module one of them imports sees only the exports
@@ -96,10 +96,10 @@ export function show(t: Type): string { return t.toString(nameOf) }
 /// ([Reflection]).
 function nameOf(t: Type): string | null {
 	const n = names.get(t)
-	if (n != null || t.kind != "param" || t.params.length == 0) {
+	if (n != null || t.kind != "param" || t.params == null) {
 		return n
 	}
-	const o = nameOf(t.params[0]) ?? "param"
+	const o = nameOf(t.params![0]) ?? "param"
 	return if (t.text == "") o else `${o}.${t.text}`
 }
 
@@ -130,13 +130,13 @@ function nominalOf(path: string, name: string, k: TypeKind, ps: () => Type[]): T
 	const key = `${path}:${name}`
 	const made = builtins.get(key)
 	if (made != null) {
-		made.fields = []
+		made.fields = null
 		kept = new HashMap[string, Module]() // as the modules kept use them, imported or not (special)
 		return made
 	}
 	const t = new Type(k)
 	names.set(t, name.copy())
-	t.params = ps()
+	t.params = nonEmpty(ps())
 	if (builtin(path)) {
 		builtins.set(key, t)
 	}
@@ -147,7 +147,7 @@ function nominalOf(path: string, name: string, k: TypeKind, ps: () => Type[]): T
 function distinctOf(name: string, t: Type, ps: Type[]): Type {
 	const a = new Type("class")
 	names.set(a, name.copy())
-	a.params = ps
+	a.params = nonEmpty(ps)
 	return Type.distinct(t, a)
 }
 
@@ -300,7 +300,8 @@ function about(t: Type, name: string, static = false): Member {
 
 /// Gives t the members of st it extends, each declared where st's is if the next stage is told (tellsNames).
 function inherit(t: Type, st: Type) {
-	t.fields.push(...members(st))
+	t.fields ??= []
+	t.fields!.push(...members(st))
 	if (tellsNames) {
 		for (const f of members(st)) {
 			about(t, f.name, f.static).declared = about(st, f.name, f.static).declared
@@ -912,7 +913,7 @@ class Linked {
 		b.c = this.c(d)
 		b.decl = this.decl(d)
 		b.decl!.errors = this.errors(d)
-		b.params = if (x.kind == decl.Alias) this.params(d) else if (isType) t.params else []
+		b.params = if (x.kind == decl.Alias) this.params(d) else if (isType) t.params ?? noTypes else noTypes
 		if (x.kind == decl.Var && readonly) {
 			const v = if (t == UntypedInt) this.value(d) else null
 			b.literal = if (v != null) Type.literal(v!, I32)
@@ -1012,7 +1013,7 @@ class Linked {
 		const t = nominalOf(path, name, if (x.kind == decl.Class) "class" else "interface", () => [])
 		this.lift.types.set(d, t)
 		this.lift.nominals.set(t.id, d)
-		t.params = this.params(d, t.params)
+		t.params = nonEmpty(this.params(d, t.params ?? noTypes))
 		fills.set(t.id, () => this.fill(t, d))
 		special(path, name, t)
 		return t
@@ -1044,12 +1045,13 @@ class Linked {
 			if (t.kind == "class" && (f.static || y.kind == decl.Function) && f.name != "constructor") {
 				a.decl = this.decl(m)
 			}
-			t.fields.push(f)
+			t.fields ??= []
+			t.fields!.push(f)
 		}
 	}
 
 	/// The type params of decl d, made once, from those made if given, as a builtin's are.
-	private params(d: i32, made: Type[] = []): Type[] {
+	private params(d: i32, made: Type[] = noTypes): Type[] {
 		const x = this.p.decls[d]
 		const ids: i32[] = []
 		for (const i of 0 ... x.params.length - 1) {
@@ -2071,14 +2073,14 @@ class Checker {
 				const r = t.base!
 				if (this.locals.level == 0
 					&& this.text(name.t) == "main"
-					&& (t.types.length > 0 || r != Null && r != U8)) {
+					&& (t.types != null || r != Null && r != U8)) {
 					this.report(name.t.loc, "main takes no parameters and returns a u8 or nothing")
 				}
 			case "class":
 				if (this.locals.level > 0) {
 					// else declare made it, as the binding of its name may be another declaration's
 					n.type = this.nominal(n, this.owner!)
-					this.declared(name, n.type, true).params = n.type!.params
+					this.declared(name, n.type, true).params = n.type!.params ?? noTypes
 				}
 				name.type = n.type
 				return this.classBody(n, n.type!)
@@ -2292,7 +2294,7 @@ class Checker {
 				if (q.kind == "unary") {
 					const tuple = t.kind == "tuple" && !t.rest
 					this.bind(q.parts![0],
-						if (tuple) Type.tuple(t.types.slice(i, t.types.length), false) else Type.array(e), mutable)
+						if (tuple) Type.tuple((t.types ?? noTypes).slice(i, t.types?.length ?? 0), false) else Type.array(e), mutable)
 				} else if (q.kind == "binary") {
 					this.bindPart(q.parts![0], e, q.parts![1], mutable)
 				} else {
@@ -2407,7 +2409,7 @@ class Checker {
 		}
 		const t = returning(sig, r, ps, thrown)
 		this.close(paths, mark)
-		if (t.types.includes(Empty)) {
+		if (t.types?.includes(Empty) == true) {
 			throw new Failed()
 		}
 		params.type = t
@@ -2463,7 +2465,7 @@ class Checker {
 		let pt = if (ann != null && ps != null && this.isReadonly(ann)) this.readonly(ann, ps)
 			else if (ann != null) this.annotation(ann)
 			else if (want == null) null
-			else if (rest && want.rest) want.types[want.types.length - 1]
+			else if (rest && want.rest) want.types![want.types!.length - 1]
 			else element(want, i)
 		if (init != null && (pt == null || defaults)) {
 			const [v, c] = this.naming(() => this.expr(init, pt), pt != null)
@@ -2702,7 +2704,7 @@ class Checker {
 	/// ```
 	private fill(t: Type, n: Node) {
 		this.locals.enter()
-		this.typeParams(n, t.params, true)
+		this.typeParams(n, t.params ?? noTypes, true)
 		this.apart(() => this.tagged(n))
 		const set: Type[] = []
 		for (const s of if (t.kind == "interface") supers(n) else []) {
@@ -2754,10 +2756,11 @@ class Checker {
 				a.decl = new Decl(this.src, m, m.t)
 				a.decl.mutable = m.kind != "method" && !has(m, "readonly")
 			}
-			if (t.fields.some(e => e.name == f.name)) {
+			if (t.fields?.some(e => e.name == f.name) == true) {
 				this.report(m.t.loc, `${f.name} is declared twice`)
 			}
-			t.fields.push(f)
+			t.fields ??= []
+			t.fields!.push(f)
 			m.type = f.type
 			if (state == "pending" || isConstField(m)) {
 				fields.push(f)
@@ -2814,13 +2817,13 @@ class Checker {
 		if (n.kind != "function" || t == null) {
 			return
 		}
-		if (t.params.length > 0 || after(n, "throws") != null || t.rest || t.n < t.types.length) {
+		if (t.params != null || after(n, "throws") != null || t.rest || t.n < (t.types?.length ?? 0)) {
 			this.report(at, "a function C calls is neither generic nor throws, and has no default or rest param")
 		}
-		if (n.tags![i].params[0].kind != "literal") {
+		if (n.tags![i].params![0].kind != "literal") {
 			this.report(at, "@C takes the name C calls the function by")
 		}
-		for (const p of [...t.types, ...(if (t.base == Null) [] else [t.base!])].filter(p => !crossesToC(p))) {
+		for (const p of [...t.types ?? noTypes, ...(if (t.base == Null) [] else [t.base!])].filter(p => !crossesToC(p))) {
 			this.report(at, `${show(p)} does not cross to C`)
 		}
 	}
@@ -2982,7 +2985,7 @@ class Checker {
 		const user = this.user
 		const method = this.method
 		this.locals.enter()
-		this.typeParams(n, t.params, false)
+		this.typeParams(n, t.params ?? noTypes, false)
 		if (t.kind == "class") {
 			for (const s of supers(n)) {
 				this.apart(() => {
@@ -3410,7 +3413,7 @@ class Checker {
 			switch (m.kind) {
 				case "array", "fixed": es.push(element(m, 0)!)
 				case "string": es.push(U8)
-				case "tuple": es.push(...m.types)
+				case "tuple": es.push(...m.types ?? noTypes)
 				default: throw this.error(start(p), `cannot iterate ${show(t)}`)
 			}
 		}
@@ -3429,7 +3432,7 @@ class Checker {
 		n.targs = if (ts.length > 0) ts else null
 		n.type = if (n.targs == null) g else g.instantiate(ts)
 		this.runs(m, k, false)
-		this.thrown(start(p), called(if (a.method) a.errors else null, n.type!), n.type!.errors)
+		this.thrown(start(p), called(if (a.method) a.errors else null, n.type!), n.type!.errors ?? noTypes)
 		return n
 	}
 
@@ -3627,7 +3630,7 @@ class Checker {
 				}
 				names.set(d, this.text(pattern.t))
 				b.type = if (isTypeValue(t)) meta(d)
-					else Type.object(t.fields.map(x => new Field(x.name, if (x.name == "type") meta(d) else x.type)))
+					else Type.object((t.fields ?? noFields).map(x => new Field(x.name, if (x.name == "type") meta(d) else x.type)))
 				pattern.type = b.type
 			}
 		}
@@ -3839,7 +3842,7 @@ class Checker {
 	/// ([Numbers and constants]).
 	private heldAs(v: Type, t: Type): Type {
 		if (v.kind == "union") {
-			return Type.union(v.types.map(m => this.heldAs(m, t)))
+			return Type.union((v.types ?? noTypes).map(m => this.heldAs(m, t)))
 		}
 		const ms = t.alternatives()
 		return if (t.kind != "union" || !v.isNumber() || ms.some(m => m == v)) v else ms.find(m => v.fits(m)) ?? v
@@ -3920,8 +3923,8 @@ class Checker {
 	/// t, the type of p, but a generic function's instantiated as one given no type args is, by the defaults of its type
 	/// params; one with a type param of no default is called or instantiated, not otherwise a value.
 	private concrete(p: Node, t: Type): Type {
-		if (t.kind == "function" && t.params.length > 0) {
-			p.type = this.applied(t, t.params, [], p)
+		if (t.kind == "function" && t.params != null) {
+			p.type = this.applied(t, t.params!, [], p)
 			return p.type!
 		}
 		return t
@@ -3942,7 +3945,7 @@ class Checker {
 		if (t.kind == "union") {
 			const ts: Type[] = []
 			let changed = false
-			for (const m of t.types) {
+			for (const m of t.types ?? noTypes) {
 				ts.push(this.refine(m))
 				changed = changed || ts[ts.length - 1] != m
 			}
@@ -4644,7 +4647,7 @@ class Checker {
 		}
 		const yes: Type[] = []
 		const no: Type[] = []
-		for (const m of t.types) {
+		for (const m of t.types ?? noTypes) {
 			const k = m.member(this.text(p.parts![1].t)) ?? String
 			for (const v of vs) {
 				if (v.fits(k)) {
@@ -4855,7 +4858,7 @@ class Checker {
 			default: this.call(o.called() ?? o, a, n.parts!.slice(1, n.parts!.length), n.t, want)
 		}
 		if (n.kind == "call" && n != this.deferred) {
-			this.thrown(n.t.loc, this.errorsOf(a), a.type!.errors)
+			this.thrown(n.t.loc, this.errorsOf(a), a.type!.errors ?? noTypes)
 		}
 		const f = if (a.kind == "index") a.parts![0] else a
 		if (assigned || n.kind == "call" && symbolOf(f) == memSet) {
@@ -4905,7 +4908,7 @@ class Checker {
 			else if (isTok(p, "ident")) this.find(this.text(p.t))
 			else null
 		const s = if (p.kind == "member" && space == null) standsFor(p.parts![0].type!) else null
-		const k = if (s?.kind == "class" && s!.params.length == 0) this.text(p.parts![1].t) else ""
+		const k = if (s?.kind == "class" && s!.params == null) this.text(p.parts![1].t) else ""
 		const a = if (k == "") null else about(declarer(s!, k, true) ?? s!, k, true)
 		if (b != null) {
 			return if (!b.mutable && b.decl?.kind == "var") this.text(name.t) else ""
@@ -4981,7 +4984,7 @@ class Checker {
 	private reflected(t: Type, name: Tok): Type | null {
 		const e = t.underlying()
 		switch (this.key(name)) {
-			case "elem": return if (e?.kind == "array") meta(e!.params[0])
+			case "elem": return if (e?.kind == "array") meta(e!.params![0])
 				else if (e?.kind == "fixed") meta(e!.base!)
 				else null
 			case "value":
@@ -5005,7 +5008,7 @@ class Checker {
 		if (t == null) {
 			throw this.error(name.loc, `${show(s ?? o)} has no member ${k}`)
 		}
-		if (s != null && s.generic == null && s.params.length > 0 && s != this.host && s.member(k, true) != null) {
+		if (s != null && s.generic == null && s.params != null && s != this.host && s.member(k, true) != null) {
 			throw this.error(name.loc, `${show(s)} needs type arguments for its static ${k}`)
 		}
 		const c = s ?? methodsOf(o) ?? o
@@ -5054,9 +5057,9 @@ class Checker {
 				}
 				const targs: Type[] = []
 				for (const a of args) {
-					targs.push(this.typeArg(a, o.params.at(targs.length)))
+					targs.push(this.typeArg(a, o.params?.at(targs.length)))
 				}
-				return this.applied(o, o.params, targs, n.parts![0])
+				return this.applied(o, o.params ?? noTypes, targs, n.parts![0])
 		}
 		if (args.length != 1) {
 			throw this.error(n.t.loc, `expected one subscript, got ${args.length}`)
@@ -5107,7 +5110,7 @@ class Checker {
 			else null
 		const k = f?.text ?? ""
 		const of = if (k == "statics") standsFor(o) else o
-		if (f == null || !reflects(f!) || unnarrowed(f!.params[0]) != unnarrowed(of)) {
+		if (f == null || !reflects(f!) || unnarrowed(f!.params![0]) != unnarrowed(of)) {
 			return null
 		}
 		if (i.type == null) {
@@ -5134,7 +5137,7 @@ class Checker {
 			return Null
 		}
 		const known: (Type | null)[] = []
-		callee.targs = if (f.params.length > 0) this.infer(f, args, at, known, want) else null
+		callee.targs = if (f.params != null) this.infer(f, args, at, known, want) else null
 		const g = if (callee.targs == null) f else f.instantiate(callee.targs!)
 		this.naming(() => this.args(g, args, at, known), true) // which type the result only through inference
 		callee.type = g
@@ -5158,7 +5161,7 @@ class Checker {
 		if (!this.topFunction(callee)) {
 			throw this.error(start(callee), "spawn expects a top-level function")
 		}
-		const ps = callee.type!.types
+		const ps = callee.type!.types ?? noTypes
 		for (const i of 0 ... ps.length - 1) {
 			if (!crosses(ps[i])) {
 				const at = if (i + 1 < x.parts!.length) x.parts![i + 1] else callee
@@ -5228,7 +5231,7 @@ class Checker {
 			const p = element(f, i)
 			const k = if (i < known.length) known[i] else null
 			if (a.kind == "unary" && a.t.kind == "...") {
-				if (!f.rest || i < f.types.length - 1) {
+				if (!f.rest || i < f.types!.length - 1) {
 					throw this.error(a.t.loc, "a spread goes only into a rest param")
 				}
 				spread = true
@@ -5242,9 +5245,9 @@ class Checker {
 				this.fit(k ?? this.expr(a, p), p, a)
 			}
 		}
-		const most = if (f.rest) "" else `${f.types.length}`
-		if (!spread && (args.length < f.n || !f.rest && args.length > f.types.length)) {
-			const range = if (f.n == f.types.length) most else `${f.n} to ${if (most == "") "any" else most}`
+		const most = if (f.rest) "" else `${f.types?.length ?? 0}`
+		if (!spread && (args.length < f.n || !f.rest && args.length > (f.types?.length ?? 0))) {
+			const range = if (f.n == (f.types?.length ?? 0)) most else `${f.n} to ${if (most == "") "any" else most}`
 			throw this.error(at.loc, `expected ${range} arguments, got ${args.length}`)
 		}
 		this.calls()
@@ -5303,7 +5306,7 @@ class Checker {
 				this.args(if (c?.kind == "function") c! else Type.function([], Null), args, n.t, known)
 				this.newed(n.t.loc, t)
 			case "array":
-				const e = t.params[0]
+				const e = t.params![0]
 				if (args.length > 0 && !e.hasZero()) {
 					throw this.error(start(n.parts![0]), `${show(e)} has no zero value`)
 				} else if (args.length > 0) {
@@ -5311,7 +5314,7 @@ class Checker {
 				}
 				this.args(Type.function([I32], Null, 0), args, n.t)
 			case "tuple":
-				const x = t.types.find(m => !m.hasZero())
+				const x = (t.types ?? noTypes).find(m => !m.hasZero())
 				if (x != null) {
 					throw this.error(start(n.parts![0]), `${show(x)} has no zero value`)
 				}
@@ -5357,10 +5360,10 @@ class Checker {
 
 	private array(n: Node, want: Type | null): Type {
 		const w = aim(want, ["array", "fixed", "tuple"])
-		const len = if (w?.kind == "fixed") w!.params.at(0) else null // T[N]'s N
+		const len = if (w?.kind == "fixed") w!.params?.at(0) else null // T[N]'s N
 		const spreads = n.parts!.some(e => e.kind == "unary" && e.t.kind == "...")
 		const inferred = len != null && len!.mentions(this.inferring) && !spreads // of the literal's length
-		const n0 = if (w?.kind == "tuple" && !w!.rest) w!.types.length
+		const n0 = if (w?.kind == "tuple" && !w!.rest) w!.types?.length ?? 0
 			else if (w?.kind == "fixed" && len == null) w!.n
 			else -1
 		if (n0 >= 0 && n.parts!.length != n0 || len != null && !inferred) {
@@ -5524,7 +5527,7 @@ class Checker {
 	private arrow(n: Node, want: Type | null): Type {
 		// Of several function types, the arrow is typed by the one taking as many params as it declares.
 		const k = n.parts![0].parts!.length
-		const fs = want?.alternatives().filter(m => m.kind == "function" && m.types.length == k) ?? []
+		const fs = want?.alternatives().filter(m => m.kind == "function" && (m.types?.length ?? 0) == k) ?? []
 		const w = aim(want, ["function"]) ?? (if (fs.length == 1) fs[0] else null)
 		const [paths, mark] = this.open()
 		const sig = this.params(n.parts![0], w)
@@ -5565,14 +5568,14 @@ class Checker {
 			}
 		}
 		this.close(paths, mark)
-		if (t.types.includes(Empty)) {
+		if (t.types?.includes(Empty) == true) {
 			throw new Failed()
 		}
-		if (w != null && w.errors.some(e => this.inferring.includes(e))) {
+		if (w != null && w.errors?.some(e => this.inferring.includes(e)) == true) {
 			// the errors inferred in its module, after, are those of the call it is passed to for a type param's, but
 			// those its type lists, which the param gets, and those the others the param's type lists catch
 			this.throwing.push(f.errors!)
-			this.thrown(n.t.loc, f.errors!, [], [...w!.errors.filter(e => !this.inferring.includes(e)), ...t.errors])
+			this.thrown(n.t.loc, f.errors!, [], [...(w!.errors ?? noTypes).filter(e => !this.inferring.includes(e)), ...t.errors ?? noTypes])
 		}
 		n.parts![0].type = t
 		return t
@@ -5748,7 +5751,7 @@ class Checker {
 			case "arrow":
 				this.locals.enter()
 				const sig = this.params(a, null)
-				if (sig.types.includes(Empty)) {
+				if (sig.types?.includes(Empty) == true) {
 					throw new Failed()
 				}
 				const t = returning(sig, this.typeExpr(p.parts![1]), [], this.listing(after(p, "throws")))
@@ -5795,7 +5798,7 @@ class Checker {
 			const m = this.expr(p, null)
 			const t = standsFor(m)
 			if (t != null) {
-				return [t!, m.params.slice(1, m.params.length)]
+				return [t!, m.params!.slice(1, m.params!.length)]
 			}
 			const s = standsFor(p.parts![0].type!)
 			const k = this.text(p.parts![1].t)
@@ -5850,7 +5853,7 @@ class Checker {
 	/// its type kept in known: plain ones first, then those their context shapes, with what want and the others give,
 	/// then arrows, whose params the others type, then empty literals, which give nothing.
 	private infer(f: Type, args: Node[], at: Tok, known: (Type | null)[], want: Type | null): Type[] {
-		const ps = f.params
+		const ps = f.params ?? noTypes
 		const found: (Type | null)[] = []
 		for (const p of ps) {
 			found.push(null)
@@ -5924,7 +5927,7 @@ class Checker {
 		}
 		const e = readonlyOf(p)
 		const want = substitute(if (e == null) p else Type.array(e), ps, partial)
-		return if (p.kind == "function" && p.base!.mentions(loose)) returning(want, null, want.params) else want
+		return if (p.kind == "function" && p.base!.mentions(loose)) returning(want, null, want.params ?? noTypes) else want
 	}
 
 	/// The default of param i of ps, given the args before it, reported at at where those do not fit it.
@@ -5935,8 +5938,8 @@ class Checker {
 		}
 		const t = substitute(d, ps.slice(0, i), args)
 		const g = t.generic
-		for (const j of 0 ... (if (g == null) 0 else t.params.length) - 1) {
-			this.satisfying(t.params[j], g!.params, t.params.slice(0, j), at)
+		for (const j of 0 ... (if (g == null) 0 else t.params?.length ?? 0) - 1) {
+			this.satisfying(t.params![j], g!.params ?? noTypes, t.params!.slice(0, j), at)
 		}
 		return t
 	}
@@ -6056,7 +6059,7 @@ class Checker {
 		const l = if (b?.kind == "int") Type.literal(c!, b!) else p.type!
 		const ms = t.alternatives()
 		return if (l == Null
-			|| l.kind == "literal" && (ms.includes(l) || l.params.length == 0 && ms.includes(l.base!))) l
+			|| l.kind == "literal" && (ms.includes(l) || l.params == null && ms.includes(l.base!))) l
 			else null
 	}
 
@@ -6075,7 +6078,7 @@ class Checker {
 		// An object literal keeps an object of its own members, in its order, of t's types where t has them, converting
 		// to t as typed values do.
 		const literal = p.kind == "object" && u.kind == "object"
-		const c = if (literal) Type.object(u.fields.map(f => new Field(f.name, m.member(f.name) ?? f.type.widen(true))))
+		const c = if (literal) Type.object((u.fields ?? noFields).map(f => new Field(f.name, m.member(f.name) ?? f.type.widen(true))))
 			else m
 		p.type = c
 		if (checked) {
@@ -6180,11 +6183,11 @@ class Checker {
 }
 
 /// Whether t or a function in it lists error param p.
-function lists(t: Type, p: Type): bool { return t.errors.includes(p) || t.parts().some(u => lists(u, p)) }
+function lists(t: Type, p: Type): bool { return t.errors?.includes(p) == true || t.parts().some(u => lists(u, p)) }
 
 /// Function type f with result, the type params ps and errors.
-function returning(f: Type, result: Type | null, ps: Type[] = [], errors = f.errors): Type {
-	return Type.function(f.types, result, f.n, f.rest, ps, errors)
+function returning(f: Type, result: Type | null, ps: Type[] = noTypes, errors = f.errors ?? noTypes): Type {
+	return Type.function(f.types ?? noTypes, result, f.n, f.rest, ps, errors)
 }
 
 /// Whether statement n may return, but in a closure of its own.
@@ -6248,9 +6251,9 @@ function embedding(t: Type): Type {
 /// function or a type param.
 function crosses(t: Type): bool {
 	return switch (t.kind) {
-		case "array": held(t.params[0])
+		case "array": held(t.params![0])
 		case "class", "tuple", "object": whole(t)
-		case "union": t.types.every(crosses)
+		case "union": (t.types ?? noTypes).every(crosses)
 		case "async": false
 		default: true
 	}
@@ -6258,7 +6261,7 @@ function crosses(t: Type): bool {
 
 /// Whether the members of class, tuple or object t, but its methods, are held in place, those embedded too.
 function whole(t: Type): bool {
-	return if (t.kind == "tuple") t.types.every(held)
+	return if (t.kind == "tuple") (t.types ?? noTypes).every(held)
 		else fields(t).every(f => about(t, f.name).method || (if (f.embedded) whole(f.type) else held(f.type)))
 }
 
@@ -6267,7 +6270,7 @@ function held(t: Type): bool {
 	return switch (t.kind) {
 		case "null", "bool", "int", "float", "string", "literal": true
 		case "fixed": if (t.base!.kind == "class") whole(t.base!) else held(t.base!)
-		case "union": t.types.every(m => m.kind != "fixed" && held(m)) // a fixed one there is boxed
+		case "union": (t.types ?? noTypes).every(m => m.kind != "fixed" && held(m)) // a fixed one there is boxed
 		default: false
 	}
 }
@@ -6328,7 +6331,7 @@ function promotion(t: Type, name: string): Field[] {
 /// The errors a call of a function of type f may throw: e, those its decl lists or infers, unless it lists a type param;
 /// else those f lists.
 function called(e: Errors | null, f: Type): Errors {
-	return if (e != null && !(e.listed && e.types.some(t => t.kind == "param"))) e else new Errors(f.errors, true)
+	return if (e != null && !(e.listed && e.types.some(t => t.kind == "param"))) e else new Errors(f.errors ?? noTypes, true)
 }
 
 /// No fields, shared.
@@ -6367,7 +6370,7 @@ function named(t: Type | null): string[] {
 	switch (t.kind) {
 		case "literal", "string", "array": return named(t.methods())
 		case "param": return named(t.underlying())
-		case "union": return named(t.types.at(0))
+		case "union": return named(t.types?.at(0))
 		case "tuple", "fixed": return ["length"]
 	}
 	const ks: string[] = []
@@ -6399,7 +6402,7 @@ function fieldOf(t: Type, name: string): Field | null {
 
 /// What this is in the methods of class t: t, but a string or T[] in builtin/'s.
 export function selfOf(t: Type): Type {
-	return if (t == String.base) String else if (t == Arrays.base) Type.array(t.params[0]) else t
+	return if (t == String.base) String else if (t == Arrays.base) Type.array(t.params![0]) else t
 }
 
 /// The type of t used as a value ([Reflection]), and of a namespace import's generic, its params.
@@ -6407,17 +6410,17 @@ function meta(t: Type, ps: Type[] = []): Type { return Type.literal("", Meta, [t
 
 /// The type a Type value of type t stands for, null where t is not that or the type is not known.
 export function standsFor(t: Type): Type | null {
-	return if (t.kind == "literal" && t.base == Meta) t.params[0] else null
+	return if (t.kind == "literal" && t.base == Meta) t.params![0] else null
 }
 
 /// Whether t is the param of T.fields, T.statics or T.methods ([Reflection]).
 function reflects(t: Type): bool {
-	return t.kind == "param" && t.params.length == 1 && ["fields", "statics", "methods"].includes(t.text)
+	return t.kind == "param" && t.params?.length == 1 && ["fields", "statics", "methods"].includes(t.text)
 }
 
 /// The param t narrows, as by its kind ([Reflection]), or stands for as a method's of a class instance, else t.
 function unnarrowed(t: Type | null): Type | null {
-	return if (t?.kind == "param" && t!.text == "" && t!.params.length == 1) unnarrowed(t!.params[0]) else t
+	return if (t?.kind == "param" && t!.text == "" && t!.params?.length == 1) unnarrowed(t!.params![0]) else t
 }
 
 /// The integer or string type of type param t's value where it is constrained by one, or by a union of literals of one
@@ -6461,10 +6464,10 @@ function holdsType(t: Type): bool {
 	switch (t.kind) {
 		case "literal": return t.base == Meta
 		case "fixed", "async": return holdsType(t.base!)
-		case "object": return t.fields.some(f => holdsType(f.type))
-		case "function": return t.base != null && holdsType(t.base!) || t.types.some(holdsType)
-		case "tuple", "union": return t.types.some(holdsType)
-		case "array", "class", "interface": return t == Meta || t.params.some(holdsType)
+		case "object": return (t.fields ?? noFields).some(f => holdsType(f.type))
+		case "function": return t.base != null && holdsType(t.base!) || (t.types ?? noTypes).some(holdsType)
+		case "tuple", "union": return (t.types ?? noTypes).some(holdsType)
+		case "array", "class", "interface": return t == Meta || (t.params ?? noTypes).some(holdsType)
 	}
 	return false
 }
@@ -6515,7 +6518,7 @@ function holds(t: Type, v: string): bool {
 		return t.each(m => holds(m, v))
 	}
 	if (t.kind == "union") {
-		return t.types.some(m => m.kind == "int" && holds(m, v))
+		return (t.types ?? noTypes).some(m => m.kind == "int" && holds(m, v))
 	}
 	if (t.kind != "int" || t.n == 0) {
 		return true
@@ -6776,11 +6779,11 @@ function isConstant(p: Node): bool {
 }
 
 /// t, or if a literal of a value, its base: the type a literal's element or member is of where no type is wanted.
-function based(t: Type): Type { return if (t.kind == "literal" && t.params.length == 0) t.base! else t }
+function based(t: Type): Type { return if (t.kind == "literal" && t.params == null) t.base! else t }
 
 /// t as a value of it is stored: a literal type, or an array's, as its base.
 function stored(t: Type): Type {
-	return if (t.kind == "array" && t.alias == null) Type.array(stored(t.params[0])) else based(t)
+	return if (t.kind == "array" && t.alias == null) Type.array(stored(t.params![0])) else based(t)
 }
 
 /// The function literals p gives as its value or an element or member of it, unrun ([Modules]).
@@ -6849,7 +6852,7 @@ function partOf(p: Type, member: string): Type | null {
 	}
 	const es: Type[] = []
 	for (const m of c.base!.alternatives()) {
-		const parts: Type[] | null = if (member != "elem") fieldsIn(m) else if (m.kind == "array") [m.params[0]] else []
+		const parts: Type[] | null = if (member != "elem") fieldsIn(m) else if (m.kind == "array") [m.params![0]] else noTypes
 		if (parts == null) {
 			return null
 		}
@@ -6864,7 +6867,7 @@ function partOf(p: Type, member: string): Type | null {
 /// embeds; none for a type of no fields, null for one whose fields no type set holds.
 function fieldsIn(m: Type): Type[] | null {
 	if (m.kind == "tuple") {
-		return if (m.rest && m.types.length == 1) [m.types[0].params[0]] else null
+		return if (m.rest && m.types?.length == 1) [m.types![0].params![0]] else null
 	} else if (m.kind != "object" && m.kind != "interface") {
 		return if (m.kind == "class") null else []
 	}
@@ -6891,11 +6894,11 @@ function zeros(t: Type | null): Type | null {
 /// The type of element i of an array, fixed array or tuple t, or of param i of function t, or null if it has none.
 export function element(t: Type, i: i32): Type | null {
 	switch (t.kind) {
-		case "array": return t.params[0]
+		case "array": return t.params![0]
 		case "fixed": return t.base
 		case "tuple", "function":
-			const last = t.types.length - 1
-			return if (t.rest && i >= last) element(t.types[last], 0) else if (i <= last) t.types[i] else null
+			const last = (t.types?.length ?? 0) - 1
+			return if (t.rest && i >= last) element(t.types![last], 0) else if (i <= last) t.types![i] else null
 	}
 	return null
 }
