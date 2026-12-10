@@ -295,6 +295,9 @@ export class Bodies {
 
 	has(d: i32): bool { return this.made.has(d) }
 
+	/// Forgets decl d's, of code dropped that none reads again.
+	drop(d: i32) { this.made.delete(d) }
+
 	of(d: i32): [u64, i32[]] {
 		const have = this.made.get(d)
 		if (have != null) {

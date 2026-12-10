@@ -122,6 +122,7 @@ export class Mono {
 	/// Per module, the hashes of the instances of its generic classes with statics (marks); the types of the Init facts
 	/// of the modules whose turn is over.
 	private demands: u64[][] = []
+	private keptStatics: i32[] = []
 	private shapes: u64[] = []
 	private inited = new HashMap[i32, bool]()
 	/// Of each decl apart that copies walked, what it finds (walked), as its code is dropped once written out.
@@ -130,6 +131,8 @@ export class Mono {
 	private nth = 0
 	private types = new HashMap[i32, i32]()
 	private typed = new HashMap[i32, i32]()
+	/// Of each decl, the last walk that reached it, which lists it once.
+	private reachedBy = new HashMap[i32, i32]()
 
 	constructor(p: Program, units: bool, small: i32) {
 		this.p = p
@@ -203,14 +206,69 @@ export class Mono {
 			const home = p.decls[p.a(c)].module
 			if (p.modules[home].kept) {
 				this.demands[home].push(p.hash(c))
+				this.keptStatics.push(c)
 			} else {
 				this.ins.instance(p.a(c), p.b(c))
 			}
 		}
 		// Each instance lowered as soon as copied, what it holds settled, its dispatch functions instancing the members
 		// they reach.
-		this.ins.done = (k, info) => this.copied(k, info)
+		this.ins.done = (k, info, facts) => this.copied(k, info, facts)
 		this.bind()
+	}
+
+	/// The marks kept module mi already has from prepare(), without mutating it, so monomorphized can unkeep stale
+	/// modules before relink emits anything.
+	keptMarks(mi: i32): u64[] {
+		const p = this.p
+		const m = p.modules[mi]
+		sort(this.demands[mi])
+		const ds = [fnv(m.path), ...unique(this.demands[mi])]
+		const spread = [fnv(`${m.path}^^`)]
+		for (const j of 0 ... m.facts.length / 3 - 1) {
+			const c = m.facts[3 * j + 1]
+			if (m.facts[3 * j] == op.Init) {
+				for (const name of this.binding.get(c) ?? []) {
+					ds.push(combine(p.hash(c), fnv(p.strings[name])))
+				}
+			}
+		}
+		for (const [at, h] of this.spread.filter(x => x[0] == mi)) {
+			spread.push(h)
+		}
+		const marks = [hashOf(ds)]
+		for (const j of 0 ... m.facts.length / 3 - 1) {
+			if (m.facts[3 * j] == op.Type || m.facts[3 * j] == op.Member) {
+				marks.push(this.mark(m.facts[3 * j + 1], m.facts[3 * j]))
+			}
+		}
+		marks.append([this.shapes[mi], hashOf(spread)])
+		sort(marks)
+		return unique(marks)
+	}
+
+	/// Marks kept module mi not kept before any module's turn runs, preserving its non-Type/Member world facts and
+	/// instancing any static-bearing generic classes demanded of it.
+	unkeep(mi: i32) {
+		const p = this.p
+		const m = p.modules[mi]
+		m.kept = false
+		if (mi < this.found.length) {
+			for (const j of 0 ... m.facts.length / 3 - 1) {
+				const o = m.facts[3 * j]
+				if (o != op.Type && o != op.Member) {
+					this.found[mi].push(o)
+					this.found[mi].push(m.facts[3 * j + 1])
+					this.found[mi].push(m.facts[3 * j + 2])
+				}
+			}
+		}
+		this.demands[mi] = []
+		for (const c of this.keptStatics) {
+			if (p.decls[p.a(c)].module == mi) {
+				this.ins.instance(p.a(c), p.b(c))
+			}
+		}
 	}
 
 	/// Module mi's turn: its roots, but of a module kept, copied, and all they reach; if units, all made lowered (write)
@@ -492,10 +550,10 @@ export class Mono {
 	}
 
 	/// Of instance k, copied: what its code contributes (scan), then that code lowered, as what it holds is settled.
-	private copied(k: i32, info: i32[]) throws CompileError {
+	private copied(k: i32, info: i32[], facts: bool) throws CompileError {
 		const p = this.p
 		const ins = this.ins
-		const fs = this.scan(k, info)
+		const fs = if (facts || p.decls[k].kind == decl.Class && p.decls[k].generic >= 0) this.scan(k, info) else []
 		if (fs.length > 0) {
 			this.facts.set(k, fs)
 			this.fold(fs)
@@ -850,6 +908,10 @@ export class Mono {
 				if (i.copied) {
 					x.held = i.code
 					i.code = null
+					// forgotten if none asks of it again, as copying does a closure's values or a call's result
+					if (this.units && i.result == null && !i.inert && !i.idle && !i.special && i.values.length == 0) {
+						ins.insts.delete(k)
+					}
 				}
 			}
 		}
@@ -1025,7 +1087,7 @@ export class Mono {
 	/// Whether held d is a closure of what units are made of, made only if code reached names it.
 	private closure(d: i32): bool { return this.units && this.p.classOf(d) < 0 }
 
-	/// What copies finds of decl d: the decls its code and types name, in order, and of a class, its constructor, which
+	/// What copies finds of decl d: the decls its code and types name, each once, in order, and of a class, its constructor, which
 	/// emit finds by name, of one named too, though its module's own; and its facts and a Type of what the signatures and
 	/// fields named lower. Kept of one apart, which more modules copy, as its code is dropped once written out.
 	private walked(d: i32): [i32[], i32[]] {
@@ -1064,7 +1126,10 @@ export class Mono {
 			if (p.decls[d].kind == decl.Var && p.decls[d].owner >= 0) {
 				this.sign(p.decls[d].owner, typed, i, fs, filled)
 			}
-			reached.push(d)
+			if (this.reachedBy.get(d) != i) {
+				this.reachedBy.set(d, i)
+				reached.push(d)
+			}
 		}
 		const ctor = (c: i32) => {
 			const d = if (p.decls[c].kind == decl.Class) p.member(c, p.intern("constructor")) else -1

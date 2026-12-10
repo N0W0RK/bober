@@ -1043,11 +1043,12 @@ function testHashes(p: Program, mains: i32[]): [string, string][][] {
 /// release of themselves alone; returns what gives the command of one of them, linking the image again only
 /// where another build wrote it (done), and once it failed, what it threw. Should the image lack the unit of a module
 /// mono kept, as a build since changed it, another command's or of another of mains, or what mono decided differ from
-/// what kept modules' units name, all are compiled again, as the Unkept thrown says.
+/// what kept modules' units name, all are compiled again, as the Unkept thrown says; the image linked anew if fresh.
 export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
-	stale: string[] = [], round = 0): (main: string) => string[] throws CompileError {
+	stale: string[] = [], round = 0, fresh = false): (main: string) => string[] throws CompileError {
 	const [p, hashed, streamed] = monomorphized(mains, tests, f, stale, round)
 	let s = streamed
+	let anew = fresh
 	const ms = mains.map(m => p.module(normal(m)))
 	const o = { main: -1, tests: false, tune: f.tuned }
 	// What it links besides its modules, of the program its modules' turns of monomorphizing make known (relink).
@@ -1066,13 +1067,14 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 		}
 		let made: [string, u64] = ["", 0]
 		try {
-			made = image(p, ms, linking, pin || f.release, o, s, f)
+			made = image(p, ms, linking, pin || f.release, o, s, f, anew)
 			s = null // its code dropped as compiled
+			anew = false
 		} catch (e: Unkept | CompileError) {
 			// Of a world read in part, what mono found amiss has it read whole.
 			if (e instanceof Unkept || s != null && p.need != null) {
 				const u = if (e instanceof Unkept) e else new Unkept("the world read in part", [], false)
-				instead = programs(mains, tests, f, pin, [...stale, ...u.stale], if (u.whole) 3 else round + 1)
+				instead = programs(mains, tests, f, pin, [...stale, ...u.stale], if (u.whole) 3 else round + 1, u.fresh)
 				return instead!(main)
 			}
 			failed = e
@@ -1138,6 +1140,20 @@ function monomorphized(mains: string[], tests: bool, f: Compile, stale: string[]
 			}
 			part = false
 			continue
+		}
+		if (p.need == null && decoded != null) {
+			const l = decoded![1]
+			for (const mi of 0 ... p.modules.length - 1) {
+				if (p.modules[mi].kept && marked(s.keptMarks(mi)) != recorded(l, p.modules[mi].path, p.world)[2]) {
+					s.unkeep(mi)
+					units[mi] = false
+				}
+			}
+			for (const mi of program(p, ms)) {
+				if (p.modules[mi].kept && !units[mi]) {
+					s.unkeep(mi)
+				}
+			}
 		}
 		return [p, hashed, { mono: s, units: units }]
 	}
@@ -1929,9 +1945,9 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 	// The marks of each module's decls, which its unit defines; and of the signatures of builtin/'s decls, whose
 	// functions emit calls unasked, which no bytecode names.
 	const [defs, lang] = p.marks
-	// Unless -release, module m of the program not kept, compiled into units apart: if the image is linked anew, as soon
-	// as monomorphized, its code and what mono listed of it dropped then, as no relink of p continues; else once settle
-	// found what mono decided as the image has it (later), as it may have all made again.
+	// Unless -release, module m of the program not kept, compiled into units apart as soon as monomorphized, its code and
+	// what mono listed of it dropped then, as no relink of p continues: should settle find it all to make again, or the
+	// image be linked anew, p is lowered again (Unkept).
 	let copies: HashMap[string, i32] | null = new HashMap[string, i32]()
 	const emit = (m: i32) => {
 		if (clear != "") {
@@ -1943,19 +1959,17 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 		for (const x of apart(p, m, o, c, l, l.sink, defs[m], marks, bodies!, copies!, facts!, u => {
 			now.add(key(u))
 			return lacks(u, [key(u)], if (maker(c) != "O1") [u] else [u, madeBy(u, "O2")])
-		}, old == null)) {
+		}, d => (s!.mono.ins.insts.get(d)?.result ?? null) != null)) {
 			l.add(x, home(x.name) == "")
 		}
 		// Its units held that it has no more, as of a function deleted, unlinked; a copy no unit names goes as it is.
 		for (const u of l.naming(marker(anchor(p, m))).filter(u => !now.has(key(u)))) {
 			l.remove(u)
 		}
-		if (old == null) {
-			const x = p.modules[m]
-			x.facts = []
-			x.decides = new HashMap[i32, u64[]]()
-			x.copies = []
-		}
+		const x = p.modules[m]
+		x.facts = []
+		x.decides = new HashMap[i32, u64[]]()
+		x.copies = []
 	}
 	// At -release, of each unit of the program by name, its module and its bytecode; and those to make. With no level
 	// given, the modules found unchanged that have a unit TPDE made, or name a copy it made.
@@ -1966,15 +1980,14 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 	// the others'.
 	const order = [...ms]
 	// Of each module, what a build links it from alone, <path>^bc@<version>, rather than check it again, but at
-	// -release the program's; and the version of its record. If linked anew, its bytecode dropped before mono copies.
+	// -release the program's; and the version of its record. Unless -release, its bytecode dropped before mono copies.
 	const names: string[] = []
 	const versions: string[] = []
-	const later: i32[] = []
 	const records: [i32, string][] = []
 	for (const m of 0 ... p.modules.length - 1) {
 		const path = p.modules[m].path
 		const bc = if (p.modules[m].bc != "") p.modules[m].bc else write(p, m, compiler)
-		p.modules[m].bc = if (old == null && fine) "" else bc
+		p.modules[m].bc = if (fine) "" else bc
 		names.push(`${path}^bc@${fnv(madeOf(p, m, bc))}`)
 		versions.push(unitVersion(p, m, bc, learned) + marker(lang))
 		if ((fine || !ms.includes(m)) && lacks(names[m])) {
@@ -2036,11 +2049,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 				found.push(path)
 			}
 			if (!p.modules[m].kept) {
-				if (old == null) {
-					emit(m)
-				} else {
-					later.push(m)
-				}
+				emit(m)
 			}
 			continue
 		}
@@ -2053,9 +2062,6 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 	}
 	if (s != null) {
 		settle(p, mains, s!)
-	}
-	for (const m of later) {
-		emit(m)
 	}
 	// Each record, as settle read those held; if not the program's and of another version than the record held, its
 	// glue and LLVM's unit unlinked, being of what it was.
@@ -2087,7 +2093,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 		// An object stands for the archive, whose members are linked as what they define is named.
 		if (!has(name)) {
 			if (old != null) {
-				return image(p, mains, linking, pin, o, null, c, true) // the continued image did not look in it
+				throw new Unkept("the continued image did not look in it", [], true, true)
 			}
 			l.add(new Object(name, machine.arch))
 		}
@@ -2143,7 +2149,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 				reconciling = r
 			}
 		} catch (e: CompileError) {
-			return image(p, mains, linking, pin, o, null, c, true) // the continued image is broken
+			throw new Unkept("the continued image is broken", [], true, true)
 		}
 	}
 	const lacking = made.find(u => p.modules[units.get(u)![0]].kept)
@@ -2162,7 +2168,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 	bodies = null
 	facts = null
 	copies = null
-	if (old == null && fine) {
+	if (fine) {
 		for (const m of p.modules) {
 			m.decides = new HashMap[i32, u64[]]()
 			m.facts = []
@@ -2198,6 +2204,9 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 			at = w[0]
 			left = w[1]
 		} catch (e: Stale) {
+			if (fine) {
+				throw new Unkept(e.msg, [], true, true)
+			}
 			return image(p, mains, linking, pin, o, null, c, true)
 		}
 	}
@@ -2445,10 +2454,11 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 /// or names, and the mark of builtin/'s signatures, first of names, the marks of those and of what mono decides,
 /// whichever makes it. The glue names names, each unit the marks of what its decls are made of (reads) but those it
 /// defines, and but the glue or a copy the anchor, so that it goes with the glue of another level or world; a copy goes
-/// once none names it (Linker.add).
+/// once none names it (Linker.add). If drop, the code of its decls is dropped once compiled, and its body (Bodies) but
+/// of those drop finds a later unit may read still, as mono may fold their value into its code (reads).
 function apart(p: Program, m: i32, o: Options, f: Compile, l: Linker | null, sink: Sink, defs: u64[], names: string[],
 	bodies: Bodies, copies: HashMap[string, i32], facts: Facts, lacks: (name: string) => bool,
-	drop = false): Object[] throws CompileError {
+	drop: ((d: i32) => bool) | null = null): Object[] throws CompileError {
 	const by = maker(f)
 	const llvm = by != "O1"
 	const b: LLVM | Tpde = if (llvm) new LLVM(p.modules[m].path, if (by == "Og") 0 else 2)
@@ -2483,7 +2493,7 @@ function apart(p: Program, m: i32, o: Options, f: Compile, l: Linker | null, sin
 		named.set(k, [name, marks, need])
 		return need
 	}, facts)
-	if (drop) {
+	if (drop != null) {
 		for (const u of us) {
 			for (const d of u[1]) {
 				const x = p.decls[d]
@@ -2498,6 +2508,9 @@ function apart(p: Program, m: i32, o: Options, f: Compile, l: Linker | null, sin
 						}
 						facts.dropped.set(d, true)
 						x.held = null
+						if (!drop!(d)) {
+							bodies.drop(d)
+						}
 					}
 				}
 			}

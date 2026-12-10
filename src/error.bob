@@ -10,16 +10,18 @@ export class CompileError {
 
 /// What relink throws when the image lacks the unit of a module mono kept (Module.kept), which a linker's supplier
 /// throws on, or what mono decided differs from what kept modules' units name: the paths of more modules to make
-/// anew (stale), or whether to keep none (whole).
+/// anew (stale), or whether to keep none (whole), and the image too, not to be continued (fresh).
 export class Unkept {
 	msg: string
 	stale: string[]
 	whole: bool
+	fresh: bool
 
-	constructor(msg: string, stale: string[] = [], whole = true) {
+	constructor(msg: string, stale: string[] = [], whole = true, fresh = false) {
 		this.msg = msg
 		this.stale = stale
 		this.whole = whole
+		this.fresh = fresh
 	}
 	toString(): string { return this.msg }
 }
