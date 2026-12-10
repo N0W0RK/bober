@@ -305,7 +305,7 @@ function f: () => i32
 	locals _: string, e: string
 	Try
 		Str "x"
-		Throw show [string]
+		Throw thrown [string]
 	Catch string 0
 		Local 0
 		SetLocal 1
