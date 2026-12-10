@@ -537,9 +537,10 @@ class Server implements Checked {
 		const label = text(this.srcs.get(path) ?? "", if (callee.kind == "member") callee.parts![1] else callee)
 		let code = (if (c.kind == "new") "new " else "") + label + "("
 		const params: string[] = []
-		for (const i of 0 ... f.types.length - 1) {
-			const rest = f.rest && i == f.types.length - 1
-			const p = (if (rest) "..." else "") + (names.at(i) ?? `p${i}`) + `: ${show(f.types[i])}`
+		const ts = f.types ?? noTypes
+		for (const i of 0 ... ts.length - 1) {
+			const rest = f.rest && i == ts.length - 1
+			const p = (if (rest) "..." else "") + (names.at(i) ?? `p${i}`) + `: ${show(ts[i])}`
 				+ (if (i >= f.n && !rest) " = …" else "")
 			code += if (i == 0) "" else ", "
 			const from = utf16s(code, 0, code.length)
@@ -560,7 +561,7 @@ class Server implements Checked {
 				arg++
 			}
 		}
-		const active = if (f.rest && arg >= f.types.length) f.types.length - 1 else min(arg, f.types.length - 1)
+		const active = if (f.rest && arg >= ts.length) ts.length - 1 else min(arg, ts.length - 1)
 		const doc = this.about(callee)[1]
 		const docs = if (doc == "") "" else `,"documentation":{"kind":"markdown","value":${quoted(doc)}}`
 		return `{"signatures":[{"label":${quoted(code)}${docs},"parameters":[${params.join(",")}]}],`

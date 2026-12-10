@@ -6273,7 +6273,7 @@ class Checker {
 		const ms = child(n, "members")!
 		const own = (name: string, static: bool) => ms.parts!.find(p => this.key(p.t) == name
 			&& has(p, "static") == static)
-		const seen = new Set()
+		const seen = new Set[string]()
 		const needs: [string, string][] = []
 		const todo = [i]
 		while (todo.length > 0) {
@@ -6909,17 +6909,18 @@ function declaration(f: Field, params: string[] | null): string {
 	}
 	const ps = signature(t, params, false)
 	const r = if (t.base == null || t.base == Null) "" else `: ${show(t.base!)}`
-	const es = if (t.errors.length == 0) "" else ` throws ${t.errors.map(show).join(" | ")}`
+	const es = if (t.errors == null) "" else ` throws ${t.errors!.map(show).join(" | ")}`
 	return `${static}${f.name}(${ps})${r}${es}`
 }
 
 /// The params of function type t, named by params or else `p${i}`, each optional one with a default if defaults.
 function signature(t: Type, params: string[], defaults: bool): string {
 	const ps: string[] = []
-	for (const j of 0 ... t.types.length - 1) {
+	const ts = t.types ?? noTypes
+	for (const j of 0 ... ts.length - 1) {
 		const name = if (j < params.length) params[j] else `p${j}`
-		const p = t.types[j]
-		if (t.rest && j == t.types.length - 1) {
+		const p = ts[j]
+		if (t.rest && j == ts.length - 1) {
 			ps.push(`...${name}: ${show(p)}`)
 		} else if (defaults && j >= t.n) {
 			const z = zeroOf(p)
@@ -6940,7 +6941,7 @@ function stub(f: Field, params: string[] | null): string {
 	}
 	const static = if (f.static) "static " else ""
 	const r = if (t.base == null || t.base == Null) "" else `: ${show(t.base!)}`
-	const es = if (t.errors.length == 0) "" else ` throws ${t.errors.map(show).join(" | ")}`
+	const es = if (t.errors == null) "" else ` throws ${t.errors!.map(show).join(" | ")}`
 	const z = if (t.base == null || t.base == Null) null else zeroOf(t.base!)
 	const body = if (z == null) "{}" else `{\n\treturn ${z}\n}`
 	return `${static}${f.name}(${signature(t, params, true)})${r}${es} ${body}`
