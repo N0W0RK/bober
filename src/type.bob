@@ -558,8 +558,22 @@ export class Type {
 				if (open.length == 1 && rest.length > 0) {
 					open[0].unify(Type.union(rest), params, found)
 				}
-			case "function": if (v.kind == "function") {
-				unifyAll(this.types ?? noTypes, v.types ?? noTypes, params, found)
+			case "function": if (reflects(v)) {
+				// a reflected member's type, a function's at each instantiation that fits this, of its result
+				this.base!.unify(Type.derived(v, "result", null), params, found)
+			} else if (v.kind == "function") {
+				// a type param's rest param as the tuple of v's params from there on, or as v's rest param alone, which
+				// a tuple spread cannot pass
+				const ts = this.types ?? noTypes
+				const n = if (this.rest && ts[ts.length - 1].kind == "param") ts.length - 1 else ts.length
+				const vs = v.types ?? noTypes
+				unifyAll(ts.slice(0, n), vs, params, found)
+				const rest = if (n < ts.length && n <= vs.length) vs.slice(n, vs.length) else null
+				if (rest != null && !v.rest) {
+					ts[n].unify(Type.tuple(rest!, false), params, found)
+				} else if (rest?.length == 1) {
+					ts[n].unify(rest![0], params, found)
+				}
 				if (v.base != null) {
 					this.base!.unify(v.base, params, found)
 				}
@@ -827,6 +841,14 @@ export class Type {
 	/// ```
 	static function(types: Type[], result: Type | null, required: i32 = types.length, rest = false,
 		params: Type[] = noTypes, errors: Type[] = noTypes): Type {
+		const last = if (rest) types[types.length - 1] else null
+		if (last?.kind == "tuple") {
+			// a rest param of a tuple type stands for its elements, required where those before are ([Functions])
+			const es = last!.types ?? noTypes
+			const n = types.length - 1
+			return Type.function([...types.slice(0, n), ...es], result,
+				if (required < n) required else n + es.length - (if (last!.rest) 1 else 0), last!.rest, params, errors)
+		}
 		const t = on("function", result)
 		t.types = nonEmpty(types)
 		t.n = required
@@ -1020,6 +1042,11 @@ export function membersOf(s: Type): Type | null {
 export function memberOf(s: Type, t: Type): bool {
 	const u = membersOf(s)
 	return u != null && origin(u!) == origin(t)
+}
+
+/// Whether t is the param of T.fields, T.statics or T.methods ([Reflection]).
+export function reflects(t: Type): bool {
+	return t.kind == "param" && t.params?.length == 1 && ["fields", "statics", "methods"].includes(t.text)
 }
 
 /// The T of p, a `T[readonly]` param: a function's type param of its own, constrained by `T[] | string`, which no
