@@ -352,3 +352,25 @@ test "a literal of more values than one function sets, set by several" {
 	k = 9
 	assert xs.length == 70 && xs[0] == 7 && xs[69] == 69 && o.f0 == "7" && o.f69 == 69
 }
+
+class PairHolder {
+	pair: [i32, string]
+	rec: { a: i32, b: string }
+
+	constructor(pair: [i32, string], rec: { a: i32, b: string }) {
+		this.pair = pair
+		this.rec = rec
+	}
+}
+
+test "immutable tuples and objects in arrays, fields and unions" {
+	const ps: [i32, string][] = [[1, "one"], [2, "two"]]
+	const rs: { a: i32, b: string }[] = [{ a: 3, b: "three" }, { a: 4, b: "four" }]
+	const h = new PairHolder(ps[0], rs[1])
+	const up: [i32, string] | null = ps[1]
+	const ur: { a: i32, b: string } | null = rs[0]
+	const un: [i32, string] | null = null
+	assert h.pair[0] == 1 && h.pair[1] == "one" && h.rec.a == 4 && h.rec.b == "four"
+	assert up != null && up![0] == 2 && up![1] == "two" && un == null
+	assert ur != null && ur!.a == 3 && ur!.b == "three"
+}

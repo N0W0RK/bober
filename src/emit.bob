@@ -1,7 +1,7 @@
 //! bober emit: a module of a Program (src/bc/program.bob), as mono leaves it, each generic's instance on its own, into a
 //! Backend (src/backend/backend.bob).
 //! A union value is { i64 tag, i64 bits, ref }, unless thin(): a ref member is in ref, so a word is a ref by its type
-//! alone.
+//! alone; or strOrNull(): a string, tagged in its ref's top byte, as packed.
 //! A thrown value is held as the union without members.
 
 import { fromBits } from "../builtin/math"
@@ -91,7 +91,7 @@ export function learn(p: Program, o: Options, backend: (m: i32) => Backend): Fac
 /// what it learns of its classes and functions.
 export class Facts {
 	phase: "none" | "learning" | "learned" = "none"
-	/// The classes, by type, laid out.
+	/// The classes, tuples and objects, by type, laid out.
 	classes = new HashMap[i32, i32]()
 	/// Those an instance of which is touched: written after its constructor, by identity or bound to a method; a write
 	/// through its owner (see newAt) only if what was made at its New also escapes that, as sites has them by function
@@ -100,7 +100,7 @@ export class Facts {
 	sites = new HashMap[i64, i32]()
 	/// Once learned, the functions, by decl, that return a tuple, object or class instance by value.
 	byValue = new HashMap[i32, bool]()
-	/// Once learned, the classes held by value.
+	/// Once learned, the classes, tuples and objects held by value.
 	inline = new HashMap[i32, bool]()
 	/// While learning, by the decl of each function, class or field whose code was emitted, the decls it calls, -1 for
 	/// what else may unwind; once learned, of those only that cannot throw, which are nounwind.
@@ -952,7 +952,7 @@ class Emitter {
 				const u = this.pop()
 				const f = this.open(o, kind.None, i)
 				f.others = p.lists[n].map(_ => this.label())
-				this.branchTag(this.tagOf(this.fat(u)), p.lists[n].map(t => p.members(t)), f.others)
+				this.branchTag(this.tagIs(u), p.lists[n].map(t => p.members(t)), f.others)
 				this.start(f.others.remove(0))
 			case op.Else:
 				const f = this.frames[this.frames.length - 1]
@@ -1471,12 +1471,12 @@ class Emitter {
 		return callees.get(d) ?? put(callees, d, this.calleeOf(d))
 	}
 
-	/// callee's, made.
-	private calleeOf(d: i32): Callee {
+	/// callee's, made, of a C function d of params given those its type has (cStrings).
+	private calleeOf(d: i32, given: i32[] | null = null): Callee {
 		const p = this.p
 		const x = p.decls[d]
 		const ret = p.b(x.type)
-		const params = p.items(x.type)
+		const params = given ?? p.items(x.type)
 		const self = p.method(d)
 		const env = this.here.has(d) && this.envOf(d) != null
 		const first: IrType[] = if (env) [this.ref] else []
@@ -1562,14 +1562,19 @@ class Emitter {
 	/// has it (src/backend/abi.bob): a class param ...T and a class result as the struct, another class param as a pointer to it.
 	private cFunction(name: string, ret: i32, params: i32[], ft: IrType, path: string): Value {
 		const b = this.b
-		const sym = `${name}.c`
+		let sym = `${name}.c`
+		for (const k of 0 ... params.length - 1) {
+			sym += if (this.kindOf(params[k]) == kind.String) `.${k}` else ""
+		}
 		const have = b.named(sym)
 		if (have != 0) {
 			return have
 		}
 		const cft = new c.Fn(this.cType(ret, true))
 		for (const p of params) {
-			const pointer = this.kindOf(p) == kind.Union // a pointer param's string | T[] | u64, for cPtr
+			// a pointer param's string | T[] | u64, for cPtr, or a string, for cStr
+			const k = this.kindOf(p)
+			const pointer = k == kind.Union || k == kind.String
 			cft.params.push([if (pointer) c.ULong else this.cType(p, this.p.kind(p) == kind.Embed), ""])
 		}
 		const f = b.function(sym, ft, true)
@@ -1580,14 +1585,20 @@ class Emitter {
 		const args: Value[] = []
 		const types: c.Type[] = []
 		const [cPtr, cDone] = [this.lang("cPtr"), this.lang("cDone")]
-		const done: Value[][] = [] // the kind and pointer of each that cPtr made, for cDone
+		const done: [Callee, Value[]][] = [] // what frees what cPtr or cStr made, and its args
 		for (const [t] of cft.params) {
 			const p = b.param(f, args.length as u32)
 			const u = this.norm(params[args.length])
 			if (this.p.kind(u) == kind.Union) {
 				const k = this.pointee(u, b.extract(p, 0))
 				args.push(b.call(cPtr.type, cPtr.fn, [k, b.extract(p, 1), b.extract(p, 2)]))
-				done.push([k, args[args.length - 1]])
+				done.push([cDone, [k, args[args.length - 1]]])
+			} else if (this.p.kind(u) == kind.String) {
+				// Copied into the frame, in the entry block as no branch comes before it, unless too long.
+				const [cStr, cStrDone] = [this.lang("cStr"), this.lang("cStrDone")]
+				const buf = b.cast("ptrtoint", b.alloca(b.array(b.int(8), cBuf as u64), 0), this.i64)
+				args.push(b.call(cStr.type, cStr.fn, [p, buf, this.i64Const(cBuf)]))
+				done.push([cStrDone, [args[args.length - 1], buf]])
 			} else if (this.p.kind(u) == kind.FixedArray && b.typeOf(p) == this.ref) {
 				const mt = this.mem(u)
 				const q = b.alloca(mt, 0)
@@ -1612,8 +1623,8 @@ class Emitter {
 			}
 		}
 		const r = cCall(b, new CFrame(b, f), callee, cft, types, args)
-		for (const d of done) {
-			b.call(cDone.type, cDone.fn, d)
+		for (const [g, xs] of done) {
+			b.call(g.type, g.fn, xs)
 		}
 		if (cft.result instanceof c.Record) {
 			const o = this.alloc(b.array(b.int(8), cft.result.size as u64))
@@ -1874,8 +1885,9 @@ class Emitter {
 			return
 		}
 		this.touchByIdOf(d)
-		const f = this.callee(d)
-		let args = this.args(this.popN(f.params.length), f.params)
+		const vs = this.popN(this.p.items(x.type).length)
+		const f = if ((x.mods & Extern) != 0) this.cStrings(d, vs) else this.callee(d)
+		let args = this.args(vs, f.params)
 		if (f.self) {
 			const obj = this.pop()
 			const q = this.upcast(obj, x.owner)
@@ -1884,6 +1896,18 @@ class Emitter {
 			args = [this.b.constZero(this.ref), ...args]
 		}
 		this.pushResult(this.callByValue(f, args, (x.mods & Extern) == 0), f.ret)
+	}
+
+	/// The callee of C function d called with args: of a function of its own if a string is passed to a pointer param,
+	/// which takes it as a string, not boxed in a union (cFunction).
+	private cStrings(d: i32, args: V[]): Callee {
+		const ps = [...this.p.items(this.p.decls[d].type)]
+		for (const k of 0 ... ps.length - 1) {
+			if (this.kindOf(ps[k]) == kind.Union && this.kindOf(args[k].t) == kind.String) {
+				ps[k] = kind.String
+			}
+		}
+		return if (ps.includes(kind.String)) this.calleeOf(d, ps) else this.callee(d)
 	}
 
 	/// If d is Array.append or pushBytes of xs and s, on the stack, of flat elements, grows xs once and copies s in at
@@ -2771,7 +2795,7 @@ class Emitter {
 	}
 
 	/// Pushes literal l, its values placed.
-	private finish(l: Lit) { this.push(l.r, l.t) }
+	private finish(l: Lit) { this.push(if (this.inlined(l.t)) this.unbox(l.r, this.norm(l.t)) else l.r, l.t) }
 
 	/// Whether constant pool entry id is stored in-place (not a heap ref) and can be emitted directly as static data.
 	/// GC invariant: inline constants hold NO GC heap pointers (ConstStr has a null ref word), so omitting GC roots on
@@ -3046,17 +3070,20 @@ class Emitter {
 					const ok = this.ir().binary("or", this.isaOf(v, lacking, t), this.tagIn(this.tagOf(u), widened))
 					this.check(ok, "cast to a type that is not the value's")
 				}
-				const r = this.widen(u, widened, t)
-				return if (this.thin(t)) this.refOf(r) else r
+				return this.slim(this.widen(u, widened, t), t)
 			})
 		}
 		if (tk == kind.Union) {
-			return if (this.thin(t)) this.refIn(v.v, f) else this.unionOf(this.tag(v.t), v.v, f)
+			return if (this.thin(t)) this.refIn(v.v, f)
+				else if (!this.strOrNull(t)) this.unionOf(this.tag(v.t), v.v, f)
+				else if (fk == kind.String) this.retag(v.v, strTag)
+				else this.b.constZero(this.stringTy)
 		}
-		if (fk == kind.Union && this.thin(f) && t != kind.Null && this.holds(f, to)) {
-			// A thin union's member is its ref, checked not zero, with no union made of it, as of x!.
+		if (fk == kind.Union && (this.thin(f) || this.strOrNull(f)) && t != kind.Null && this.holds(f, to)) {
+			// A thin union's member is its ref, checked not zero, with no union made of it, as of x!; a strOrNull's
+			// string untagged.
 			this.check(this.isa(v, to), "cast to a type that is not the value's")
-			return if (this.inlined(t)) this.unbox(v.v, t) else v.v
+			return if (this.strOrNull(f)) this.retag(v.v, -strTag) else if (this.inlined(t)) this.unbox(v.v, t) else v.v
 		}
 		if (fk == kind.Union) {
 			// Of a member that converts to t, as a number widens or a function is called as one of fewer params, that
@@ -3210,7 +3237,8 @@ class Emitter {
 	/// Whether union v, whose members t lacks are lacking, is of t: by the tag alone if those are null, as of x!.
 	private isaOf(v: V, lacking: i32[], t: i32): Value {
 		const nullOnly = lacking.length == 1 && lacking[0] == kind.Null
-		return if (nullOnly) this.ir().icmp("ne", this.tagOf(this.fat(v)), this.tag(kind.Null)) else this.isa(v, t)
+		return if (nullOnly && !this.thin(v.t) && !this.strOrNull(v.t))
+			this.ir().icmp("ne", this.tagOf(v.v), this.tag(kind.Null)) else this.isa(v, t)
 	}
 
 	/// Whether v's type, the type of its tag if a union, fits t.
@@ -3220,13 +3248,11 @@ class Emitter {
 		if (this.p.kind(v.t) != kind.Union) {
 			return this.bool(ts.includes(v.t))
 		}
-		if (this.thin(v.t)) {
+		if (this.thin(v.t) || this.strOrNull(v.t)) {
 			// Of null if its ref is zero, else of its member.
 			const none = ts.includes(kind.Null)
 			const some = this.p.members(this.norm(v.t)).some(m => m != kind.Null && ts.includes(m))
-			return if (none == some) this.bool(none)
-				else this.ir().icmp(if (none) "eq" else "ne", this.ir().cast("ptrtoint", v.v, this.i64),
-					this.i64Const(0))
+			return if (none == some) this.bool(none) else if (none) this.none(v) else this.not(this.none(v))
 		}
 		return this.tagIn(this.tagOf(v.v), ts)
 	}
@@ -3265,18 +3291,80 @@ class Emitter {
 		return this.packed(n) && this.shape(n)[0] < 0
 	}
 
-	/// v as the tag, bits and ref of a union, which a thin one is made.
-	private fat(v: V): Value { return if (this.thin(v.t)) this.tagged(v.v, this.norm(v.t)) else v.v }
+	/// Whether a value of t is a union of null and a string held as packed ([Unions]): the string, its ref's top byte
+	/// 1, or zero bits for null, so that no string is boxed for it.
+	private strOrNull(t: i32): bool {
+		const n = this.norm(t)
+		const ms = this.p.members(n)
+		return this.packed(n) && ms.length == 2 && ms.includes(kind.Null) && ms.some(m => this.kindOf(m) == kind.String)
+	}
+
+	/// Whether v, thin or strOrNull, is null: its ref zero.
+	private none(v: V): Value {
+		const r = if (this.thin(v.t)) v.v else this.refOf(v.v)
+		return this.ir().icmp("eq", this.ir().cast("ptrtoint", r, this.i64), this.i64Const(0))
+	}
+
+	/// String s, its ref's top byte added by, strTag to tag it as strOrNull holds it or -strTag back: a pointer derived
+	/// from the ref, which statepoints move with it.
+	private retag(s: Value, by: i64): Value { return this.moved(s, this.i64Const(by)) }
+
+	/// String s, its ref moved by bytes.
+	private moved(s: Value, by: Value): Value {
+		return this.ir().insert(s, this.ir().gep(this.b.int(8), this.refOf(s), [by]), 2)
+	}
+
+	/// The member of union n of null and one other that is not null.
+	private other(n: i32): i32 {
+		const ms = this.p.members(n)
+		return if (ms[0] == kind.Null) ms[1] else ms[0]
+	}
+
+	/// The tag of union v, of a thin or strOrNull one by whether it is null.
+	private tagIs(v: V): Value {
+		return if (!this.thin(v.t) && !this.strOrNull(v.t)) this.tagOf(v.v)
+			else this.ir().select(this.none(v), this.tag(kind.Null), this.tag(this.other(this.norm(v.t))))
+	}
+
+	/// v as the tag, bits and ref of a union, which a thin one is made, and a strOrNull one, its string boxed.
+	private fat(v: V): Value {
+		const n = this.norm(v.t)
+		if (this.thin(n)) {
+			return this.union(this.tagIs(v), this.i64Const(0), v.v)
+		} else if (!this.strOrNull(n)) {
+			return v.v
+		}
+		return this.unless(this.none(v), this.union(this.tag(kind.Null), this.i64Const(0), this.b.constZero(this.ref)),
+			() => this.unionOf(this.tag(this.other(n)), this.retag(v.v, -strTag), kind.String))
+	}
+
+	/// Union u, as fat makes it, as a value of t: a thin one's ref, a strOrNull one's string tagged.
+	private slim(u: Value, t: i32): Value {
+		if (this.thin(t)) {
+			return this.refOf(u)
+		} else if (!this.strOrNull(t)) {
+			return u
+		}
+		return this.unless(this.ir().icmp("eq", this.tagOf(u), this.tag(kind.Null)), this.b.constZero(this.stringTy),
+			() => this.retag(this.unbits(u, kind.String), strTag))
+	}
+
+	/// zero if none, else what some makes, emitted where it is not: a value of zero's type.
+	private unless(none: Value, zero: Value, some: () => Value): Value {
+		const ty = this.b.typeOf(zero)
+		const q = this.scratch(ty, promoted)
+		this.ir().store(zero, q, false)
+		const [yes, done] = [this.label(), this.label()]
+		this.condBr(none, done, yes)
+		this.start(yes)
+		this.ir().store(some(), q, false)
+		this.jump(done)
+		this.start(done)
+		return this.ir().load(ty, q, false)
+	}
+
 	/// The ref of union u of type n: u itself, if thin.
 	private refAs(u: Value, n: i32): Value { return if (this.thin(n)) u else this.refOf(u) }
-
-	/// The union of n, of null and a ref, holding ref x, null if zero.
-	private tagged(x: Value, n: i32): Value {
-		const ms = this.p.members(n)
-		const none = this.ir().icmp("eq", this.ir().cast("ptrtoint", x, this.i64), this.i64Const(0))
-		const m = if (ms[0] == kind.Null) ms[1] else ms[0]
-		return this.union(this.ir().select(none, this.tag(kind.Null), this.tag(m)), this.i64Const(0), x)
-	}
 
 	/// The byte packed union n's tag is in, -1 if its members are null and a ref, which null is the zero of; the word its
 	/// members' refs share, -1 if none; and its size and alignment ([Unions]).
@@ -3322,9 +3410,8 @@ class Emitter {
 		const n = this.norm(t)
 		const ms = this.p.members(n)
 		const [at, r] = this.shape(n)
-		if (at < 0) {
-			const x = this.ir().load(this.ref, q, false)
-			return if (this.thin(n)) x else this.tagged(x, n)
+		if (at < 0 || this.strOrNull(n)) {
+			return this.ir().load(this.ll(n), q, false) // as held
 		}
 		// The tag, read as the refs' word's top byte if there, so that taking it off a ref is a mask.
 		const tag = if (r >= 0) this.ir().binary("lshr",
@@ -3371,6 +3458,10 @@ class Emitter {
 		const n = this.norm(t)
 		const ms = this.p.members(n)
 		const [at, r] = this.shape(n)
+		if (this.strOrNull(n)) {
+			this.ir().store(this.cast(v, n), q, false) // as held
+			return
+		}
 		this.ir().store(this.b.constZero(this.stored(n)), q, false)
 		const store = (i: i32, x: V) => {
 			const p = this.ir().gep(this.b.int(8), q, [this.i64Const(this.placed(r, ms[i]))])
@@ -3518,7 +3609,9 @@ class Emitter {
 		if (k == kind.Null) {
 			r = this.bool(o != op.Ne)
 		} else if (k == kind.String && eqs || k == kind.Union && !this.thin(t)) {
-			r = if (k == kind.String) this.strEq(x, y) else this.unionEq(x, y, t)
+			r = if (k == kind.String) this.strEq(x, y) else if (!this.strOrNull(t)) this.unionEq(x, y, t)
+				else if (a.t == kind.Null || b.t == kind.Null) this.none({ v: if (a.t == kind.Null) y else x, t: t })
+				else this.strOrNullEq({ v: x, t: t }, { v: y, t: t })
 			if (o == op.Ne) {
 				r = this.not(r)
 			}
@@ -3548,6 +3641,12 @@ class Emitter {
 		this.jump(join)
 		this.start(join)
 		return this.ir().load(this.i1, r, false)
+	}
+
+	/// Whether strOrNull x and y are both null or equal strings, compared with their tags taken off, null's "".
+	private strOrNullEq(x: V, y: V): Value {
+		const bare = (s: V) => this.moved(s.v, this.ir().select(this.none(s), this.i64Const(0), this.i64Const(-strTag)))
+		return this.ir().binary("and", this.ir().icmp("eq", this.none(x), this.none(y)), this.strEq(bare(x), bare(y)))
 	}
 
 	/// Whether unions x and y hold one value: one tag, and one string or float by value, else the same bits and ref.
@@ -3649,8 +3748,9 @@ class Emitter {
 		this.facts.names = names.join(" ")
 	}
 
-	/// The classes held by value: each of which no instance is touched, of no C header or builtin/, with no field
-	/// embedded or a T[n] and at most tune.refs holding a ref, embedded in none, and none holding itself.
+	/// The classes, tuples and objects held by value: each of which no instance is touched, a class of no C header or
+	/// builtin/, with no field embedded or a T[n] and at most tune.refs holding a ref, embedded in none, and none
+	/// holding itself.
 	private inlines(): HashMap[i32, bool] {
 		const p = this.p
 		const r = new HashMap[i32, bool]()
@@ -3661,13 +3761,12 @@ class Emitter {
 			for (const s of slots.filter(s => s.embed)) {
 				embedded.push(this.norm(s.t))
 			}
-			const path = p.modules[p.decls[p.a(t)].module].path
+			const path = if (p.kind(t) == kind.Named) p.modules[p.decls[p.a(t)].module].path else null
 			const refs = slots.filter(s => {
 				const k = this.kindOf(s.t)
 				return k == kind.String || k > kind.Float
 			}).length
-			if (!builtin(path)
-				&& endsWith(path, ".bob")
+			if ((path == null || !builtin(path) && endsWith(path, ".bob"))
 				&& !this.facts.touched.has(t)
 				&& !slots.some(s => s.embed || this.kindOf(s.t) == kind.FixedArray)
 				&& refs <= this.o.tune.refs) {
@@ -3691,7 +3790,7 @@ class Emitter {
 		return r
 	}
 
-	/// Whether class t holds an instance of class of by value, as classes r are held, through none of the classes seen.
+	/// Whether t holds an instance of of by value, as the types r are held, through none of the types seen.
 	private nests(t: i32, of: i32, r: HashMap[i32, bool], seen: i32[]): bool {
 		seen.push(t)
 		return this.layout(t).some(s => {
@@ -3717,16 +3816,17 @@ class Emitter {
 		}
 	}
 
-	/// Whether t is a class held by value.
+	/// Whether t is a class, tuple or object held by value.
 	private inlined(t: i32): bool { return this.facts.phase == "learned" && this.facts.inline.has(this.norm(t)) }
 
-	/// Notes the class of t, or of each member of a union t, as one an instance of which is touched (see Facts).
+	/// Notes the class, tuple or object t, or each member of a union t, as one an instance of which is touched (see
+	/// Facts).
 	private touch(t: i32) {
 		if (this.facts.phase == "none") {
 			return
 		}
 		const n = this.norm(t)
-		if (this.p.kind(n) == kind.Named) {
+		if (composite(this.p.kind(n))) {
 			if (this.inlined(n)) {
 				throw new CompileError(`emit: ${showType(this.p, n)} touched only once learned`)
 			}
@@ -4488,7 +4588,7 @@ class Emitter {
 			case kind.Null, kind.Bool: this.i1
 			case kind.F32: this.b.f32()
 			case kind.F64, kind.Float: this.b.f64()
-			case kind.Union: if (this.thin(n)) this.ref else this.unionTy
+			case kind.Union: if (this.thin(n)) this.ref else if (this.strOrNull(n)) this.stringTy else this.unionTy
 			case kind.String: this.stringTy
 			case kind.Optional: this.b.struct([this.ll(this.p.a(n)), this.i1])
 			default: if (kind.isInt(k)) this.b.int(kind.width(k) as u32) else this.ref
@@ -4541,9 +4641,9 @@ class Emitter {
 	}
 
 	/// The fields of a class instance, object, tuple or interface, in order, their types as declared; while learning, the
-	/// class noted as laid out.
+	/// type noted as laid out.
 	private layout(t: i32): Slot[] {
-		if (this.p.kind(t) == kind.Named && this.facts.phase == "learning") {
+		if (this.facts.phase == "learning" && composite(this.p.kind(t))) {
 			this.facts.classes.set(this.norm(t), this.norm(t))
 		}
 		return this.facts.layouts.get(t) ?? put(this.facts.layouts, t, this.slots(t))
@@ -4615,7 +4715,7 @@ class Emitter {
 		const word = () => this.debugOf(kind.U64)
 		const any = b.debugPointer(0, false)
 		const record = (t: IrType, names: string[], fields: u64[]) => b.debugStruct(name, t, names, _ => fields)
-		const thin = if (k == kind.Union && this.thin(n)) p.members(n).find(m => m != kind.Null) else null
+		const thin = if (k == kind.Union && (this.thin(n) || this.strOrNull(n))) this.other(n) else null
 		// DW_ATE_boolean 0x02, signed 0x05, unsigned 0x07, float 0x04.
 		const d = if (thin != null) b.debugNamed(`${this.display(thin)} | null`, this.debugOf(thin))
 			else if (k == kind.Bool || k == kind.Null) b.debugBasic(name, this.i1, 0x02)
@@ -4636,7 +4736,8 @@ class Emitter {
 
 	/// The debugger's type of a value of t as a field or element holds it (stored): a packed union's of its size alone.
 	private debugStored(t: i32): u64 {
-		return if (this.packed(t) && !this.thin(t)) this.opaque(t, this.stored(t)) else this.debugOf(t)
+		const words = this.packed(t) && !this.thin(t) && !this.strOrNull(t)
+		return if (words) this.opaque(t, this.stored(t)) else this.debugOf(t)
 	}
 
 	/// The debugger's type of t held as ir, of its size alone.
@@ -4650,7 +4751,7 @@ class Emitter {
 	private zero(t: i32): Value {
 		const n = this.norm(t)
 		const k = this.p.kind(n)
-		if (k == kind.Union && !this.thin(n)) {
+		if (k == kind.Union && !this.thin(n) && !this.strOrNull(n)) {
 			const z = if (this.holds(n, kind.Null)) kind.Null else this.p.members(n)[0]
 			return this.b.constStruct([this.tag(z), this.i64Const(0), this.b.constZero(this.ref)])
 		}
@@ -4719,6 +4820,10 @@ const results = 2
 const unwinding = ["bober_throw", "bober_set_lets_init", "bober_test", "bober_subtest"]
 /// The most types branchTag or tagIn compares a tag with one by one.
 const few = 4
+/// The bytes in its frame a C function's wrapper copies a string arg into, unless longer (cFunction).
+const cBuf = 256
+/// The top byte of a strOrNull string's ref, its tag.
+const strTag = (1 as i64) << 56
 
 /// The names of the kinds from Array on, as keys name them.
 const rows = ["Array", "Optional", "Rest", "Embed", "FixedArray", "Tuple", "Union", "Object", "Func", "Named", "Param",
@@ -4726,6 +4831,8 @@ const rows = ["Array", "Optional", "Rest", "Embed", "FixedArray", "Tuple", "Unio
 
 /// What LLVM calls an op, an instruction or a comparison predicate, give or take a prefix: its name in lower case.
 function mnemonic(o: Opcode): string { return chr(op.names[o][0] + 0x20) + op.names[o].slice(1, op.names[o].length) }
+/// Whether a value of kind k is a struct of fields: a class instance, tuple or object.
+function composite(k: i32): bool { return k == kind.Named || k == kind.Tuple || k == kind.Object }
 function isNumber(k: i32): bool { return kind.isInt(k) || kind.isFloat(k) || k == kind.Bool }
 
 /// v, kept as what m has for k: a memo's the first time, as `m.get(k) ?? put(m, k, ...)`.

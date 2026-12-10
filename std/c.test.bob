@@ -1,7 +1,7 @@
 import * as c from "./c"
 import { atoi, div, div_t, free, labs, ldiv, strtod } from "stdlib.h" @Deterministic
 import { ldexpf, M_PI } from "math.h" @Deterministic
-import { memcpy, memset, strdup, strlen } from "string.h" @Deterministic
+import { memcpy, memset, strcmp, strdup, strlen } from "string.h" @Deterministic
 import { in_addr, inet_ntoa, INADDR_LOOPBACK } from "arpa/inet.h" @Deterministic
 
 test "strings go to C and back" {
@@ -14,6 +14,12 @@ test "strings go to C and back" {
 
 test "a pointer param takes a string, its NULs too, or an array, of strings too" {
 	assert strlen("héllo") == 6 && strlen("a\0b") == 1
+	let long = ""
+	for (const _ of 1 ... 300) {
+		long += "x" // past what a string is copied into the frame for
+	}
+	assert strlen(long) == 300 && strcmp(long, long + "y") < 0 && strcmp("y", long) > 0 && strcmp(long, long) == 0
+	assert strlen(long.slice(0, 255)) == 255 && strlen(long.slice(0, 256)) == 256 // at the frame's edge
 	const end = new u64[](1)
 	assert strtod("2.5x", end) == 2.5 && end[0] != 0
 	assert strtod("2.5x", ["C changes"]) == 2.5

@@ -2621,7 +2621,7 @@ class Gen {
 		const l = if (isTok(named, "ident")) this.localOf(named) else null
 		if (d != null && this.prog.decls[d!].kind != decl.Var) {
 			this.taint(d!)
-			this.args(f, args)
+			this.args(f, args, (this.prog.decls[d!].mods & decl.Extern) != 0)
 			this.op(op.Call, this.ref(d!), this.typeArgs(d!, callee))
 			this.spellArgs(callee)
 			return r
@@ -2696,8 +2696,8 @@ class Gen {
 	}
 
 	/// Pushes args as the params of function f take them: converted, a left-out one Missing, and those of a rest param
-	/// in an array.
-	private args(f: Type, args: Node[]) {
+	/// in an array; to an extern one's union param, a string as is, which emit passes unboxed (cStrings).
+	private args(f: Type, args: Node[], extern = false) {
 		const n = f.types?.length ?? 0
 		for (const i of 0 ... n - 1) {
 			const t = f.types![i]
@@ -2706,6 +2706,8 @@ class Gen {
 				this.spread(op.Array, t, rest, (q: Node, j: i32) => this.value(q, element(t, 0)!))
 			} else if (i >= args.length) {
 				this.op(op.Missing, this.prog.type(kind.Optional, this.ty(t)))
+			} else if (extern && textual(args[i].type!) && t.kind == "union") {
+				this.expr(args[i])
 			} else {
 				this.value(args[i], t)
 			}

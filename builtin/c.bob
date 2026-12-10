@@ -10,16 +10,6 @@ export function malloc(n: u64): u64 { return bober_malloc(n) }
 /// Frees p, from malloc; nothing if 0.
 export function free(p: u64) { bober_free(p) }
 
-/// s and a NUL, in memory from C's malloc, for the caller to free.
-function toCN(s: string): u64 {
-	const p = addr(s)
-	const n = lenAt(p) as u64
-	const q = bober_malloc(n + 1)
-	memcpy(q, bytesAt(p), n)
-	store[u8](q + n, 0)
-	return q
-}
-
 /// The bytes at p up to its NUL. Traps if p is 0.
 export function fromC(p: u64): string {
 	if (p == 0) {
@@ -33,8 +23,9 @@ export function fromC(p: u64): string {
 }
 
 /// What C is given for the argument of a pointer param, a union's bits and ref: of kind 1, a string boxed in ref, a
-/// copy of its bytes and a NUL; of kind 2, an array: its elements; of kind 3, a string[]: its strings' addresses and
-/// a 0, then the strings as kind 1's, in one block, which C may change; else bits. cDone frees the copies.
+/// copy of its bytes and a NUL, cStr's; of kind 2, an array: its elements; of kind 3, a string[]: its strings'
+/// addresses and a 0, then the strings as kind 1's, in one block, which C may change; else bits. cDone frees the
+/// copies.
 export function cPtr(kind: i32, bits: u64, ref: Ref): u64 {
 	if (kind == 3) {
 		const a = deref(ref)
@@ -57,11 +48,28 @@ export function cPtr(kind: i32, bits: u64, ref: Ref): u64 {
 		store[u64](p + ((8 * n) as u64), 0)
 		return p
 	}
-	return if (kind == 1) toCN(load[string](deref(ref))) else if (kind == 2) elements(deref(ref)) else bits
+	return if (kind == 1) cStr(load[string](deref(ref)), 0, 0) else if (kind == 2) elements(deref(ref)) else bits
 }
 
 export function cDone(kind: i32, p: u64) {
 	if (kind == 1 || kind == 3) {
 		bober_free(p)
+	}
+}
+
+/// What C is given for a string passed to a pointer param as a string, not boxed in a union: its bytes and a NUL, at
+/// buf, of size bytes in the caller's frame, if they fit, else in memory from C's malloc, which cStrDone frees.
+export function cStr(s: string, buf: u64, size: u64): u64 {
+	const p = addr(s)
+	const n = lenAt(p) as u64
+	const q = if (n < size) buf else bober_malloc(n + 1)
+	memcpy(q, bytesAt(p), n)
+	store[u8](q + n, 0)
+	return q
+}
+
+export function cStrDone(q: u64, buf: u64) {
+	if (q != buf) {
+		bober_free(q)
 	}
 }

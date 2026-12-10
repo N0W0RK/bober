@@ -1,4 +1,5 @@
 import { addr, sizeOf, zero } from "../builtin/mem"
+import { HashMap } from "../std/collections/hashmap"
 
 class Square {
 	side: f64
@@ -379,6 +380,42 @@ class Held[T] {
 		this.v = v
 		return w
 	}
+}
+
+/// s, as it makes its way through a wider union and back.
+function through(s: string | null): string | null {
+	const w: string | i32 | null = s
+	const q: string | Square | i64 | null = w as (string | null)
+	return q as (string | null)
+}
+
+test "a union of null and a string is the string, its ref tagged, null apart from the empty one" {
+	const long = "a string longer than fifteen bytes"
+	const xs: (string | null)[] = [null, "", "short", long, long.slice(2, 20)]
+	assert xs[0] == null && xs[1] != null && xs[1] == "" && xs[0] != ""
+	assert xs[2] == "short" && xs[3] == long && xs[4] == "string longer than"
+	for (const x of xs) {
+		assert through(x) == x
+		assert (x == null) == !(x instanceof string)
+		assert (x ?? "none") == (if (x == null) "none" else x!)
+		const s = switch (x) {
+			case null: "null"
+			case string: `<${x}>`
+		}
+		assert s == (if (x == null) "null" else `<${x}>`)
+	}
+	assert xs.filter(x => x != null).map(x => x!.length) == [0, 5, 34, 18]
+	const zs: (string | null)[] = new (string | null)[](3)
+	zs[1] = long
+	assert zs[0] == null && zs[1] == long && zs[2] == null
+	const o: { s: string | null } = { s: "" }
+	assert o.s != null && o.s! == ""
+	o.s = null
+	assert o.s == null
+	const m = new HashMap[string, string]()
+	m.set("k", long)
+	assert m.get("k") == long && m.get("j") == null
+	assert `${xs[0]} ${xs[2]}` == "null short"
 }
 
 test "a field of what a union's members hold at other types is read by name" {
