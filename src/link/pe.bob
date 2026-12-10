@@ -8,7 +8,7 @@ import { addend } from "./arm64"
 import { decimal, le, pad, str, u } from "./bytes"
 import { Format, Image } from "./link"
 import { Abs64, Call, Code, Const, Data, Fixup, Global, Image32, Init, Local, Object, Page, PageOff, Rel32, Section,
-	SlotPage, SlotPageOff, SlotRel32, Symbol, Unwind, Weak, Zero, own } from "./object"
+	Sink, SlotPage, SlotPageOff, SlotRel32, Symbol, Unwind, Weak, Zero, own } from "./object"
 
 /// The room the writer needs before the first linked address: a page of the largest the linker uses, as a section
 /// starts at a page and the headers are less.
@@ -64,8 +64,8 @@ const REL_BASED_DIR64: u64 = 10
 
 /// The COFF object bytes, read from the file name, as an Object. The sections not linked, as the linker's directives
 /// and debug information, are dropped with their relocations. A section named `.text$a` is a `.text` section of order
-/// `a`: those of one name are laid out together, by their order.
-function read(name: string, bytes: string): Object throws CompileError {
+/// `a`: those of one name are laid out together, by their order. The sections' bytes are put in sink.
+function read(name: string, bytes: string, sink: Sink): Object throws CompileError {
 	const machine = if (bytes.length < 20) 0 else u(bytes, 0, 2)
 	if (machine != AMD64 && machine != ARM64 || u(bytes, 16, 2) != 0) {
 		throw new CompileError(`${name}: not an x86-64 or arm64 COFF object`)
@@ -82,6 +82,7 @@ function read(name: string, bytes: string): Object throws CompileError {
 	// Per section of the file, from 1, its index in o, -1 if it is not linked; and its COMDAT selection and the section
 	// that one associates it with.
 	const index: i32[] = [-1]
+	const held: string[] = []
 	const selection = new u64[](count + 1)
 	const associate = new i32[](count + 1)
 	for (const i of 0 ... count - 1) {
@@ -104,7 +105,7 @@ function read(name: string, bytes: string): Object throws CompileError {
 		if (s.kind != Zero && at + size > (bytes.length as u64)) {
 			throw new CompileError(`${name}: section ${full} is truncated`)
 		}
-		s.bytes = if (s.kind == Zero) "" else bytes.slice(at as i32, (at + size) as i32)
+		held.push(if (s.kind == Zero) "" else bytes.slice(at as i32, (at + size) as i32))
 		index.push(o.sections.length)
 		o.sections.push(s)
 	}
@@ -190,7 +191,7 @@ function read(name: string, bytes: string): Object throws CompileError {
 			const off = u(bytes, p, 4)
 			const rec = u(bytes, p + 4, 4) as i32
 			const rt = u(bytes, p + 8, 2)
-			const [k, a] = fixup(x64, rt, s.bytes, off as i32)
+			const [k, a] = fixup(x64, rt, held[index[i]], off as i32)
 			if (k == 255) {
 				continue
 			}
@@ -211,6 +212,9 @@ function read(name: string, bytes: string): Object throws CompileError {
 			}
 			s.fixups.push(new Fixup(off, kind as u8, if (s.name == ".llvm_stackmaps") own(o, sym) else sym, a))
 		}
+	}
+	for (const k of 0 ... o.sections.length - 1) {
+		sink.put(o.sections[k], held[k])
 	}
 	return o
 }

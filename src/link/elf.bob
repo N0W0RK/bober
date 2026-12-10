@@ -10,8 +10,8 @@ import { CompileError } from "../error"
 import { le, relr, str, u, zeros } from "./bytes"
 import { Format, Image, Segment, stretch } from "./link"
 import { Abs64, Call, Code, Const, Data, Debug, Desc, Fixup, Global, Image32, Image64, Init, Local, Object, Page,
-	PageOff, Rel32, Rel64, Section, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32, Unwind, Weak, Zero,
-	own } from "./object"
+	PageOff, Rel32, Rel64, Section, Sink, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32, Unwind, Weak,
+	Zero, own } from "./object"
 
 /// The room the writer needs before the first linked address: the ELF header and 10 program headers, a PT_LOAD per
 /// segment, of at most 5 (link.bob's keptRegions), and one for the loader's tables, PT_DYNAMIC, PT_TLS, PT_GNU_EH_FRAME
@@ -149,8 +149,8 @@ const DT_RELRENT: u64 = 37
 /// in ascending N, before those of `.init_array`. A thread-local the code reaches through a descriptor has one in a
 /// section `.tlsdesc` the reader adds, per symbol and addend, of a local symbol the code's fixups refer to. x86-64's
 /// is what `__tls_get_addr` takes, the image's number and the offset in a thread's copy, which is 0 in the one of the
-/// copy itself.
-function read(name: string, bytes: string): Object throws CompileError {
+/// copy itself. The sections' bytes are put in sink.
+function read(name: string, bytes: string, sink: Sink): Object throws CompileError {
 	if (bytes.length < 64
 		|| bytes.slice(0, 7) != ident
 		|| u(bytes, 16, 2) != ET_REL
@@ -166,8 +166,10 @@ function read(name: string, bytes: string): Object throws CompileError {
 	const sh = (i: u64, field: i32, n: i32) => u(bytes, shoff + 64 * (i as i32) + field, n)
 	const strings = sh(u(bytes, 62, 2), 24, 8) as i32
 	const o = new Object(name, if (u(bytes, 18, 2) == EM_X86_64) "x86_64" else "arm64")
-	// Per section of the file, its index in o, -1 if it is not loaded.
+	// Per section of the file, its index in o, -1 if it is not loaded; per one of o, where the file has its bytes, -1 if
+	// nowhere.
 	const index: i32[] = []
+	const from: i32[] = []
 	let symtab: u64 = 0
 	for (const i of 0 ... count - 1) {
 		const k = i as u64
@@ -196,7 +198,7 @@ function read(name: string, bytes: string): Object throws CompileError {
 		}
 		s.align = if (debug) 1 else max(sh(k, 48, 8), 1)
 		s.size = size
-		s.bytes = if (sht == SHT_NOBITS) "" else bytes.slice(at as i32, (at + size) as i32)
+		from.push(if (sht == SHT_NOBITS) -1 else at as i32)
 		index.push(o.sections.length)
 		o.sections.push(s)
 	}
@@ -295,12 +297,17 @@ function read(name: string, bytes: string): Object throws CompileError {
 		}
 	}
 	for (const s of if (undebugged) o.sections.filter(s => s.kind == Debug) else []) {
-		s.bytes = ""
 		s.size = 0
 		s.fixups = []
 	}
+	for (const i of 0 ... from.length - 1) {
+		const s = o.sections[i]
+		if (from[i] >= 0) {
+			sink.put(s, bytes, from[i], s.size as i32)
+		}
+	}
 	if (tls.size > 0) {
-		tls.bytes = zeros(tls.size as i32)
+		sink.put(tls, zeros(tls.size as i32))
 		o.sections.push(tls)
 	}
 	return o

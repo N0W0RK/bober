@@ -8,7 +8,10 @@ import { arm64 } from "./arm64"
 import { Bytes, le, mapped, store, zeros } from "./bytes"
 import { elf } from "./elf"
 import { Linker } from "./link"
-import { Call, Code, Fixup, Global, Local, Object, Rel32, Section, Symbol, Unwind, Weak } from "./object"
+import { Call, Code, Fixup, Global, Local, Object, Rel32, Section, Sink, Symbol, Unwind, Weak } from "./object"
+
+/// What the tests' objects have their sections' bytes in, which their linkers share.
+let data = new Sink()
 
 /// The file of the image l links.
 function file(l: Linker): Bytes throws CompileError {
@@ -21,7 +24,7 @@ function file(l: Linker): Bytes throws CompileError {
 function text(name: string): Object {
 	const s = new Section("text", Code)
 	s.align = 4
-	s.bytes = zeros(8)
+	data.put(s, zeros(8))
 	s.size = 8
 	const o = new Object(name, "arm64")
 	o.sections = [s]
@@ -57,22 +60,22 @@ function symbols(d: Bytes): [string, string] {
 }
 
 test "a kept image's symbol table has each unit's symbols, in their sections, those of one it holds as it had them" {
-	const l = new Linker(arm64, elf, new Bytes())
+	const l = new Linker(arm64, elf, new Bytes(), data)
 	l.add(text("f"))
 	const d = file(l)
 	const [first, entries] = symbols(d)
-	const again = new Linker(arm64, elf, new Bytes(mapped(d)))
+	const again = new Linker(arm64, elf, new Bytes(mapped(d)), data)
 	again.add(text("g"))
 	const [second, more] = symbols(file(again))
 	assert first == "f" && second == "f g" && more.slice(0, entries.length) == entries
 }
 
 test "a symbol's entry is in the section its header says, of a kept image too, where an object cuts it anew" {
-	const l = new Linker(arm64, elf, new Bytes())
+	const l = new Linker(arm64, elf, new Bytes(), data)
 	l.add(text("f"))
-	const again = new Linker(arm64, elf, new Bytes(mapped(file(l))))
+	const again = new Linker(arm64, elf, new Bytes(mapped(file(l))), data)
 	const eh = new Section(".eh_frame", Unwind)
-	eh.bytes = le(12, 4) + zeros(12)
+	data.put(eh, le(12, 4) + zeros(12))
 	eh.size = 16
 	const u = new Object("u", "arm64")
 	u.sections = [eh]
@@ -86,12 +89,12 @@ test "the unwinder's table leaves out an empty function's FDE, which would hide 
 	// A CIE of pcs pcrel sdata4, and the FDEs of g, its 8 bytes, and of f, empty, at its address.
 	const fde = (at: u64, range: u64) => le(16, 4) + le(at + 4, 4) + zeros(4) + le(range, 4) + zeros(4)
 	const eh = new Section(".eh_frame", Unwind)
-	eh.bytes = le(16, 4) + zeros(4) + "\x01zR\0\x01\x7c\x1e\x01\x1b\0\0\0" + fde(20, 8) + fde(40, 0)
+	data.put(eh, le(16, 4) + zeros(4) + "\x01zR\0\x01\x7c\x1e\x01\x1b\0\0\0" + fde(20, 8) + fde(40, 0))
 	eh.size = 60
 	eh.fixups = [new Fixup(28, Rel32, 0, 0), new Fixup(48, Rel32, 1, 0)]
 	code.sections.push(eh)
 	code.symbols.push(new Symbol("f", Global, 0))
-	const l = new Linker(arm64, elf, new Bytes())
+	const l = new Linker(arm64, elf, new Bytes(), data)
 	l.add(code)
 	const d = file(l)
 	let ph = d.get(32, 8)
@@ -111,7 +114,7 @@ test "a stack map's fixup names its own function, though another object's defini
 	b.at(b.block(f))
 	b.call(b.fn(b.void(), [r]), g, [b.param(f, 0)])
 	b.ret(b.param(f, 0))
-	const o = elf.read("m.o", b.object())
+	const o = elf.read("m.o", b.object(), data)
 	const maps = o.sections.filter(s => s.name == ".llvm_stackmaps")
 	assert maps.length == 1
 	const own = o.symbols[maps[0].fixups[0].symbol]
@@ -136,17 +139,17 @@ test "a call's stack map leaves out the refs whose definition does not dominate 
 	b.ret(b.call(b.fn(r, []), make, []))
 	b.at(use)
 	b.ret(v)
-	assert elf.read("m.o", b.object()).sections.every(s => s.name != ".llvm_stackmaps")
+	assert elf.read("m.o", b.object(), data).sections.every(s => s.name != ".llvm_stackmaps")
 }
 
 /// An object named name of size bytes of code, which defines name there, and of an FDE of it.
 function unwound(name: string, size: u64): Object {
 	const o = text(name)
-	o.sections[0].bytes = zeros(size as i32)
+	data.put(o.sections[0], zeros(size as i32))
 	o.sections[0].size = size
 	const eh = new Section(".eh_frame", Unwind)
-	eh.bytes = le(16, 4) + zeros(4) + "\x01zR\0\x01\x7c\x1e\x01\x1b\0\0\0" + le(16, 4) + le(24, 4) + zeros(4)
-		+ le(size, 4) + zeros(4)
+	data.put(eh, le(16, 4) + zeros(4) + "\x01zR\0\x01\x7c\x1e\x01\x1b\0\0\0" + le(16, 4) + le(24, 4) + zeros(4)
+		+ le(size, 4) + zeros(4))
 	eh.size = 40
 	eh.fixups = [new Fixup(28, Rel32, 0, 0)]
 	o.sections.push(eh)
@@ -178,7 +181,7 @@ function unwinder(d: Bytes, pc: u64): u64 {
 }
 
 test "a kept image's unwinder's table, continued, finds each function's FDE, and none of a function it no longer has" {
-	let l = new Linker(arm64, elf, new Bytes())
+	let l = new Linker(arm64, elf, new Bytes(), data)
 	for (const i of 0 ... 19) {
 		l.add(unwound(`f${i}.0`, 8))
 		l.export(`f${i}.0`)
@@ -191,7 +194,7 @@ test "a kept image's unwinder's table, continued, finds each function's FDE, and
 	store(f, image.bytes)
 	for (const step of 1 ... 60) {
 		const was = image.exports
-		l = new Linker(arm64, elf, new Bytes(f.map()))
+		l = new Linker(arm64, elf, new Bytes(f.map()), data)
 		const i = step * 7 % 20
 		l.remove(l.objects().find(o => startsWith(o, `f${i}.`))!)
 		l.add(unwound(`f${i}.${step}`, 8 * (1 + (step as u64) % 7)))
@@ -214,7 +217,7 @@ test "a kept image's symbol table names the units' symbols, local ones too, but 
 	// Unit name, defining defines, a local symbol and a mark, of a call to calls if not "".
 	const unit = (name: string, defines: string, calls: string) => {
 		const o = text(name)
-		o.sections[0].bytes = if (calls != "") "\x00\x00\x00\x94\xc0\x03\x5f\xd6" else zeros(8)
+		data.put(o.sections[0], if (calls != "") "\x00\x00\x00\x94\xc0\x03\x5f\xd6" else zeros(8))
 		o.symbols = [new Symbol(`loc_${name}`, Local, 0, 4), new Symbol(defines, Global, 0),
 			new Symbol(`~m${defines}`, Weak, 0)]
 		if (calls != "") {
@@ -249,16 +252,16 @@ test "a kept image's symbol table names the units' symbols, local ones too, but 
 		sort(out)
 		return `${out.join(" ")} outside ${outside}`
 	}
-	const l = new Linker(arm64, elf, new Bytes())
+	const l = new Linker(arm64, elf, new Bytes(), data)
 	l.add(unit("f@1", "f", ""))
 	l.add(unit("h@1", "h", "f"))
 	const d1 = file(l)
-	const l2 = new Linker(arm64, elf, new Bytes(mapped(d1)))
+	const l2 = new Linker(arm64, elf, new Bytes(mapped(d1)), data)
 	l2.remove("f@1")
 	l2.add(unit("f@2", "f", ""))
 	l2.add(unit("g@1", "g", "h"))
 	const d2 = file(l2)
-	const l3 = new Linker(arm64, elf, new Bytes(mapped(d2)))
+	const l3 = new Linker(arm64, elf, new Bytes(mapped(d2)), data)
 	l3.remove("h@1")
 	l3.add(unit("h@2", "h", "g"))
 	const d3 = file(l3)
@@ -269,14 +272,14 @@ test "a kept image's symbol table names the units' symbols, local ones too, but 
 }
 
 test "a link that grows a section but starts none elsewhere leaves the entries of the units held as they are" {
-	const l = new Linker(arm64, elf, new Bytes())
+	const l = new Linker(arm64, elf, new Bytes(), data)
 	l.add(text("f"))
 	const d = file(l)
 	// f's entry, the first after the null one, said to be of another section, which only a link reading it rights.
 	const f = d.get(d.get(40, 8) + 64 * table(d) + 24, 8) + 24
 	const shndx = d.get(f + 6, 2)
 	d.put(f + 6, shndx + 1, 2)
-	const again = new Linker(arm64, elf, new Bytes(mapped(d)))
+	const again = new Linker(arm64, elf, new Bytes(mapped(d)), data)
 	again.add(text("g"))
 	const e = file(again)
 	const [held, added] = [e.get(f + 6, 2), e.get(f + 24 + 6, 2)]
@@ -284,12 +287,12 @@ test "a link that grows a section but starts none elsewhere leaves the entries o
 }
 
 test "a kept image's unwinder's table, continued without the first function, is as it was but its entry" {
-	const l = new Linker(arm64, elf, new Bytes())
+	const l = new Linker(arm64, elf, new Bytes(), data)
 	for (const i of 0 ... 15) {
 		l.add(unwound(`f${i}`, 8))
 		l.export(`f${i}`)
 	}
-	const again = new Linker(arm64, elf, new Bytes(mapped(file(l))))
+	const again = new Linker(arm64, elf, new Bytes(mapped(file(l))), data)
 	again.remove("f0")
 	const image = again.link()
 	elf.write(image)

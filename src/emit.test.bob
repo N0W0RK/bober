@@ -15,7 +15,7 @@ import { split } from "../std/string"
 import * as process from "../std/process"
 import { ld, runtime, shared } from "./bober"
 import { elf } from "./link/elf"
-import { Global, Local } from "./link/object"
+import { Global, Local, Sink } from "./link/object"
 import { Set } from "../std/collections/set"
 
 /// Where the running test writes its programs, a directory of its own, by the number of its TMPDIR, that tests running
@@ -58,7 +58,7 @@ function run(name: string, src: string, lib: string = "", tests: bool = false): 
 				writeFile(units[units.length - 1], objects[n])
 				// what a unit but the glue defines is under its key, a global once in the program
 				for (const s of elf.read(keys[n],
-					objects[n]).symbols.filter(s => s.section >= 0 && s.binding != Local)) {
+					objects[n], new Sink()).symbols.filter(s => s.section >= 0 && s.binding != Local)) {
 					if (n > 0 && !startsWith(s.name, under(keys[n])) && !startsWith(s.name, "bober.str.")
 						|| s.binding == Global && globals.has(s.name)) {
 						strays.push(`${keys[n]}: ${s.name}`)
@@ -820,7 +820,7 @@ function main() {
 		emit(p, m, b, { main: m, tests: false, tune: new Tune() })
 		b.emit(`${dir()}/known.o`, false)
 		// each function or global of the module defined, by its name in it
-		const fns = elf.read("known", readFile(`${dir()}/known.o`)!).symbols
+		const fns = elf.read("known", readFile(`${dir()}/known.o`)!, new Sink()).symbols
 			.filter(s => s.section >= 0 && startsWith(s.name, `${dir()}/known.bob^`) && !endsWith(s.name, ":pos"))
 			.map(s => s.name.slice(indexOf(s.name, ":") + 1, s.name.length))
 		sort(fns)

@@ -11,7 +11,7 @@ import { CompileError } from "../error"
 import { Bytes, be, big, le, pad, sha256, str, u, zeros } from "./bytes"
 import { Format, Image, stretch } from "./link"
 import { Abs64, Call, Code, Const, Data, Debug, Desc, Fixup, Global, Image32, Image64, Init, Local, Object, Page,
-	PageOff, Rel32, Rel64, Section, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Unwind, Weak, Zero,
+	PageOff, Rel32, Rel64, Section, Sink, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Unwind, Weak, Zero,
 	own } from "./object"
 
 /// The room the writer needs before the first linked address, for the Mach-O header and its load commands; write
@@ -115,8 +115,8 @@ const id = "image.dylib"
 /// `__LD,__compact_unwind`, of which arm64's is made FDEs (frames), and the debug ones but `__DWARF,__debug_*`. A
 /// section's name is without its segment, a Debug one's that of ELF's. The fixups of a Debug section are as ELF's; if
 /// one is of a relocation it has none of, or the compile unit's offset of its abbreviations has none, as clang's has
-/// not without MachORelocatableDwarf, those sections are empty.
-function read(name: string, bytes: string): Object throws CompileError {
+/// not without MachORelocatableDwarf, those sections are empty. The sections' bytes are put in sink.
+function read(name: string, bytes: string, sink: Sink): Object throws CompileError {
 	const cmds = commands(name, bytes, MH_OBJECT)
 	const cpu = u(bytes, 4, 4)
 	if (cpu != CPU_TYPE_ARM64 && cpu != CPU_TYPE_X86_64) {
@@ -124,9 +124,10 @@ function read(name: string, bytes: string): Object throws CompileError {
 	}
 	const x64 = cpu == CPU_TYPE_X86_64
 	const o = new Object(name, if (x64) "x86_64" else "arm64")
-	// Per section of the file, where its header is, and its index in o, -1 if it is dropped.
+	// Per section of the file, where its header is, and its index in o, -1 if it is dropped; per one of o, its bytes.
 	const shdrs: i32[] = []
 	const index: i32[] = []
+	const held: string[] = []
 	let symtab = 0
 	for (const [cmd, at] of cmds) {
 		if (cmd == LC_SEGMENT_64) {
@@ -164,7 +165,7 @@ function read(name: string, bytes: string): Object throws CompileError {
 		// pointers, though clang aligns it to 1.
 		s.align = max(1 << sh(i, 52, 4), if (s.kind == Thread) 16 else if (st == S_THREAD_LOCAL_VARIABLES) 8 else 1)
 		s.size = sh(i, 40, 8)
-		s.bytes = if (zero) "" else bytes.slice(sh(i, 48, 4) as i32, (sh(i, 48, 4) + s.size) as i32)
+		held.push(if (zero) "" else bytes.slice(sh(i, 48, 4) as i32, (sh(i, 48, 4) + s.size) as i32))
 		index.push(o.sections.length)
 		o.sections.push(s)
 	}
@@ -253,7 +254,7 @@ function read(name: string, bytes: string): Object throws CompileError {
 			// from the field's address for a section, and from its end for x86-64's symbol.
 			const shift = 64 - 8 * (r.size as i32)
 			let a = if (!x64 && r.rt != ARM64_RELOC_UNSIGNED) r.addend
-				else ((u(sec.bytes, r.at as i32, r.size as i32) << shift) as i64) >> shift
+				else ((u(held[k], r.at as i32, r.size as i32) << shift) as i64) >> shift
 			a -= r.from
 			if (r.pcrel && !r.ext) {
 				a += (sh(i, 32, 8) + r.at) as i64
@@ -288,25 +289,32 @@ function read(name: string, bytes: string): Object throws CompileError {
 				a))
 		}
 		if (x64 && sec.kind == Unwind) {
-			fdes(o, bytes, shdrs, index, base, i)
+			fdes(o, bytes, held[k], shdrs, index, base, i)
 		} else if (sec.name == "__compact_unwind") {
-			o.sections[k] = frames(sec)
+			const [cu, b] = frames(sec, held[k])
+			o.sections[k] = cu
+			held[k] = b
 		}
 	}
 	const unrelocated = o.sections.some(s => s.name == ".debug_info" && !s.fixups.some(f => f.at == 8))
-	for (const s of if (undebugged || unrelocated) o.sections.filter(s => s.kind == Debug) else []) {
-		s.bytes = ""
-		s.size = 0
-		s.fixups = []
+	for (const k of 0 ... o.sections.length - 1) {
+		const s = o.sections[k]
+		if ((undebugged || unrelocated) && s.kind == Debug) {
+			held[k] = ""
+			s.size = 0
+			s.fixups = []
+		}
+		sink.put(s, held[k])
 	}
 	return o
 }
 
-/// The FDEs of arm64's compact unwind cu, as read, an Unwind section: of each entry of mode FRAME, with the rules
+/// The FDEs of arm64's compact unwind cu of bytes b, as read, an Unwind section and its bytes: of each entry of mode
+/// FRAME, with the rules
 /// libunwind's stepWithCompactEncodingFrame follows, that the CFA is x29 + 16, below it x30 and x29, then the pairs
 /// of registers the encoding names; each personality's CIE comes before its first FDE. An entry of mode DWARF has its
 /// FDE in `__eh_frame`, and one FRAMELESS is of a leaf, which nothing unwinds through.
-function frames(cu: Section): Section {
+function frames(cu: Section, b: string): [Section, string] {
 	const fixups = new HashMap[u64, Fixup]()
 	for (const f of cu.fixups) {
 		fixups.set(f.at, f)
@@ -315,18 +323,19 @@ function frames(cu: Section): Section {
 	s.align = 8
 	// Of each personality's symbol, -1 for none, where its CIE is.
 	const cies = new HashMap[i32, i32]()
+	let out = ""
 	// A CIE or FDE of body, after its length, padded by DW_CFA_nop to 8 bytes, as the writer's CIEs of holes need.
 	const entry = (body: string) => {
 		const n = alignUp(body.length + 4, 8) - 4
-		s.bytes += le(n as u64, 4) + body + zeros(n - body.length)
+		out += le(n as u64, 4) + body + zeros(n - body.length)
 	}
 	// DW_CFA_offset_extended: register r saved at the CFA - 8 * slot.
 	const rule = (r: i32, slot: i32) => "\x05" + le(r as u64, 1) + le(slot as u64, 1)
-	for (const e of 0 ... cu.bytes.length / 32 - 1) {
+	for (const e of 0 ... b.length / 32 - 1) {
 		// An entry: its function's address, length and encoding, and the addresses of its personality and LSDA.
 		const at = 32 * e
 		const start = fixups.get(at as u64)
-		const encoding = u(cu.bytes, at + 12, 4)
+		const encoding = u(b, at + 12, 4)
 		if (start == null || (encoding & 0x0f000000) != 0x04000000) {
 			continue
 		}
@@ -335,15 +344,15 @@ function frames(cu: Section): Section {
 			// Version 1, the augmentation, code alignment 1, data alignment -8, return address x30, and the
 			// augmentation's data: the personality's slot, 4 bytes pc-relative, and the encoding of the LSDA; then
 			// that of the code, 8 bytes pc-relative, and the CFA, sp.
-			cies.set(personality, s.bytes.length)
+			cies.set(personality, out.length)
 			if (personality >= 0) {
-				s.fixups.push(new Fixup((s.bytes.length + 19) as u64, SlotRel32, personality, 0))
+				s.fixups.push(new Fixup((out.length + 19) as u64, SlotRel32, personality, 0))
 			}
 			entry(le(0, 4) + "\x01"
 				+ (if (personality < 0) "zR\x00\x01\x78\x1e\x01"
 					else "zPLR\x00\x01\x78\x1e\x07\x9b" + le(0, 4) + "\x10") + "\x10\x0c\x1f\x00")
 		}
-		const fde = s.bytes.length
+		const fde = out.length
 		s.fixups.push(new Fixup((fde + 8) as u64, Rel64, start.symbol, start.addend))
 		const lsda = fixups.get((at + 24) as u64)
 		if (personality >= 0 && lsda != null) {
@@ -360,11 +369,11 @@ function frames(cu: Section): Section {
 				slot += 2
 			}
 		}
-		entry(le((fde + 4 - cies.get(personality)!) as u64, 4) + zeros(8) + le(u(cu.bytes, at + 8, 4), 8)
+		entry(le((fde + 4 - cies.get(personality)!) as u64, 4) + zeros(8) + le(u(b, at + 8, 4), 8)
 			+ (if (personality < 0) "\x00" else "\x08" + zeros(8)) + rules)
 	}
-	s.size = s.bytes.length as u64
-	return s
+	s.size = out.length as u64
+	return [s, out]
 }
 
 /// A relocation as read: the offset it sets, its type, whether it is relative, its size in bytes, whether it is extern,
@@ -383,10 +392,10 @@ type Reloc = {
 	minus: [i32, i64]
 }
 
-/// Adds to the fixups of x86-64's `__eh_frame`, section i of the file bytes, read as o, those its FDEs' pointers to
-/// their code and to their LSDA need: x86-64's assembler leaves those unrelocated, 8 bytes relative in the object's
-/// addresses. shdrs, index and base are read's.
-function fdes(o: Object, bytes: string, shdrs: i32[], index: i32[], base: i32, i: i32) throws CompileError {
+/// Adds to the fixups of x86-64's `__eh_frame`, section i of the file bytes, of bytes b, read as o, those its FDEs'
+/// pointers to their code and to their LSDA need: x86-64's assembler leaves those unrelocated, 8 bytes relative in the
+/// object's addresses. shdrs, index and base are read's.
+function fdes(o: Object, bytes: string, b: string, shdrs: i32[], index: i32[], base: i32, i: i32) throws CompileError {
 	const sec = o.sections[index[i]]
 	const address = (t: i32) => u(bytes, shdrs[t] + 32, 8)
 	// The sections in order of address, but those of __DWARF, which MachORelocatableDwarf has each at 0.
@@ -398,16 +407,16 @@ function fdes(o: Object, bytes: string, shdrs: i32[], index: i32[], base: i32, i
 	// A CIE or FDE is its length past these 4 bytes, then 0 for a CIE; a FDE's then its code's address, the code's
 	// length, the length of its augmentation data and that data, which is the LSDA's address if 8 bytes.
 	let p = 0
-	while (p + 25 <= sec.bytes.length) {
-		const pointers: i32[] = if (u(sec.bytes, p + 4, 4) == 0) []
-			else if (sec.bytes[p + 24] == 8) [p + 8, p + 25]
+	while (p + 25 <= b.length) {
+		const pointers: i32[] = if (u(b, p + 4, 4) == 0) []
+			else if (b[p + 24] == 8) [p + 8, p + 25]
 			else [p + 8]
 		for (const q of pointers) {
 			// The LSDA may be none, 0.
-			if (u(sec.bytes, q, 8) == 0 || fixed.has(q as u64)) {
+			if (u(b, q, 8) == 0 || fixed.has(q as u64)) {
 				continue
 			}
-			const to = address(i) + (q as u64) + u(sec.bytes, q, 8)
+			const to = address(i) + (q as u64) + u(b, q, 8)
 			const n = partitionPoint(ordered, h => u(bytes, h + 32, 8) + u(bytes, h + 40, 8) > to) as i32
 			const t = if (n < ordered.length) shdrs.indexOf(ordered[n]) else shdrs.length
 			if (t == shdrs.length || index[t] < 0 || to < address(t)) {
@@ -415,7 +424,7 @@ function fdes(o: Object, bytes: string, shdrs: i32[], index: i32[], base: i32, i
 			}
 			sec.fixups.push(new Fixup(q as u64, Rel64, base + index[t], (to - address(t)) as i64))
 		}
-		p += 4 + (u(sec.bytes, p, 4) as i32)
+		p += 4 + (u(b, p, 4) as i32)
 	}
 }
 

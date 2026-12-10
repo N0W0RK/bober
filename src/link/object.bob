@@ -4,7 +4,10 @@
 //! In a fixup's rule, S is the address of its symbol, A its addend, P the address of the bytes it sets, and G that of
 //! the symbol's slot, a pointer the linker makes that holds S. Addresses are from where the image is loaded.
 
+import { trap } from "../../builtin/mem"
+import { alignUp, min } from "../../std/math"
 import { Arch } from "../../std/os"
+import { Bytes } from "./bytes"
 
 /// Code, which is run and not written.
 export const Code: u8 = 0
@@ -68,8 +71,8 @@ export class Section {
 	order = ""
 	/// A power of two.
 	align: u64 = 1
-	/// What it holds before its fixups; a Zero one's is empty, and a Thread one's may be.
-	bytes = ""
+	/// Where its Sink has what it holds before its fixups; a Zero one holds none, and a Thread one may not.
+	data = emptyData
 	size: u64 = 0
 	fixups: Fixup[] = []
 	/// Not "" for a section that several objects may hold, as a C++ inline function's: of those of one group, the
@@ -79,6 +82,127 @@ export class Section {
 	constructor(name: string, kind: u8) {
 		this.name = name
 		this.kind = kind
+	}
+}
+
+/// Where a Sink has a section's bytes: in which of its regions, of which generation of it, how many from where.
+export type DataRef = { region: u16, gen: u16, len: u32, off: u64 }
+
+/// That of no bytes.
+export const emptyData: DataRef = { region: 0, gen: 0, len: 0, off: 0 }
+
+/// Of a Sink, a region: its bytes, filled up to top, and its generation, which its release bumps; of a lane, the
+/// kind and name of its sections and how many bytes it takes.
+class Lane {
+	held = new Bytes()
+	top: u64 = 0
+	gen: u16 = 0
+	kind: u8
+	name: string
+	cap: u64
+
+	constructor(kind: u8, name: string, cap: u64) {
+		this.kind = kind
+		this.name = name
+		this.cap = cap
+		this.renew()
+	}
+
+	renew() {
+		this.held = new Bytes()
+		this.top = 0
+		this.gen = if (this.gen == 0xffff) 1 else this.gen + 1
+	}
+}
+
+/// The bytes of the sections read, which the objects only refer to (DataRef), so that what they are read of is not
+/// kept. Region 0 stages them, until the linker lays them out where it copies them; the others are lanes, one per kind
+/// and name of the sections stream takes, whose bytes the linker lays out as they are (take).
+export class Sink {
+	private lanes: Lane[] = [new Lane(255, "", 0)]
+	private streams: (sec: Section) => u64 = sec => 0
+
+	/// Has the sections put from now on go in the lane of their kind and name, of the bytes f gives, but those it gives
+	/// 0 and those past that.
+	stream(f: (sec: Section) => u64) { this.streams = f }
+
+	/// Puts len bytes of src from off, or all past it if -1, as those sec holds, which it then refers to; sec's kind,
+	/// name and the rest as they stay.
+	put(sec: Section, src: string, off = 0, len = -1) {
+		const n = if (len < 0) src.length - off else len
+		if (off < 0 || n < 0 || off + n > src.length) {
+			trap("put past the bytes")
+		} else if (n == 0) {
+			sec.data = emptyData
+			return
+		}
+		const cap = this.streams(sec)
+		let r = if (cap == 0) 0 else this.lanes.length - 1
+		while (r > 0 && (this.lanes[r].kind != sec.kind || this.lanes[r].name != sec.name)) {
+			r--
+		}
+		if (r == 0 && cap > 0) {
+			r = this.lanes.length
+			this.lanes.push(new Lane(sec.kind, sec.name, cap))
+		}
+		if (r > 0 && alignUp(this.lanes[r].top, sec.align) + (n as u64) > this.lanes[r].cap) {
+			r = 0
+		}
+		const l = this.lanes[r]
+		const at = alignUp(l.top, sec.align)
+		l.top = at + (n as u64)
+		l.held.setSlice(at, src, off, n)
+		sec.data = { region: r as u16, gen: l.gen, len: n as u32, off: at }
+	}
+
+	/// Whether r refers to bytes it has: of none, or of its region's generation.
+	live(r: DataRef): bool {
+		return r.len == 0 || (r.region as i32) < this.lanes.length && r.gen == this.lanes[r.region as i32].gen
+	}
+
+	/// The first n bytes r refers to, or all.
+	read(r: DataRef, n: u64 = 0xffffffff): string {
+		this.check(r)
+		return this.lanes[r.region as i32].held.slice(r.off, r.off + min(n, r.len as u64))
+	}
+
+	/// Puts the bytes r refers to in dst at at.
+	copyTo(r: DataRef, dst: Bytes, at: u64) {
+		this.check(r)
+		dst.setFrom(at, this.lanes[r.region as i32].held, r.off, r.len as u64)
+	}
+
+	/// The lanes, by region: the kind and name of their sections, and how many bytes they have.
+	filled(): [u8, string, u64][] {
+		const out: [u8, string, u64][] = []
+		for (const l of this.lanes) {
+			out.push([l.kind, l.name, l.top])
+		}
+		return out
+	}
+
+	/// The bytes of region r, which it releases.
+	take(r: i32): Bytes {
+		const b = this.lanes[r].held
+		this.release(r)
+		return b
+	}
+
+	/// Releases region r: drops its bytes, its DataRefs trapping from now on.
+	release(r: i32) { this.lanes[r].renew() }
+
+	/// Releases each region, and takes no lanes any more.
+	clear() {
+		for (const l of this.lanes) {
+			l.renew()
+		}
+		this.streams = sec => 0
+	}
+
+	private check(r: DataRef) {
+		if (!this.live(r)) {
+			trap("stale DataRef")
+		}
 	}
 }
 

@@ -1,7 +1,7 @@
 //! The bytes of files, as the formats' readers and writers take them apart and put them together.
 
 import { elements } from "../../builtin/array"
-import { addr, memcpy, trap } from "../../builtin/mem"
+import { addr, memcmp, memcpy, trap } from "../../builtin/mem"
 import { bytesAt, copy as copyString } from "../../builtin/string"
 import { isDigit, zero } from "../../std/ascii"
 import { indexOf, sort } from "../../std/algo"
@@ -114,38 +114,86 @@ export class Bytes {
 	}
 
 	/// Puts the bytes of s at at, on the pages they are not on yet.
-	set(at: u64, s: string) {
-		let i = 0
-		const len = s.length
+	set(at: u64, s: string) { this.setSlice(at, s, 0, s.length) }
+
+	/// Puts the len bytes of s from from at at, as set does.
+	setSlice(at: u64, s: string, from: i32, len: i32) {
 		const flen = this.file.length as u64
-		while (i < len) {
-			const a = at + (i as u64)
-			const off = (a & 0xfff) as i32
-			const n = min(len - i, 4096 - off)
+		let i: u64 = 0
+		const n = len as u64
+		while (i < n) {
+			const a = at + i
+			const off = a & 0xfff
+			const k = min(n - i, 4096 - off)
+			const f = if (a >= flen) 0 else min(k, flen - a)
 			const p = (a >> 12) as i32
 			if (p < this.pages.length && this.pages[p].length > 0) {
 				const page = this.pages[p]
-				memcpy(elements(addr(page)) + (off as u64), bytesAt(addr(s)) + (i as u64), n as u64)
-			} else if (a >= flen) {
-				let nz = false
-				for (const j of 0 ... n - 1) {
-					if (s[i + j] != 0) {
-						nz = true
-						break
-					}
-				}
-				if (nz) {
-					const page = this.page(a)
-					memcpy(elements(addr(page)) + (off as u64), bytesAt(addr(s)) + (i as u64), n as u64)
-				}
-			} else {
-				const part = s.slice(i, i + n)
-				if (this.under(a, a + (n as u64)) != part) {
-					const page = this.page(a)
-					memcpy(elements(addr(page)) + (off as u64), bytesAt(addr(s)) + (i as u64), n as u64)
-				}
+				memcpy(elements(addr(page)) + off, bytesAt(addr(s)) + (from as u64) + i, k)
+			} else if (f > 0 && memcmp(bytesAt(addr(this.file)) + a, bytesAt(addr(s)) + (from as u64) + i, f) != 0
+				|| k > f && memcmp(bytesAt(addr(zeroPage)), bytesAt(addr(s)) + (from as u64) + i + f, k - f) != 0) {
+				const page = this.page(a)
+				memcpy(elements(addr(page)) + off, bytesAt(addr(s)) + (from as u64) + i, k)
 			}
-			i += n
+			i += k
+		}
+	}
+
+	/// Puts the n bytes of src, of no file, from from at at, as set does.
+	setFrom(at: u64, src: Bytes, from: u64, n: u64) {
+		let i: u64 = 0
+		while (i < n) {
+			const s = from + i
+			const k = min(n - i, 4096 - (s & 0xfff))
+			if (src.written(s)) {
+				const page = src.pages[(s >> 12) as i32]
+				this.copyIn(at + i, k, j => elements(addr(page)) + (s & 0xfff) + j)
+			} else {
+				this.zero(at + i, k)
+			}
+			i += k
+		}
+	}
+
+	/// Takes the written pages of src, of no file, as its own from at on, the start of a page none of which it has
+	/// written; src has none then.
+	adopt(at: u64, src: Bytes) {
+		const first = (at >> 12) as i32
+		for (const p of 0 ... src.pages.length - 1) {
+			if (src.pages[p].length == 0) {
+				continue
+			}
+			while (this.pages.length <= first + p) {
+				this.pages.push(none)
+			}
+			if (at & 0xfff != 0 || this.pages[first + p].length > 0) {
+				trap("adopt: over bytes written")
+			}
+			this.pages[first + p] = src.pages[p]
+			this.dirty.push((first + p) as u64)
+		}
+		src.pages = []
+		src.dirty = []
+	}
+
+	/// Puts the n bytes at the address src(0) at at, on the pages they are not on yet; src(i) is that of the i-th one,
+	/// asked anew past what allocates, which may move them.
+	private copyIn(at: u64, n: u64, src: (i: u64) => u64) {
+		const flen = this.file.length as u64
+		let i: u64 = 0
+		while (i < n) {
+			const a = at + i
+			const off = a & 0xfff
+			const k = min(n - i, 4096 - off)
+			// Of a page not written, those of the file there, then zeros.
+			const f = if (a >= flen) 0 else min(k, flen - a)
+			if (this.written(a)
+				|| f > 0 && memcmp(bytesAt(addr(this.file)) + a, src(i), f) != 0
+				|| k > f && memcmp(bytesAt(addr(zeroPage)), src(i) + f, k - f) != 0) {
+				const page = this.page(a)
+				memcpy(elements(addr(page)) + off, src(i), k)
+			}
+			i += k
 		}
 	}
 

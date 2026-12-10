@@ -16,8 +16,8 @@ import { Bytes, relr, str, u as uint, unrelr, zeros } from "./bytes"
 import { Region, State, head, named, read, record, rest, write } from "./keep"
 import * as names from "./names"
 import { Abs64, Call, Code, Const, Data, Debug, Desc, Fixup, Global, Image32, Image64, Init, Kept, Local, Machine,
-	Object, Page, PageOff, Rel32, Rel64, Section, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32, Unwind,
-	Weak, Zero } from "./object"
+	Object, Page, PageOff, Rel32, Rel64, Section, Sink, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32,
+	Unwind, Weak, Zero } from "./object"
 
 /// What a format's writer makes a file of. Its addresses are from where it is loaded, and the file has each segment's
 /// bytes at their address; a kept image's segments have room after them, which the file has as a hole.
@@ -98,7 +98,8 @@ export function stretch(stretches: [string, u64, u64][], at: u64): u64 {
 
 /// A file format as who links needs it (elf.bob): the room at an image's start the file's headers take; whether who
 /// loads an image sets a pointer to an import wherever it is, or its slots only; the name code knows the image's first
-/// byte by, which the linker defines where no object does; read, the Object an object file's bytes are; exports, the
+/// byte by, which the linker defines where no object does; read, the Object an object file's bytes are, its sections'
+/// bytes put in a Sink; exports, the
 /// names a shared library's file defines; and write, which makes the image's bytes its file. Each entry of its symbol
 /// table takes symbol bytes, 0 if it has none. Whether its loader reads a kept image's tables where they are (Image.relr).
 /// Maps, another name of the image's first byte, which the addresses in section .llvm_stackmaps are then offsets from
@@ -110,7 +111,7 @@ export type Format = {
 	start: string,
 	tables: bool,
 	maps: string,
-	read: (name: string, bytes: string) => Object throws CompileError,
+	read: (name: string, bytes: string, sink: Sink) => Object throws CompileError,
 	exports: (name: string, bytes: string) => string[] throws CompileError,
 	write: (image: Image) => void throws CompileError
 }
@@ -310,15 +311,21 @@ export class Linker {
 	private veneered = new HashMap[u64, bool]()
 	/// The index of the code's region.
 	private code: i32
+	/// What has the bytes of the sections of the objects it links, which it releases once it laid them out if its own.
+	readonly sink: Sink
+	private owns: bool
 
 	/// A linker of objects of machine's CPU into an image for format's writer; if kept is not null, into one that is
-	/// kept, which continues the image whose file's bytes kept are, if it is one, writing over them.
-	constructor(machine: Machine, format: Format, kept: Bytes | null = null) {
+	/// kept, which continues the image whose file's bytes kept are, if it is one, writing over them; of the objects'
+	/// bytes in sink, or in its own, which in a kept image made anew has those it lays out as they are in lanes.
+	constructor(machine: Machine, format: Format, kept: Bytes | null = null, sink: Sink | null = null) {
 		this.machine = machine
 		this.format = format
 		this.keep = kept != null
 		this.regions = if (kept != null) keptRegions else regions
 		this.code = this.regions.map(r => r[0]).indexOf(Code)
+		this.sink = sink ?? new Sink()
+		this.owns = sink == null
 		const s = if (kept != null) read(kept, format.headers, machine.arch) else null
 		// Whether table t, of entries of size each, is in the file, and of half its slots at most, and some.
 		const fits = (t: [u64, u64, u64], size: u64) => t[1] > 0
@@ -327,6 +334,14 @@ export class Linker {
 			&& t[0] <= kept!.length
 			&& t[1] <= (kept!.length - t[0]) / (12 + size / 2)
 		if (s == null || !fits(s.names, entry) || !fits(s.units, unitEntry) || s.units[2] == 0) {
+			if (this.keep && this.owns) {
+				// The code's up to its first island, if any.
+				const lanes = [Code, Const, Data, Kept]
+				this.sink.stream(sec => if (sec.group != "" || sec.order != "" || sec.align > 4096
+					|| !lanes.includes(sec.kind)) 0
+					else if (sec.kind == Code && machine.veneer != "") span
+					else 1 << 31)
+			}
 			return
 		}
 		this.state = s
@@ -814,11 +829,11 @@ export class Linker {
 			this.errors.push(`${o.name} has sections the image has for good`)
 		}
 		const info = o.sections.find(s => s.kind == Debug && s.name == ".debug_info")
+		const head = if (info != null && info.size >= 12) this.sink.read(info.data, 12) else ""
 		const debugged = !u.frozen
-			&& info != null
-			&& info.size >= 12
-			&& uint(info.bytes, 0, 4) + 4 == info.size
-			&& uint(info.bytes, 4, 3) == 0x10005 // version 5, of a compile unit
+			&& head.length >= 12
+			&& uint(head, 0, 4) + 4 == info!.size
+			&& uint(head, 4, 3) == 0x10005 // version 5, of a compile unit
 		for (const i of 0 ... o.sections.length - 1) {
 			const sec = o.sections[i]
 			if (sec.kind == Debug && (!debugged || sec.name == ".debug_names")) {
@@ -970,6 +985,7 @@ export class Linker {
 		const own = new Unit(new Object("linker", this.machine.arch), this.keep)
 		own.object.sections = [stubs, slots]
 		own.at = [0, 0]
+		let code = ""
 		for (const k of [...this.state.grouped, ...ks.filter(k => k >= this.loaded)]) {
 			const u = this.held(k)
 			for (const i of 0 ... u.at.length - 1) {
@@ -1011,8 +1027,8 @@ export class Linker {
 					}
 					if (call && n.stub == 0) {
 						n.stub = planned
-						const at = stubs.bytes.length as u64
-						stubs.bytes += this.machine.stub
+						const at = code.length as u64
+						code += this.machine.stub
 						for (const [off, kind, addend] of this.machine.stubFixups) {
 							stubs.fixups.push(new Fixup(at + off, kind, j, addend))
 						}
@@ -1020,9 +1036,10 @@ export class Linker {
 				}
 			}
 		}
-		slots.bytes = String.fromBytes(new u8[](8 * slots.fixups.length))
-		stubs.size = stubs.bytes.length as u64
-		slots.size = slots.bytes.length as u64
+		stubs.size = code.length as u64
+		slots.size = 8 * (slots.fixups.length as u64)
+		this.sink.put(stubs, code)
+		this.sink.put(slots, String.fromBytes(new u8[](slots.size as i32)))
 		return own
 	}
 
@@ -1105,8 +1122,11 @@ export class Linker {
 				throw new CompileError("the Debug sections are over half their room")
 			}
 		}
-		// Per run laid out now: its name and kind, and from and to where it is.
+		// Per run laid out now: its name and kind, and from and to where it is. Per lane of the sink, where its bytes
+		// are laid out as they are, 0 if they are not: of no name bound nor laid out as of another kind (kind).
 		const laid: [string, u8, u64, u64][] = []
+		const lanes = this.sink.filled()
+		const adopted = new u64[](lanes.length)
 		const regions = this.regions
 		let file = base
 		for (const r of 0 ... regions.length - 1) {
@@ -1125,10 +1145,25 @@ export class Linker {
 				const hdr = if (this.format.tables) this.run(region, unwinding, has([Unwind])) else null
 				image.hdr = if (hdr != null) [hdr.start, hdr.cap] else [0, 0]
 			}
+			for (const j of 1 ... lanes.length - 1) {
+				const [kind, name, size] = lanes[j]
+				// Taken from the top, its gap to the page no hole, so that no section, as a Thread one, goes there.
+				const at = alignUp(region.top, 4096)
+				if (size > 0
+					&& regions[r].includes(kind)
+					&& !this.bounded.includes(name)
+					&& !(kind == Const && this.state.pointed.includes(name))
+					&& this.take(region, region.top, at + size - region.top)) {
+					this.bytes.adopt(at, this.sink.take(j))
+					adopted[j] = at
+					laid.push([name, kind, at, at + size])
+				}
+			}
 			let end = if (regions[r][0] == Zero) region.start else region.top
 			for (const kind of regions[r]) {
-				for (const [rk, name, todo] of runs) {
-					if (rk != kind) {
+				for (const [rk, name, all] of runs) {
+					const todo = if (rk == kind) all.filter(ref => adopted[sec(ref).data.region as i32] == 0) else []
+					if (todo.length == 0) {
 						continue
 					}
 					const size = if (kind == Debug) this.debugRoom(sized(todo)) else room / 16
@@ -1204,11 +1239,16 @@ export class Linker {
 		for (const k of this.loaded ... this.units.length - 1) {
 			const u = this.held(k)
 			for (const i of 0 ... u.object.sections.length - 1) {
-				const b = u.object.sections[i].bytes
-				if (u.at[i] != dropped && b != "") {
-					image.bytes.set(u.at[i], b)
+				const d = u.object.sections[i].data
+				if (u.at[i] != dropped && adopted[d.region as i32] > 0) {
+					u.at[i] = adopted[d.region as i32] + d.off // of no Debug section, which index reads
+				} else if (u.at[i] != dropped) {
+					this.sink.copyTo(d, image.bytes, u.at[i])
 				}
 			}
+		}
+		if (this.owns) {
+			this.sink.clear()
 		}
 	}
 
@@ -1332,16 +1372,24 @@ export class Linker {
 			fixups.set(f.at, f)
 		}
 		const origin = (i: i32) => this.debugRun(sections[i].name)!.start
+		// The bytes of the sections it reads, once each.
+		const held = new HashMap[i32, string]()
+		const bytes = (i: i32) => {
+			if (!held.has(i)) {
+				held.set(i, this.sink.read(sections[i].data))
+			}
+			return held.get(i)!
+		}
 		try {
 			// A name's string is where the symbol of its field's fixup is; the compile unit is the one (define).
-			return names.read(sections[x].bytes, (at, _) => {
+			return names.read(bytes(x), (at, _) => {
 				const f = fixups.get(at as u64)
 				const i = if (f != null) u.object.symbols[f!.symbol].section else -1
 				if (i < 0 || u.at[i] == dropped) {
 					throw new ParseError("range", at)
 				}
 				const off = u.object.symbols[f!.symbol].value + (f!.addend as u64)
-				return [str(sections[i].bytes, off as i32), u.at[i] + off - origin(i)]
+				return [str(bytes(i), off as i32), u.at[i] + off - origin(i)]
 			}, (at, _) => u.at[info] - origin(info))
 		} catch (e: ParseError) {
 			this.errors.push(`${u.object.name}: its .debug_names is not one the linker reads`)

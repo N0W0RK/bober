@@ -6,7 +6,7 @@ import { Arch } from "../../std/os"
 import { ParseError } from "../../std/types"
 import { CompileError } from "../error"
 import { Bytes, u } from "./bytes"
-import { Fixup, Global, Local, Object, Section, Symbol, Zero, own } from "./object"
+import { Fixup, Global, Local, Object, Section, Sink, Symbol, Zero, own } from "./object"
 
 /// What the head starts with, and the version of the encoding.
 const magic = "bober image 25"
@@ -282,11 +282,16 @@ function object(r: Reader, arch: Arch): [Object, u64[]] throws ParseError {
 }
 
 /// The object of name, of arch, of a unit TPDE made, whose record (src/backend/tpde/compiler.hpp, Record) holds its
-/// sections, their fixups, then its symbols, its strings slices of it; a stack map's fixup is of a symbol of its own
-/// (own).
-export function objectOf(name: string, arch: Arch, record: string, extra: string[] = []): Object throws CompileError {
+/// sections, their bytes put in sink, their fixups, then its symbols, its strings copied, lest they keep the record; a
+/// stack map's fixup is of a symbol of its own (own).
+export function objectOf(name: string, arch: Arch, record: string, sink: Sink,
+	extra: string[] = []): Object throws CompileError {
 	const r = new Reader(record)
-	const str = () => r.raw(r.uleb() as i32)
+	const str = () => {
+		const n = r.uleb() as i32
+		const s = r.raw(n)
+		return if (n > 15) s.copy() else s
+	}
 	const o = new Object(name, arch)
 	let insertedAt = -1
 	try {
@@ -294,7 +299,13 @@ export function objectOf(name: string, arch: Arch, record: string, extra: string
 			const sec = new Section(str(), r.u8())
 			sec.align = r.uleb()
 			sec.size = r.uleb()
-			sec.bytes = if (sec.kind == Zero) "" else r.raw(sec.size as i32)
+			if (sec.kind != Zero) {
+				if (sec.size > ((r.end - r.pos) as u64)) {
+					throw new ParseError("range", r.pos)
+				}
+				sink.put(sec, record, r.pos, sec.size as i32)
+				r.pos += sec.size as i32
+			}
 			return sec
 		})
 		for (const sec of o.sections) {

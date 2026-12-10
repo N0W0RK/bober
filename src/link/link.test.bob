@@ -11,10 +11,20 @@ import { addend, arm64 } from "./arm64"
 import { read, stamp, stamped, write } from "./keep"
 import { Image, Linker, Stale } from "./link"
 import { Abs64, Call, Code, Const, Data, Debug, Desc, Fixup, Global, Image32, Init, Kept, Local, Machine, Object, Page,
-	PageOff, Rel32, Section, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32, Unwind, Weak,
-	Zero } from "./object"
+	PageOff, Rel32, Section, Sink, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32, Unwind, Weak, Zero,
+	emptyData } from "./object"
 import * as names from "./names"
 import { x64 } from "./x64"
+
+/// What the tests' objects have their sections' bytes in, which no linker but one of its own releases, as they link an
+/// object more than once.
+let data = new Sink()
+
+/// Has sec hold bytes, of its size.
+function fill(sec: Section, bytes: string) {
+	sec.size = bytes.length as u64
+	data.put(sec, bytes)
+}
 
 /// An object named name of one section of kind, of the bytes of words, and of symbols.
 function obj(name: string, kind: u8, words: u64[], symbols: Symbol[], fixups: Fixup[] = [], group = ""): Object {
@@ -26,8 +36,7 @@ function obj(name: string, kind: u8, words: u64[], symbols: Symbol[], fixups: Fi
 	}
 	const sec = new Section(if (kind == Code) "text" else "data", kind)
 	sec.align = 8
-	sec.bytes = String.fromBytes(b)
-	sec.size = b.length as u64
+	fill(sec, String.fromBytes(b))
 	sec.fixups = fixups
 	sec.group = group
 	const o = new Object(name, "arm64")
@@ -37,8 +46,9 @@ function obj(name: string, kind: u8, words: u64[], symbols: Symbol[], fixups: Fi
 }
 
 /// A linker for machine, for a format of no file, whose loader sets a pointer to an import anywhere, or its slots only,
-/// and whose image starts at `__image`, also named `__maps`; of a kept image if kept is not null, as Linker's.
-function linker(bindsAnywhere = true, machine: Machine = arm64, kept: Bytes | null = null): Linker {
+/// and whose image starts at `__image`, also named `__maps`; of a kept image if kept is not null, as Linker's; of the
+/// objects' bytes in data, or in its own sink if own.
+function linker(bindsAnywhere = true, machine: Machine = arm64, kept: Bytes | null = null, own = false): Linker {
 	return new Linker(machine, {
 		headers: 0x200,
 		symbol: 24,
@@ -46,10 +56,10 @@ function linker(bindsAnywhere = true, machine: Machine = arm64, kept: Bytes | nu
 		start: "__image",
 		tables: false,
 		maps: "__maps",
-		read: (name: string, bytes: string) => new Object(name, "arm64"),
+		read: (name: string, bytes: string, sink: Sink) => new Object(name, "arm64"),
 		exports: (name: string, bytes: string) => [name],
 		write: (image: Image) => {}
-	}, kept)
+	}, kept, if (own) null else data)
 }
 
 /// A linker into a kept image, which continues the one whose file file is, with link's library.
@@ -254,8 +264,7 @@ test "a call to a weak name no one defines goes through a stub whose slot is 0" 
 test "the unwind rules of a dropped section are not fixed up" {
 	const b = obj("b", Code, [0xd65f03c0], [new Symbol("", Local, 0)], [], "f")
 	const eh = new Section(".eh_frame", Unwind)
-	eh.bytes = "\0\0\0\0"
-	eh.size = 4
+	fill(eh, "\0\0\0\0")
 	eh.fixups = [new Fixup(0, Rel32, 0, 0)]
 	b.sections.push(eh)
 	const image = link([obj("a", Code, [0xd65f03c0], [], [], "f"), b], [])
@@ -358,8 +367,7 @@ test "the Thread sections are laid out together after the data; a Desc and a Thr
 	tbss.align = 16
 	tbss.size = 8
 	const descs = new Section("data", Data)
-	descs.size = 32
-	descs.bytes = String.fromBytes(new u8[](32))
+	fill(descs, String.fromBytes(new u8[](32)))
 	descs.fixups = [new Fixup(0, Desc, 0, 2), new Fixup(8, Thread32, 0, 2), new Fixup(16, Desc, 1, 0)]
 	t.sections = [t.sections[0], tbss, descs]
 	t.sections[0].name = "tdata"
@@ -445,8 +453,7 @@ test "the sections a kept image bounds are in a run, from its start to its top, 
 		[new Fixup(0, Abs64, 0, 0)])
 	// After bytes of an odd size, which the run starts aligned past.
 	const odd = obj("odd", Data, [1], [])
-	odd.sections[0].size = 3
-	odd.sections[0].bytes = "\x01\x02\x03"
+	fill(odd.sections[0], "\x01\x02\x03")
 	const first = keep(kept(),
 		[x, odd, named("types", obj("a", Data, [1], [])), named("types", obj("b", Data, [2], []))],
 		["__start_types", "__stop_types"])
@@ -514,7 +521,7 @@ function compiled(name: string, size: i32, v: u8): Object {
 	const o = obj(name, Code, [0xd65f03c0],
 		[new Symbol(name, Global, 0), new Symbol("", Local, 1), new Symbol("", Local, 2), new Symbol("", Local, 3)])
 	const abbrev = new Section(".debug_abbrev", Debug)
-	abbrev.bytes = String.fromBytes([1, 0x11, 0, 0, 0, v])
+	fill(abbrev, String.fromBytes([1, 0x11, 0, 0, 0, v]))
 	const info = new Section(".debug_info", Debug)
 	const b = new u8[](size)
 	for (const i of 0 ... size - 1) {
@@ -523,18 +530,15 @@ function compiled(name: string, size: i32, v: u8): Object {
 	// Its head: its size, DWARF 5, a compile unit of 8-byte addresses of the abbreviations at 0, the first of code 1.
 	const n = size - 4
 	const head: u8[] = [n as u8, (n >> 8) as u8, (n >> 16) as u8, 0, 5, 0, 1, 8, 0, 0, 0, 0, 1]
-	info.bytes = String.fromBytes(head) + String.fromBytes(b).slice(head.length, size)
+	fill(info, String.fromBytes(head) + String.fromBytes(b).slice(head.length, size))
 	info.fixups = [new Fixup(8, Image32, 1, 0)]
 	// Its index of names, of its function's name, whose compile unit and string are at 36 and 48, as fixups set them.
 	const str = new Section(".debug_str", Debug)
-	str.bytes = `${name}\x00`
+	fill(str, `${name}\x00`)
 	const index = new Section(".debug_names", Debug)
-	index.bytes = names.write([{ name: name, hash: 0, str: 0, tag: 0x2e, unit: 0, die: 12 }])
+	fill(index, names.write([{ name: name, hash: 0, str: 0, tag: 0x2e, unit: 0, die: 12 }]))
 	index.fixups = [new Fixup(36, Image32, 2, 0), new Fixup(48, Image32, 3, 0)]
-	for (const x of [abbrev, info, str, index]) {
-		x.size = x.bytes.length as u64
-		o.sections.push(x)
-	}
+	o.sections.append([abbrev, info, str, index])
 	return o
 }
 
@@ -735,8 +739,7 @@ test "a frozen unit's call too far for a local symbol reaches it through a venee
 		[new Symbol("lz", Global, 0), new Symbol("", Local, 1), new Symbol("a", Global), new Symbol("b", Global),
 			new Symbol("c", Global)], [new Fixup(0, Call, 1, 0)])
 	const helper = new Section("text.z", Code)
-	helper.bytes = "\xc0\x03\x5f\xd6"
-	helper.size = 4
+	fill(helper, "\xc0\x03\x5f\xd6")
 	z.sections.push(helper)
 	const l = kept()
 	l.lazily(() => [...["a", "b", "c"].map(name => {
@@ -830,7 +833,7 @@ function reached(image: Image, objects: Object[]): u64[] {
 	const words: u64[] = []
 	const listed = pointed(image)
 	for (const o of objects) {
-		const at = listed.find(p => get(image, p) == new Bytes(o.sections[0].bytes).get(0, 4)) ?? 0
+		const at = listed.find(p => get(image, p) == new Bytes(data.read(o.sections[0].data)).get(0, 4)) ?? 0
 		for (const f of o.sections[0].fixups) {
 			const to = if (f.kind == Call) jumped(image, at + f.at) else get(image, at + f.at, 8)
 			words.push(if (to == 0 || get(image, to + 8) == 0xd61f0220) 0 else get(image, to))
@@ -917,7 +920,7 @@ test "a kept image continued, by objects added, removed and replaced, reaches wh
 		cur = file(image!)
 		const objects = kept(cur).objects().map(made)
 		const versioned = objects.filter(o => o.name != "bounds")
-		const words = objects.map(o => new Bytes(o.sections[0].bytes).get(0, 4))
+		const words = objects.map(o => new Bytes(data.read(o.sections[0].data)).get(0, 4))
 		sort(words)
 		// Not in the assert, which shows what its calls are given: the images, their bytes too.
 		const again = keep(kept(), objects, ["bounds"])
@@ -1346,4 +1349,46 @@ test "a kept image bounds the sections added of a name it had none of" {
 	const image = keep(kept(file(keep(kept(), [x], ["x"]))), [named("types", obj("a", Data, [7], []))], ["x"])
 	const [start, stop] = [get(image, at(image, "x"), 8), get(image, at(image, "x") + 8, 8)]
 	assert start != 0 && get(image, start) == 7 && stop == start + 4
+}
+
+test "a DataRef of a region released is not live any more, and one of no bytes always is" {
+	const s = new Sink()
+	const sec = new Section("data", Data)
+	s.put(sec, "abc")
+	assert s.live(sec.data) && s.read(sec.data) == "abc"
+	s.release(sec.data.region as i32)
+	assert !s.live(sec.data) && s.live(emptyData)
+}
+
+test "a kept image made anew of a linker's own sink has its lanes' bytes as they are, and its refs released then" {
+	const l = linker(true, arm64, new Bytes(""), true)
+	l.library("libc.so", ["puts", "environ"])
+	const shared = data
+	data = l.sink
+	try {
+		const a = obj("a", Code, [0xd65f03c0], [new Symbol("f", Global, 0)])
+		const b = obj("b", Code, [0x94000000], [new Symbol("h", Global, 0), new Symbol("f", Global)],
+			[new Fixup(0, Call, 1, 0)])
+		const d = obj("d", Data, [7, 8], [new Symbol("g", Global, 0)])
+		const k = named("bober_x", obj("k", Kept, [9], []))
+		// Of two lanes of data, the second at its page, then a thread's block, of more than fits before that, whole.
+		const more = new Section("more", Data)
+		fill(more, "\x05")
+		const m = new Object("m", "arm64")
+		m.sections = [more]
+		const t = named("tdata", obj("t", Thread, new u64[](1024), []))
+		const tbss = new Section("tbss", Thread)
+		tbss.size = 8
+		t.sections.push(tbss)
+		const image = keep(l, [a, b, d, k, m, t], ["f", "g", "h"])
+		const [from, to, _] = image.thread
+		assert section(image, "more") % 4096 == 0 && get(image, section(image, "more"), 1) == 5
+		assert from == section(image, "tdata") && to == section(image, "tbss") + 8 && to - from == 4096 + 8
+		assert get(image, at(image, "f")) == 0xd65f03c0 && get(image, at(image, "g") + 4) == 8
+		assert at(image, "h") + (addend(get(image, at(image, "h")), Call) as u64) == at(image, "f")
+		assert [a, b, d, k, m].every(o => !l.sink.live(o.sections[0].data))
+		assert kept(file(image)).sections("bober_x").join("") == "\x09\x00\x00\x00"
+	} finally {
+		data = shared
+	}
 }

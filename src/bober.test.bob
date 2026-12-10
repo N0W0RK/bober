@@ -20,7 +20,7 @@ import { Bytes } from "./link/bytes"
 import { elf } from "./link/elf"
 import { Format, Linker } from "./link/link"
 import { macho } from "./link/macho"
-import { Object } from "./link/object"
+import { Object, Sink } from "./link/object"
 import { lower } from "./lower"
 import { mono } from "./mono"
 import { CLib, dir } from "./pkg"
@@ -54,13 +54,13 @@ function built(files: [string, string][], level = "-O1", main = "main.bob"): str
 	const was = dir // reconcile's, if it builds as reconcile runs
 	dir = `${home()}/build`
 	const outer = onUnit
-	onUnit = x => {
+	onUnit = (x, data) => {
 		if (startsWith(x.name, home()) || startsWith(x.name, "^")) {
-			const [marks, rest] = shape(x)
+			const [marks, rest] = shape(x, data)
 			lastShape.set(x.name, `${marks}\n${rest}`)
 		}
 		if (outer != null) {
-			outer!(x)
+			outer!(x, data)
 		}
 	}
 	try {
@@ -203,7 +203,7 @@ function of(file: string, tpde: bool): bool {
 
 test "with no level a function is compiled by TPDE, by LLVM in reconcile once a build finds its module unchanged" {
 	const made: string[] = []
-	onUnit = x => {
+	onUnit = (x, _) => {
 		made.push(x.name)
 	}
 	anew()
@@ -253,7 +253,7 @@ export function g(): string {\n\tfor (const i of 0 ... 99999) {\n\t\tkept.push(\
 	reconciled()
 	assert by(true) && printed() == "1 100000 54321b\n"
 	const made: string[] = []
-	onUnit = x => {
+	onUnit = (x, _) => {
 		made.push(x.name)
 	}
 	try {
@@ -301,7 +301,7 @@ test "a reconcile of modules whose units LLVM made compiles nothing" {
 	built([], "")
 	reconciled()
 	const made: string[] = []
-	onUnit = x => {
+	onUnit = (x, _) => {
 		made.push(x.name)
 	}
 	try {
@@ -494,13 +494,13 @@ test "a file is known by its time and size once older than a build, else read, a
 	assert at("3", ["-t", "209901010000"]) == "dep.bob" && at("4", ["-t", "209901010000"]) == "dep.bob"
 }
 
-/// Of a unit, the marks it defines and names, and the rest of it but its bytecode.
-function shape(x: Object): [string, string] {
+/// Of a unit, of its bytes in data, the marks it defines and names, and the rest of it but its bytecode.
+function shape(x: Object, data: Sink): [string, string] {
 	const marks = x.symbols.filter(s => startsWith(s.name, "~")).map(s => `${s.name}${s.section >= 0}`)
 	sort(marks)
 	let rest = ""
 	for (const s of x.sections.filter(s => s.name != "bober_bc")) {
-		rest += `${s.name} ${s.kind} ${s.align} ${s.size} ${s.bytes}\n`
+		rest += `${s.name} ${s.kind} ${s.align} ${s.size} ${data.read(s.data)}\n`
 		for (const f of s.fixups) {
 			rest += `${f.at} ${f.kind} ${x.symbols[f.symbol].name} ${f.addend}\n`
 		}
@@ -581,8 +581,8 @@ test "a unit made anew of the marks it defined and named before is the same, aft
 	const differ: string[] = []
 	for (const edit of 0 ... 20) {
 		const now: [string, string, string][] = []
-		onUnit = x => {
-			const [marks, rest] = shape(x)
+		onUnit = (x, data) => {
+			const [marks, rest] = shape(x, data)
 			now.push([split(x.name, "@")[0], `${marks} ${split(x.name, "@")[1]}`, rest]) // and its version
 		}
 		anew()
@@ -628,7 +628,7 @@ function main() { print(\`\${area(new A())} \${kb()}\`) }\n`
 /// if it made others.
 function remade(files: [string, string][], level = "-O1", main = "main.bob"): string {
 	const made: string[] = []
-	onUnit = x => {
+	onUnit = (x, _) => {
 		const copy = if (startsWith(x.name, "^")) "^" else ""
 		const of = x.name.slice(copy.length, x.name.length)
 		const name = if (startsWith(of, home())) copy + base(split(of, "^")[0]) else "*"
@@ -891,9 +891,9 @@ test "a leaf edited, only it is checked again, and each unit made is as a build 
 	const main = "import { m } from \"./mid\"\n\nfunction main() { print(`${m()}`) }\n"
 	anew()
 	const first = rechecked([["lib.bob", lib(1)], ["mid.bob", mid], ["main.bob", main]])
-	const whole = (x: Object) => `${shape(x)[0]}\n${shape(x)[1]}`
+	const whole = (x: Object, data: Sink) => `${shape(x, data)[0]}\n${shape(x, data)[1]}`
 	const units = new HashMap[string, string]()
-	onUnit = x => units.set(x.name, whole(x))
+	onUnit = (x, data) => units.set(x.name, whole(x, data))
 	let edited = ""
 	try {
 		edited = rechecked([["lib.bob", lib(2)]])
@@ -902,10 +902,10 @@ test "a leaf edited, only it is checked again, and each unit made is as a build 
 	}
 	const made = units.size
 	let [same, differ] = [0, 0]
-	onUnit = x => {
+	onUnit = (x, data) => {
 		const u = units.get(x.name)
-		same += if (u != null && u == whole(x)) 1 else 0
-		differ += if (u != null && u != whole(x)) 1 else 0
+		same += if (u != null && u == whole(x, data)) 1 else 0
+		differ += if (u != null && u != whole(x, data)) 1 else 0
 	}
 	anew()
 	try {
@@ -1331,7 +1331,7 @@ export function view(): { f: (x: i32) => i32 } { return new Holder[i32](x => x +
 /// build anew (asAnew).
 function apart(files: [string, string][], main = "main.bob"): string {
 	const made: string[] = []
-	onUnit = x => {
+	onUnit = (x, _) => {
 		const copy = if (startsWith(x.name, "^")) "^" else ""
 		const ps = split(replace(x.name.slice(copy.length, lastIndexOf(x.name, "@")), `${home()}/`, ""), "^")
 		const at = (s: string) => indexOf(s, ":") + 1 // past the world
@@ -1920,7 +1920,7 @@ test "compile-unit compiles a unit for the target it was lowered for, or another
 	assert unit("c", "") == 0 && unit("c", host) == 0 // "" for none, so the target it was lowered for
 	for (const [target, format] of [["x86_64-linux", elf], ["arm64-macos", macho]] as [string, Format][]) {
 		assert unit("free", target) == 0
-		assert format.read("free.o", readFile(`${at}/free.o`)!).arch == split(target, "-")[0]
+		assert format.read("free.o", readFile(`${at}/free.o`)!, new Sink()).arch == split(target, "-")[0]
 		if (target != host) {
 			assert unit("c", target) == 1
 			assert readFile(`${at}/out`)
@@ -1933,7 +1933,7 @@ test "compile-unit compiles a unit for the target it was lowered for, or another
 	const other = `${arch}-${if (os == "linux") "macos" else "linux"}`
 	const format: Format = if (os == "linux") macho else elf
 	writeFile(`${at}/free.unit`, replace(readFile(`${at}/free.unit`)!, host, other))
-	assert unit("free", "") == 0 && format.read("free.o", readFile(`${at}/free.o`)!).arch == arch
+	assert unit("free", "") == 0 && format.read("free.o", readFile(`${at}/free.o`)!, new Sink()).arch == arch
 }
 
 test "reconcile drops LLVM's units of those an edit replaced as it compiled them, swapping in the others'" {
@@ -1943,7 +1943,7 @@ test "reconcile drops LLVM's units of those an edit replaced as it compiled them
 	const units = held()
 	let left: string[] = [] // TPDE's units the edit left
 	let made: string[] = [] // and those it made
-	onUnit = x => {
+	onUnit = (x, _) => {
 		if (startsWith(x.name, `${home()}/lib.bob^`) && madeBy(x.name) == "O2") {
 			onUnit = null
 			built([["lib.bob", replace(lib, "return f(i32)", "return f(i64)")]], "")
@@ -1973,7 +1973,7 @@ test "reconcile swaps in LLVM's units but that of a copy whose body an edit repl
 	built([["lib.bob", lib(1)], ["o.bob", "export function o(): i32 { return 5 }\n"], ["main.bob", main]], "")
 	built([], "")
 	const bc = held().filter(h => startsWith(h, `${home()}/main.bob^bc@`))
-	onUnit = x => {
+	onUnit = (x, _) => {
 		if (madeBy(x.name) == "O2") {
 			onUnit = null
 			built([["lib.bob", lib(2)]], "")

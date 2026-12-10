@@ -58,7 +58,7 @@ import { x64 } from "./link/x64"
 import { Bytes, store, u } from "./link/bytes"
 import { objectOf, stamp, stamped, storer } from "./link/keep"
 import { Linker, Stale, key } from "./link/link"
-import { Const, Global, Kept, Object, Section, Symbol, Weak } from "./link/object"
+import { Const, Global, Kept, Object, Section, Sink, Symbol, Weak } from "./link/object"
 import { SyntaxError } from "./lex"
 import { js } from "./js"
 import { lower, readSource } from "./lower"
@@ -1926,7 +1926,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		parts.push(name)
 		if (!endsWith(f, ".a")) {
 			if (lacks(name)) {
-				l.add(format.read(name, readFile(f)))
+				l.add(format.read(name, readFile(f), l.sink))
 			}
 			continue
 		}
@@ -1951,7 +1951,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		// it again.
 		const name = `${path}^bc@${fnv(madeOf(p, m, bc))}`
 		if ((fine || !ms.includes(m)) && lacks(name)) {
-			l.add(cached(new Object(name, machine.arch), bc, bound.get(path)?.bytes(path) ?? "", ""))
+			l.add(cached(new Object(name, machine.arch), l.sink, bc, bound.get(path)?.bytes(path) ?? "", ""))
 		}
 		if (old == null && fine) {
 			p.modules[m].bc = ""
@@ -1964,7 +1964,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		const f = `${spec}^M@${fnv(r)}`
 		const stale = r != "" && !ms.includes(m) && recorded(l, path, p.world)[0] != v
 		if (r != "" && lacks(f, if (stale) [key(f), `${spec}^G`] else [key(f)])) {
-			l.add(cached(new Object(f, machine.arch), "", "", r))
+			l.add(cached(new Object(f, machine.arch), l.sink, "", "", r))
 		}
 		if (!ms.includes(m)) {
 			continue
@@ -2047,7 +2047,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
 		const now = new Set[string]()
 		// of its version, at -O2 or -Og its own, else TPDE's or LLVM's
-		for (const x of apart(p, m, o, c, defs[m], marks, bodies!, copies!, facts!, u => {
+		for (const x of apart(p, m, o, c, l.sink, defs[m], marks, bodies!, copies!, facts!, u => {
 			now.add(key(u))
 			return lacks(u, [key(u)], if (maker(c) != "O1") [u] else [u, madeBy(u, "O2")])
 		}, old == null)) {
@@ -2064,7 +2064,7 @@ function relink(p: Program, mains: i32[], files: string[], cxx: bool, pin: bool,
 		if (clear != "") {
 			stdout.write(`${clear}[${m + 1}/${p.modules.length}] compiling ${split(p.modules[m].path, ": ")[0]}`)
 		}
-		l.add(unit(p, m, u, o, bc, b, c, facts!))
+		l.add(unit(p, m, u, o, bc, b, c, facts!, l.sink))
 	}
 	// Drop compilation caches and bytecode no longer needed once units are handed to the linker.
 	bodies = null
@@ -2169,15 +2169,17 @@ export function reconcile(r: Reconcile) {
 		const copies = new HashMap[string, i32]()
 		const facts = new Facts()
 		const xs: [string, Object][][] = [] // of each module
+		const sink = new Sink() // of xs, which each linker swap makes reads
 		for (const m of r.unchanged.map(u => p.module(u)).filter(m => m >= 0 && !p.modules[m].kept)) {
 			const marks = [marker(lang), ...p.modules[m].marks.map(h => decided(p, h))]
 			const of: [string, Object][] = []
-			for (const x of apart(p, m, o, f, defs[m], marks, bodies, copies, facts, u => held.has(madeBy(u, "O1")))) {
+			for (const x of apart(p, m, o, f, sink, defs[m], marks, bodies, copies, facts,
+				u => held.has(madeBy(u, "O1")))) {
 				of.push([madeBy(x.name, "O1"), x])
 			}
 			xs.push(of)
 		}
-		swap(xs, r.archives)
+		swap(xs, r.archives, sink)
 	} finally {
 		lock.close()
 	}
@@ -2199,17 +2201,17 @@ function heldNow(): string[] {
 /// the members of the archives that define what they name (reconcile). If they do not link together, as one names what
 /// an edit since left undefined, each module's alone, dropped if they cannot. False, and nothing, if the image is of
 /// another compiler.
-function swap(xs: [string, Object][][], archives: string[]): bool {
+function swap(xs: [string, Object][][], archives: string[], sink: Sink): bool {
 	try {
-		return swapAll(xs, archives)
+		return swapAll(xs, archives, sink)
 	} catch (e: Stale | CompileError) {
-		return xs.length == 1 || xs.every(x => swap([x], archives))
+		return xs.length == 1 || xs.every(x => swap([x], archives, sink))
 	}
 }
 
 /// What swap does of xs together: by a copy, never in place, which would tear what a build reads of the image unlocked
 /// (keep, recorded), with the image locked alone, lest it replace a copy a build writes meanwhile.
-function swapAll(xs: [string, Object][][], archives: string[]): bool {
+function swapAll(xs: [string, Object][][], archives: string[], sink: Sink): bool {
 	const out = `${dir}/image.so`
 	const old = open(out)
 	try {
@@ -2218,7 +2220,7 @@ function swapAll(xs: [string, Object][][], archives: string[]): bool {
 		if (storer(kept, format.headers) != compilerId()) {
 			return false
 		}
-		const l = new Linker(machine, format, kept)
+		const l = new Linker(machine, format, kept, sink)
 		const held: [string, Object][] = []
 		for (const of of xs) {
 			held.append(of.filter(x => l.holds(key(x[0])).includes(x[0])))
@@ -2267,7 +2269,7 @@ function lazy(l: Linker, archives: string[]) {
 		const all: [string[], () => Object throws CompileError][] = []
 		for (const f of archives) {
 			for (const [member, b, names] of members(f, mapFile(f))) {
-				all.push([if (mac) names.map(named) else names, () => format.read(member, b)])
+				all.push([if (mac) names.map(named) else names, () => format.read(member, b, l.sink)])
 			}
 		}
 		return all
@@ -2323,7 +2325,8 @@ function pinned(at: string, tmp: string): string {
 /// Module m of p, compiled by LLVM as o says and facts say, of a release build, as the object name. It holds bc, its
 /// bytecode as lowered, in section bober_bc, which a build links rather than checks the module of (lowered), its Bound,
 /// if any (src/lift.bob), in bober_bind, and the object file LLVM made, in bober_obj, which executable links.
-function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: string, f: Compile, facts: Facts): Object {
+function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: string, f: Compile, facts: Facts,
+	sink: Sink): Object {
 	const b = new LLVM(p.modules[m].path, 2, !f.baseline)
 	emit(p, m, b, o, facts)
 	if (f.verify) {
@@ -2331,7 +2334,7 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 	}
 	const bytes = b.object()
 	b.dispose()
-	return cached(new Object(name, machine.arch), bc, bound, "", bytes)
+	return cached(new Object(name, machine.arch), sink, bc, bound, "", bytes)
 }
 
 /// Module m of p, compiled into units apart (emitUnits) by the maker of f's level, but those lacks finds held, asked
@@ -2343,7 +2346,7 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 /// whichever makes it. The glue names names, each unit the marks of what its decls are made of (reads) but those it
 /// defines, and but the glue or a copy the anchor, so that it goes with the glue of another level or world; a copy goes
 /// once none names it (Linker.add).
-function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: string[], bodies: Bodies,
+function apart(p: Program, m: i32, o: Options, f: Compile, sink: Sink, defs: u64[], names: string[], bodies: Bodies,
 	copies: HashMap[string, i32], facts: Facts, lacks: (name: string) => bool, drop = false): Object[] throws CompileError {
 	const by = maker(f)
 	const llvm = by != "O1"
@@ -2421,14 +2424,15 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 				extra.push(at)
 			}
 		}
-		const x = if (llvm) format.read(name, objects[i]) else objectOf(name, machine.arch, objects[i], extra)
-		// An object file's strings copied, lest they keep all of objects[i] until it is linked.
+		const x = if (llvm) format.read(name, objects[i], sink)
+			else objectOf(name, machine.arch, objects[i], sink, extra)
+		objects[i] = ""
+		// An object file's strings copied, lest they keep all of it until it is linked.
 		if (llvm) {
 			for (const s of x.sections) {
 				s.group = ""
 				s.name = s.name.copy()
 				s.order = s.order.copy()
-				s.bytes = s.bytes.copy()
 			}
 			for (const s of x.symbols) {
 				s.name = s.name.copy()
@@ -2456,7 +2460,7 @@ function apart(p: Program, m: i32, o: Options, f: Compile, defs: u64[], names: s
 			}
 		}
 		if (onUnit != null) {
-			onUnit!(x)
+			onUnit!(x, sink)
 		}
 		out.push(x)
 	}
@@ -2579,13 +2583,13 @@ const noMarks: u64[] = []
 function anchor(p: Program, m: i32): u64 { return fnv(`${symbolPath(p, m)}^G`) }
 
 /// x, holding a module's bytecode as lowered bc in section bober_bc, its Bound, if any, in bober_bind, its record
-/// (record), if any, in bober_record, and the object file made of it, if any, in bober_obj.
-function cached(x: Object, bc: string, bound: string, record: string, made = ""): Object {
+/// (record), if any, in bober_record, and the object file made of it, if any, in bober_obj; their bytes put in sink.
+function cached(x: Object, sink: Sink, bc: string, bound: string, record: string, made = ""): Object {
 	for (const [n, bytes] of [["bober_bc", bc], ["bober_bind", bound], ["bober_record", record], ["bober_obj", made]]) {
 		if (bytes != "") {
 			const s = new Section(n, Kept)
-			s.bytes = bytes
 			s.size = bytes.length as u64
+			sink.put(s, bytes)
 			x.sections.push(s)
 		}
 	}
@@ -2623,8 +2627,9 @@ function marker(h: u64, of = "~"): string {
 	return `${of}${base64.encode(w.bytes, "url", "raw")}`
 }
 
-/// If not null, given each unit unit or apart compiles but a release build's, which a test compares.
-export let onUnit: ((x: Object) => void) | null = null
+/// If not null, given each unit unit or apart compiles but a release build's, and the sink of its bytes, which a test
+/// compares.
+export let onUnit: ((x: Object, sink: Sink) => void) | null = null
 /// Of the last program monomorphized, how many modules it kept (Module.kept), which a test asks.
 export let monoKept = 0
 /// And how many modules its runs of mono read in all, lowered or linked: of a world lowered in part (Program.need),
