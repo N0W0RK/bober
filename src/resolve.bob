@@ -114,8 +114,7 @@ export class Instances {
 	/// reads none of it. Of an interface not yet held, what world gives, if set.
 	held = new HashMap[i32, i32]()
 	world: ((t: i32) => i32) | null = null
-	/// The decl being worked on, for errors, its module and the op's source byte offset, -1 if none.
-	where = ""
+	/// The module and source byte offset of the op being worked on, for errors, -1 if none.
 	mod = -1
 	pos = -1
 	/// The instance being worked on, -1 if none.
@@ -143,7 +142,7 @@ export class Instances {
 	error(msg: string): CompileError {
 		const p = this.p
 		const at = if (this.mod >= 0 && this.pos >= 0) `${this.site(this.mod, this.pos)}: ` else ""
-		let tail = this.where
+		let tail = if (this.cur >= 0) qualified(p, this.cur) else ""
 		let k = this.cur
 		let n = 0
 		while (k >= 0 && p.decls[k].generic >= 0 && n < 8) {
@@ -282,11 +281,9 @@ export class Instances {
 			return
 		}
 		i.copied = true
-		const where = this.where
 		const mod = this.mod
 		const pos = this.pos
 		const cur = this.cur
-		this.where = qualified(this.p, k)
 		this.mod = this.p.decls[k].module
 		this.pos = -1
 		this.cur = k
@@ -296,7 +293,6 @@ export class Instances {
 		const c = new Copy(this, k, i)
 		c.run()
 		this.made.push([k, c.info, c.facts])
-		this.where = where
 		this.mod = mod
 		this.pos = pos
 		this.cur = cur

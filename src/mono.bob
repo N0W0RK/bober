@@ -565,7 +565,6 @@ export class Mono {
 		if (i.code == null || !this.kept(k)) {
 			return
 		}
-		ins.where = qualified(p, k)
 		ins.mod = p.decls[k].module
 		ins.pos = -1
 		ins.cur = k
@@ -850,46 +849,59 @@ export class Mono {
 		this.written = ins.order.length
 		this.writtenMade = this.dispatches.length
 		// of those not copied, as classes, their Init
-		for (const k of made.filter(k => !ins.insts.get(k)!.copied)) {
-			this.facts.set(k, this.scan(k, []))
+		for (const k of made) {
+			if (!ins.insts.get(k)!.copied) {
+				this.facts.set(k, this.scan(k, []))
+			}
 		}
 		const kept = made.filter(k => this.kept(k))
 		for (const k of kept) {
 			add(this.of, if (p.decls[k].generic < 0) k else p.decls[k].generic, k)
 		}
 		// The statics of class instances, one per program, which those of a generic class demand of its module.
-		for (const k of kept.filter(k => p.decls[k].kind == decl.Var && !this.held(k))) {
-			const c = p.decls[p.decls[k].owner]
-			if (this.streamed[p.decls[k].module] && !p.modules[p.decls[k].module].kept) {
-				throw new CompileError(`mono: ${qualified(p, k)} only as copied`)
-			}
-			this.own.set(k, true)
-			this.staticVars.push(k)
-			if (c.generic >= 0) {
-				this.demands[p.decls[k].module].push(p.hash(p.type(kind.Named, c.generic, c.env)))
+		for (const k of kept) {
+			if (p.decls[k].kind == decl.Var && !this.held(k)) {
+				const c = p.decls[p.decls[k].owner]
+				if (this.streamed[p.decls[k].module] && !p.modules[p.decls[k].module].kept) {
+					throw new CompileError(`mono: ${qualified(p, k)} only as copied`)
+				}
+				this.own.set(k, true)
+				this.staticVars.push(k)
+				if (c.generic >= 0) {
+					this.demands[p.decls[k].module].push(p.hash(p.type(kind.Named, c.generic, c.env)))
+				}
 			}
 		}
 		// Apart, a function or method of fewer than small ops, but a closure or a method a spread binds, as held.
-		for (const k of kept.filter(k => p.decls[k].kind == decl.Function && !this.bound.has(k))) {
-			const n = this.sizes.get(k)
-			if ((p.decls[k].owner < 0 || p.classOf(k) >= 0) && n != null && n < this.small) {
-				this.apart.set(k, true)
+		for (const k of kept) {
+			if (p.decls[k].kind == decl.Function && !this.bound.has(k)) {
+				const n = this.sizes.get(k)
+				if ((p.decls[k].owner < 0 || p.classOf(k) >= 0) && n != null && n < this.small) {
+					this.apart.set(k, true)
+				}
 			}
 		}
 		// Per instance kept, its members kept, the generic methods instanced for it included, in source order.
+		// Any owner already in wrote was written in an earlier batch (never in kept) and needs its members refreshed.
 		const owners: i32[] = []
-		for (const k of kept.filter(k => p.decls[k].owner >= 0 && this.held(k))) {
-			if (this.streamed[p.decls[k].module] && !p.modules[p.decls[k].module].kept && this.own.has(this.top(k))) {
-				throw new CompileError(`mono: ${qualified(p, k)} only as copied`)
+		const seen = new HashMap[i32, bool]()
+		for (const k of kept) {
+			const o = p.decls[k].owner
+			if (o >= 0 && this.held(k)) {
+				if (this.streamed[p.decls[k].module] && !p.modules[p.decls[k].module].kept && this.own.has(this.top(k))) {
+					throw new CompileError(`mono: ${qualified(p, k)} only as copied`)
+				}
+				add(this.owned, o, k)
+				if (this.ins.wrote.has(o) && !seen.has(o)) {
+					seen.set(o, true)
+					owners.push(o)
+				}
 			}
-			add(this.owned, p.decls[k].owner, k)
-			owners.push(p.decls[k].owner)
 		}
 		for (const k of kept) {
 			const i = ins.insts.get(k)!
 			const x = p.decls[k]
 			this.ins.wrote.set(k, i.copied && x.kind != decl.Class)
-			ins.where = qualified(p, k)
 			ins.mod = x.module
 			ins.pos = -1
 			ins.cur = k
@@ -917,19 +929,44 @@ export class Mono {
 		}
 		const source = (d: i32) => if (p.decls[d].generic < 0) d else p.decls[d].generic
 		const hash = (d: i32) => p.decls[d].hash
-		for (const o of [...kept, ...owners.filter(o => this.ins.wrote.has(o) && !kept.includes(o))]) {
-			const ms = [...(this.owned.get(o) ?? [])]
-			stableSort(ms, (a, b) => source(a) < source(b) || source(a) == source(b) && hash(a) < hash(b))
+		const update = (o: i32) => {
+			const owned = this.owned.get(o)
 			const x = p.decls[o]
-			if (!p.rawMembers!.has(o) && ms.join(" ") != x.members.join(" ")) {
+			if (owned == null) {
+				if (x.members.length > 0) {
+					if (!p.rawMembers!.has(o)) {
+						p.rawMembers!.set(o, x.members)
+					}
+					x.members = []
+				}
+				return
+			}
+			const ms = owned.slice(0, owned.length)
+			if (ms.length > 1) {
+				stableSort(ms, (a, b) => source(a) < source(b) || source(a) == source(b) && hash(a) < hash(b))
+			}
+			if (!p.rawMembers!.has(o) && !ms.equals(x.members)) {
 				p.rawMembers!.set(o, x.members)
 			}
 			x.members = ms
 		}
+		for (const o of kept) {
+			update(o)
+		}
+		for (const o of owners) {
+			update(o)
+		}
 		// What else is kept or made, but what its owner holds: if units apart, else its module's own.
-		const rest = (k: i32) => this.top(k) == k && !this.own.has(k) && !this.apart.has(k)
-		for (const k of [...kept, ...dispatches].filter(rest)) {
-			(if (this.units) this.apart else this.own).set(k, true)
+		const target = if (this.units) this.apart else this.own
+		for (const k of kept) {
+			if (this.top(k) == k && !this.own.has(k) && !this.apart.has(k)) {
+				target.set(k, true)
+			}
+		}
+		for (const k of dispatches) {
+			if (this.top(k) == k && !this.own.has(k) && !this.apart.has(k)) {
+				target.set(k, true)
+			}
 		}
 	}
 
