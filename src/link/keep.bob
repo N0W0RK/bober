@@ -3,6 +3,7 @@
 import { bytes as random } from "../../std/crypto/random"
 import { Reader, Writer } from "../../std/encoding/binary"
 import { Arch } from "../../std/os"
+import { alignUp, max } from "../../std/math"
 import { ParseError } from "../../std/types"
 import { Bytes, u } from "./bytes"
 
@@ -15,11 +16,272 @@ export class Region {
 	start: u64
 	top: u64
 	cap: u64 = 0xffffffff_ffffffff
-	holes: [u64, u64][] = []
+	holes = new Holes()
 
 	constructor(start: u64) {
 		this.start = start
 		this.top = start
+	}
+}
+
+/// The holes of a region, [lo, hi) each, disjoint: an AVL tree by lo, each node with the most any hole below it has,
+/// so that the first that fits is found past those too small. Its nodes are indexes of flat arrays, those freed reused.
+export class Holes {
+	private lo: u64[] = []
+	private hi: u64[] = []
+	private most: u64[] = []
+	private left: i32[] = []
+	private right: i32[] = []
+	private ht: u8[] = []
+	private recycled: i32[] = []
+	private root = -1
+
+	/// Has the holes xs, in order and disjoint, as a balanced tree; a ParseError if they are not.
+	load(xs: [u64, u64][]) throws ParseError {
+		for (const i of 0 ... xs.length - 1) {
+			if (xs[i][0] >= xs[i][1] || i > 0 && xs[i - 1][1] > xs[i][0]) {
+				throw new ParseError("range", 0)
+			}
+		}
+		const build: (a: i32, b: i32) => i32 = (a, b) => {
+			if (a > b) {
+				return -1
+			}
+			const m = (a + b) / 2
+			const x = this.node(xs[m][0], xs[m][1])
+			this.left[x] = build(a, m - 1)
+			this.right[x] = build(m + 1, b)
+			this.pull(x)
+			return x
+		}
+		this.root = build(0, xs.length - 1)
+	}
+
+	/// The holes, in order.
+	all(): [u64, u64][] {
+		const out: [u64, u64][] = []
+		const walk: (x: i32) => void = x => {
+			if (x >= 0) {
+				walk(this.left[x])
+				out.push([this.lo[x], this.hi[x]])
+				walk(this.right[x])
+			}
+		}
+		walk(this.root)
+		return out
+	}
+
+	/// The first hole, else [0, 0].
+	first(): [u64, u64] {
+		let x = this.root
+		while (x >= 0 && this.left[x] >= 0) {
+			x = this.left[x]
+		}
+		return if (x < 0) [0, 0] else [this.lo[x], this.hi[x]]
+	}
+
+	/// Takes from the first hole what takes from from, it aligned to align, to end(from), at least size bytes then,
+	/// if it fits; whether it did, and where that hole started.
+	takeFirst(align: u64, size: u64, end: (from: u64) => u64): [bool, u64] {
+		const find: (x: i32) => i32 = x => {
+			if (x < 0 || this.most[x] < size) {
+				return -1
+			}
+			const l = find(this.left[x])
+			if (l >= 0) {
+				return l
+			}
+			if (this.hi[x] - this.lo[x] >= size) {
+				const from = alignUp(this.lo[x], align)
+				const to = end(from)
+				if (to > from && to <= this.hi[x]) {
+					return x
+				}
+			}
+			return find(this.right[x])
+		}
+		const x = if (size == 0) -1 else find(this.root)
+		if (x < 0) {
+			return [false, 0]
+		}
+		const hole = this.lo[x]
+		const from = alignUp(hole, align)
+		this.cut(x, from, end(from))
+		return [true, hole]
+	}
+
+	/// Takes the size bytes at at, if a hole has them; whether it did.
+	takeAt(at: u64, size: u64): bool {
+		const x = this.floor(at)
+		if (x < 0 || at + size > this.hi[x]) {
+			return false
+		}
+		this.cut(x, at, at + size)
+		return true
+	}
+
+	/// Adds the hole [from, to), if not empty.
+	push(from: u64, to: u64) {
+		if (to > from) {
+			this.root = this.insert(this.root, from, to)
+		}
+	}
+
+	/// Frees the size bytes at at, joined to the holes they touch, of a region whose top is top; its top then, of
+	/// what was free to top.
+	free(at: u64, size: u64, top: u64): u64 {
+		let [from, to] = [at, at + size]
+		const next = this.floor(to)
+		if (next >= 0 && this.lo[next] == to) {
+			to = this.hi[next]
+			this.root = this.delete(this.root, this.lo[next])
+		}
+		const prev = this.floor(from)
+		if (prev >= 0 && this.hi[prev] == from) {
+			from = this.lo[prev]
+			this.root = this.delete(this.root, from)
+		}
+		if (to == top) {
+			return from
+		}
+		this.push(from, to)
+		return top
+	}
+
+	/// Of hole x, takes [from, to), which it holds, leaving what is before and after.
+	private cut(x: i32, from: u64, to: u64) {
+		const [lo, hi] = [this.lo[x], this.hi[x]]
+		if (lo < from) {
+			this.set(this.root, lo, lo, from)
+			this.push(to, hi)
+		} else if (to < hi) {
+			this.set(this.root, lo, to, hi)
+		} else {
+			this.root = this.delete(this.root, lo)
+		}
+	}
+
+	/// The hole of the greatest lo up to at, else -1.
+	private floor(at: u64): i32 {
+		let [x, out] = [this.root, -1]
+		while (x >= 0) {
+			if (this.lo[x] <= at) {
+				out = x
+				x = this.right[x]
+			} else {
+				x = this.left[x]
+			}
+		}
+		return out
+	}
+
+	private node(lo: u64, hi: u64): i32 {
+		const x = if (this.recycled.length > 0) this.recycled.pop() else this.lo.length
+		if (x == this.lo.length) {
+			this.lo.push(0)
+			this.hi.push(0)
+			this.most.push(0)
+			this.left.push(-1)
+			this.right.push(-1)
+			this.ht.push(0)
+		}
+		this.lo[x] = lo
+		this.hi[x] = hi
+		this.left[x] = -1
+		this.right[x] = -1
+		this.pull(x)
+		return x
+	}
+
+	/// Of the tree at x, the hole at lo made [from, to), which stays where it is in order.
+	private set(x: i32, lo: u64, from: u64, to: u64) {
+		if (lo < this.lo[x]) {
+			this.set(this.left[x], lo, from, to)
+		} else if (lo > this.lo[x]) {
+			this.set(this.right[x], lo, from, to)
+		} else {
+			this.lo[x] = from
+			this.hi[x] = to
+		}
+		this.pull(x)
+	}
+
+	/// The tree at x with [lo, hi) added; its root.
+	private insert(x: i32, lo: u64, hi: u64): i32 {
+		if (x < 0) {
+			return this.node(lo, hi)
+		} else if (lo < this.lo[x]) {
+			this.left[x] = this.insert(this.left[x], lo, hi)
+		} else {
+			this.right[x] = this.insert(this.right[x], lo, hi)
+		}
+		return this.balance(x)
+	}
+
+	/// The tree at x without the hole at lo, which it has; its root. One of two children takes its successor's place.
+	private delete(x: i32, lo: u64): i32 {
+		if (lo < this.lo[x]) {
+			this.left[x] = this.delete(this.left[x], lo)
+		} else if (lo > this.lo[x]) {
+			this.right[x] = this.delete(this.right[x], lo)
+		} else if (this.left[x] < 0 || this.right[x] < 0) {
+			this.recycled.push(x)
+			return if (this.left[x] < 0) this.right[x] else this.left[x]
+		} else {
+			let s = this.right[x]
+			while (this.left[s] >= 0) {
+				s = this.left[s]
+			}
+			this.lo[x] = this.lo[s]
+			this.hi[x] = this.hi[s]
+			this.right[x] = this.delete(this.right[x], this.lo[s])
+		}
+		return this.balance(x)
+	}
+
+	/// x, its height and most set of its children's, rotated if one is two higher; the root there.
+	private balance(x: i32): i32 {
+		this.pull(x)
+		const [l, r] = [this.left[x], this.right[x]]
+		if (this.height(l) > this.height(r) + 1) {
+			if (this.height(this.left[l]) < this.height(this.right[l])) {
+				this.left[x] = this.rotate(l, false)
+			}
+			return this.rotate(x, true)
+		} else if (this.height(r) > this.height(l) + 1) {
+			if (this.height(this.right[r]) < this.height(this.left[r])) {
+				this.right[x] = this.rotate(r, true)
+			}
+			return this.rotate(x, false)
+		}
+		return x
+	}
+
+	/// x rotated right, its left child the root, or left; the root.
+	private rotate(x: i32, right: bool): i32 {
+		if (right) {
+			const y = this.left[x]
+			this.left[x] = this.right[y]
+			this.right[y] = x
+			this.pull(x)
+			this.pull(y)
+			return y
+		}
+		const y = this.right[x]
+		this.right[x] = this.left[y]
+		this.left[y] = x
+		this.pull(x)
+		this.pull(y)
+		return y
+	}
+
+	private height(x: i32): u8 { return if (x < 0) 0 else this.ht[x] }
+
+	/// Sets x's height and most of its children's.
+	private pull(x: i32) {
+		const [l, r] = [this.left[x], this.right[x]]
+		this.ht[x] = max(this.height(l), this.height(r)) + 1
+		this.most[x] = max(this.hi[x] - this.lo[x], max(if (l < 0) 0 else this.most[l], if (r < 0) 0 else this.most[r]))
 	}
 }
 
@@ -65,7 +327,7 @@ export function write(s: State, arch: Arch): string {
 		w.uleb(r.start)
 		w.uleb(r.top)
 		w.uleb(r.cap)
-		list(w, r.holes, h => {
+		list(w, r.holes.all(), h => {
 			w.uleb(h[0])
 			w.uleb(h[1])
 		})
@@ -146,7 +408,7 @@ export function read(file: Bytes, headers: u64, arch: Arch): State | null {
 			const region = new Region(r.uleb())
 			region.top = r.uleb()
 			region.cap = r.uleb()
-			region.holes = many(r, () => [r.uleb(), r.uleb()])
+			region.holes.load(many(r, () => [r.uleb(), r.uleb()]))
 			return region
 		}
 		const s = new State()

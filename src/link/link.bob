@@ -333,6 +333,7 @@ export class Linker {
 	private state = new State()
 	private loaded = 0
 	private removed: i32[] = []
+	private isRemoved = new HashMap[i32, bool]()
 	/// The names the units unlinked named, of which a supplied unit's may be named no more (orphans), until resolve.
 	private lost: i32[] = []
 	private bytes = new Bytes()
@@ -643,7 +644,8 @@ export class Linker {
 	/// Unlinks the object of that name the continued image holds, once it links.
 	remove(name: string) {
 		const k = this.keyed(key(name)).find(k => this.called(k) == name)
-		if (k != null) {
+		if (k != null && !this.isRemoved.has(k!)) {
+			this.isRemoved.set(k!, true)
 			this.removed.push(k!)
 		}
 	}
@@ -681,7 +683,7 @@ export class Linker {
 		return if (g < 0) []
 			else this.namers(this.entry(g)).filter(k => k > 0
 				&& k < this.loaded
-				&& !this.removed.includes(k)).map(k => this.called(k))
+				&& !this.isRemoved.has(k)).map(k => this.called(k))
 	}
 
 	/// Has f, after those given before, add objects for the names the units want that none defines, but those the
@@ -1134,6 +1136,7 @@ export class Linker {
 	/// these, or if the continued image holds those that name them, these. The others are weak, and 0.
 	private settle(): i32[] {
 		const gone: i32[] = []
+		const isGone = new HashMap[i32, bool]()
 		for (const g of this.touched) {
 			const n = this.names[g]!
 			if (n.unit >= 0) {
@@ -1157,7 +1160,12 @@ export class Linker {
 			if (k >= 0) {
 				this.errors.push(`${n.name} is not defined, but ${this.called(k)} names it`)
 			} else {
-				gone.push(...namers.filter(k => !gone.includes(k)))
+				for (const k of namers) {
+					if (!isGone.has(k)) {
+						isGone.set(k, true)
+						gone.push(k)
+					}
+				}
 			}
 		}
 		return gone
@@ -1465,7 +1473,7 @@ export class Linker {
 		// Those of a kept image are of their region, which those it holds are in too, its holes zeros (free), from the
 		// first that is not one.
 		const unwinds = this.state.regions[0]
-		const hole = unwinds.holes.at(0) ?? [0, 0]
+		const hole = unwinds.holes.first()
 		const first = if (hole[0] == unwinds.start) hole[1] else unwinds.start
 		if (this.keep && unwinds.top > first) {
 			image.unwinds = [[first, unwinds.top]]
@@ -1517,7 +1525,11 @@ export class Linker {
 			}
 			return at
 		}
-		let at = this.room(r, align(refs[0]), end, this.secName(unit(refs[0]), index(refs[0])))
+		let least: u64 = 0
+		for (const ref of refs) {
+			least += size(ref)
+		}
+		let at = this.room(r, align(refs[0]), max(least, 1), end, this.secName(unit(refs[0]), index(refs[0])))
 		for (const ref of refs) {
 			if (size(ref) > span - island && this.islands(r)) {
 				throw new CompileError(`${this.called(unit(ref))}: ${this.secName(unit(ref), index(ref))} is too big for its calls`)
@@ -1546,7 +1558,7 @@ export class Linker {
 			return null
 		}
 		const end = size + (if (x == ".debug_abbrev") unitless.length as u64 else 0)
-		const run = new Region(alignUp(this.room(r, this.machine.page, from => from + end, x), this.machine.page))
+		const run = new Region(alignUp(this.room(r, this.machine.page, end, from => from + end, x), this.machine.page))
 		run.cap = run.start + end
 		this.state.runs.push([x, run])
 		if (x == ".debug_abbrev") {
@@ -1871,19 +1883,13 @@ export class Linker {
 		return at
 	}
 
-	/// Where in region r what takes from from to end(from) goes, from aligned to align: the start of the first of its
-	/// holes it fits in, else its top, which stays below its cap; a CompileError naming what if neither.
-	private room(r: Region, align: u64, end: (from: u64) => u64, what: string): u64 throws CompileError {
-		for (const i of 0 ... r.holes.length - 1) {
-			const [hole, last] = r.holes[i]
-			const from = alignUp(hole, align)
-			const to = end(from)
-			if (to > from && to <= last) {
-				const rest: [u64, u64][] = [[hole, from], [to, last]]
-				r.holes = [...r.holes.slice(0, i), ...rest.filter(h => h[1] > h[0]),
-					...r.holes.slice(i + 1, r.holes.length)]
-				return hole
-			}
+	/// Where in region r what takes from from to end(from), at least size bytes, goes, from aligned to align: the start
+	/// of the first of its holes it fits in, else its top, which stays below its cap; a CompileError naming what if
+	/// neither.
+	private room(r: Region, align: u64, size: u64, end: (from: u64) => u64, what: string): u64 throws CompileError {
+		const [ok, hole] = r.holes.takeFirst(align, size, end)
+		if (ok) {
+			return hole
 		}
 		const at = r.top
 		r.top = end(alignUp(at, align))
@@ -1896,28 +1902,21 @@ export class Linker {
 	/// Whether the size bytes at at in region r are free, of a hole or past its top, and over none of its islands, taken
 	/// then; if none, whether at is in r.
 	private take(r: Region, at: u64, size: u64): bool {
-		const i = partitionPoint(r.holes, h => h[1] > at) as i32
 		if (size == 0 || at < r.start || at + size >= r.cap || this.skip(r, at, size) != at) {
 			return size == 0 && at >= r.start && at < r.cap
-		} else if (i < r.holes.length && r.holes[i][0] <= at && at + size <= r.holes[i][1]) {
-			const [hole, last] = r.holes[i]
-			const rest: [u64, u64][] = [[hole, at], [at + size, last]]
-			r.holes = [...r.holes.slice(0, i), ...rest.filter(h => h[1] > h[0]),
-				...r.holes.slice(i + 1, r.holes.length)]
+		} else if (r.holes.takeAt(at, size)) {
 			return true
 		} else if (at < r.top) {
 			return false
 		}
-		if (at > r.top) {
-			r.holes.push([r.top, at])
-		}
+		r.holes.push(r.top, at)
 		r.top = at + size
 		return true
 	}
 
 	/// A block of region r, where room puts it, of b, what's: from where, and its size.
 	private block(r: Region, b: string, what: string): [u64, u64] throws CompileError {
-		const at = this.room(r, 1, from => from + (b.length as u64), what)
+		const at = this.room(r, 1, b.length as u64, from => from + (b.length as u64), what)
 		this.bytes.set(at, b)
 		return [at, b.length as u64]
 	}
@@ -1942,20 +1941,7 @@ export class Linker {
 			|| this.regions[k][0] == Symbols) {
 			this.bytes.set(at, zeros(size as i32))
 		}
-		let i = partitionPoint(r.holes, h => h[0] > at) as i32
-		let [from, to] = [at, at + size]
-		if (i < r.holes.length && r.holes[i][0] == to) {
-			to = r.holes.remove(i)[1]
-		}
-		if (i > 0 && r.holes[i - 1][1] == from) {
-			i--
-			from = r.holes.remove(i)[0]
-		}
-		if (to == r.top) {
-			r.top = from
-		} else if (to > from) {
-			r.holes.insert(i, [from, to])
-		}
+		r.top = r.holes.free(at, size, r.top)
 	}
 
 	/// Sets the bytes each fixup of units ks is at, noting where (redone), and a pointer to an address in the image as a
@@ -2180,7 +2166,7 @@ export class Linker {
 				cap *= 2
 			}
 			const total = 12 * cap + unitEntry * (cap / 2)
-			const base = this.room(kept, 1, from => from + total, "units")
+			const base = this.room(kept, 1, total, from => from + total, "units")
 			this.bytes.zero(base, 12 * cap)
 			if (had > 0) {
 				this.bytes.set(base + 12 * cap, this.bytes.slice(was + 12 * old, was + 12 * old + unitEntry * had))
@@ -2267,7 +2253,7 @@ export class Linker {
 					if (this.loaded == 0) {
 						linksAt = chainsBase + (this.chainAt[k] & ~inChains)
 					} else {
-						linksAt = this.room(kept, 1, from => from + linked, "links")
+						linksAt = this.room(kept, 1, linked, from => from + linked, "links")
 						this.bytes.setFrom(linksAt, this.chains, this.chainAt[k] & ~inChains, linked)
 					}
 				}
@@ -2298,7 +2284,7 @@ export class Linker {
 				}
 				if (syms.length > 0) {
 					symSize = this.format.symbol * (syms.length as u64)
-					symAt = this.room(table, 1, from => from + symSize, "symbols")
+					symAt = this.room(table, 1, symSize, from => from + symSize, "symbols")
 					if (hasPrivate) {
 						const privateNames = syms.filter(e => e[1] < 0).map(e => `_${e[0].name}\x00`).join("")
 						const pb = this.block(kept, privateNames, "names")
@@ -2318,7 +2304,7 @@ export class Linker {
 				const recSize = this.head(k, 0, 4)
 				let recAt = this.recs[k]
 				if (this.loaded > 0) {
-					recAt = this.room(kept, 1, from => from + recSize, "record")
+					recAt = this.room(kept, 1, recSize, from => from + recSize, "record")
 					this.bytes.setFrom(recAt, this.records, this.recs[k], recSize)
 				}
 				const flags = (if (this.is(k, isSupplied)) supplying else 0) | (if (this.is(k, isKeeping)) keeping else 0)
@@ -2360,7 +2346,7 @@ export class Linker {
 			const entries = this.bytes.slice(was + 12 * old, was + 12 * old + entry * had)
 			// Past them, room for the entries of the names made later, which a save writes before any is read.
 			const b = this.table.slice(this.at, this.at + 12 * this.cap) + entries
-			this.at = this.room(kept, 1, from => from + (b.length as u64) + entry * (this.cap / 2 - had), "names")
+			this.at = this.room(kept, 1, (b.length as u64) + entry * (this.cap / 2 - had), from => from + (b.length as u64) + entry * (this.cap / 2 - had), "names")
 			this.bytes.set(this.at, b)
 			this.entries = this.at + 12 * this.cap
 			this.free(was, 12 * old + entry * old / 2)
@@ -2976,7 +2962,7 @@ export class Linker {
 		if (this.loaded > 0) {
 			this.vacant(h, p => {
 				const k = (this.bytes.get(p + 8, 4) as i32) - 1
-				if (this.bytes.get(p, 8) == h && k > 0 && k < this.loaded && !this.removed.includes(k)) {
+				if (this.bytes.get(p, 8) == h && k > 0 && k < this.loaded && !this.isRemoved.has(k)) {
 					ks.push(k)
 				}
 				return false

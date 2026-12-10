@@ -1,14 +1,16 @@
 //! Tests of src/link: hand-made Objects linked, and arm64's and x86-64's fixups on known instructions.
 
-import { endsWith, indexOf, sort, startsWith } from "../../std/algo"
+import { endsWith, indexOf, partitionPoint, sort, startsWith } from "../../std/algo"
 import { makeTempDir, open, removeAll } from "../../std/fs"
 import { fnv } from "../../std/hash"
 import { File } from "../../std/io"
+import { alignUp } from "../../std/math"
 import { split } from "../../std/string"
+import { ParseError } from "../../std/types"
 import { CompileError } from "../error"
 import { Bytes, decimal, store } from "./bytes"
 import { addend, arm64 } from "./arm64"
-import { read, stamp, stamped, write } from "./keep"
+import { Holes, read, stamp, stamped, write } from "./keep"
 import { Image, Linker, Stale } from "./link"
 import { Abs64, Call, Code, Const, Data, Debug, Desc, Fixup, Global, Image32, Init, Kept, Local, Machine, Object, Page,
 	PageOff, Rel32, Section, Sink, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32, Unwind, Weak, Zero,
@@ -1391,4 +1393,151 @@ test "a kept image made anew of a linker's own sink has its lanes' bytes as they
 	} finally {
 		data = shared
 	}
+}
+
+/// Holes as a sorted array, as Region had them, which Holes must match.
+class Naive {
+	holes: [u64, u64][] = []
+
+	takeFirst(align: u64, end: (from: u64) => u64): [bool, u64] {
+		for (const i of 0 ... this.holes.length - 1) {
+			const [hole, last] = this.holes[i]
+			const from = alignUp(hole, align)
+			const to = end(from)
+			if (to > from && to <= last) {
+				this.cut(i, from, to)
+				return [true, hole]
+			}
+		}
+		return [false, 0]
+	}
+
+	takeAt(at: u64, size: u64): bool {
+		const i = partitionPoint(this.holes, h => h[1] > at) as i32
+		if (i < this.holes.length && this.holes[i][0] <= at && at + size <= this.holes[i][1]) {
+			this.cut(i, at, at + size)
+			return true
+		}
+		return false
+	}
+
+	free(at: u64, size: u64, top: u64): u64 {
+		let i = partitionPoint(this.holes, h => h[0] > at) as i32
+		let [from, to] = [at, at + size]
+		if (i < this.holes.length && this.holes[i][0] == to) {
+			to = this.holes.remove(i)[1]
+		}
+		if (i > 0 && this.holes[i - 1][1] == from) {
+			i--
+			from = this.holes.remove(i)[0]
+		}
+		if (to == top) {
+			return from
+		} else if (to > from) {
+			this.holes.insert(i, [from, to])
+		}
+		return top
+	}
+
+	private cut(i: i32, from: u64, to: u64) {
+		const [hole, last] = this.holes[i]
+		const rest: [u64, u64][] = [[hole, from], [to, last]]
+		this.holes = [...this.holes.slice(0, i), ...rest.filter(h => h[1] > h[0]),
+			...this.holes.slice(i + 1, this.holes.length)]
+	}
+}
+
+/// The holes of h, each as [lo, hi].
+function holes(h: Holes): string { return h.all().map(x => `${x[0]}-${x[1]}`).join(" ") }
+
+test "holes freed join those they touch, and those up to the top lower it" {
+	const h = new Holes()
+	assert h.free(10, 5, 100) == 100 && h.free(30, 5, 100) == 100 && holes(h) == "10-15 30-35"
+	assert h.free(15, 5, 100) == 100 && holes(h) == "10-20 30-35"
+	assert h.free(25, 5, 100) == 100 && holes(h) == "10-20 25-35"
+	assert h.free(20, 5, 100) == 100 && holes(h) == "10-35"
+	assert h.free(90, 10, 100) == 90 && h.free(35, 55, 90) == 10 && holes(h) == "" && h.first() == [0, 0]
+}
+
+test "a hole taken at where, whole, of its start, of its end or of its middle" {
+	const h = new Holes()
+	h.load([[0, 10], [20, 30], [40, 50], [60, 70]])
+	assert h.takeAt(0, 10) && h.takeAt(20, 3) && h.takeAt(47, 3) && h.takeAt(63, 4)
+	assert holes(h) == "23-30 40-47 60-63 67-70" && h.first() == [23, 30]
+	assert !h.takeAt(28, 3) && !h.takeAt(10, 1) && !h.takeAt(80, 1) && holes(h) == "23-30 40-47 60-63 67-70"
+}
+
+test "a hole taken first is the first that what fits in, aligned, its end past what it skips" {
+	const h = new Holes()
+	h.load([[1, 9], [17, 40], [100, 200]])
+	// Of 8 bytes aligned to 16, which may not cross 32.
+	const end = (from: u64) => if (from / 32 != (from + 7) / 32) alignUp(from, 32) + 8 else from + 8
+	assert h.takeFirst(16, 8, end) == [true, 17] && holes(h) == "1-9 17-32 100-200"
+	assert h.takeFirst(16, 8, end) == [true, 100] && holes(h) == "1-9 17-32 100-112 120-200"
+	const skip = (from: u64) => if (from / 32 != (from + 19) / 32) alignUp(from, 32) + 20 else from + 20
+	assert h.takeFirst(1, 20, skip) == [true, 120] && holes(h) == "1-9 17-32 100-112 148-200"
+	assert h.takeFirst(1, 100, end) == [false, 0] && h.takeFirst(1, 0, from => from) == [false, 0]
+	assert h.takeFirst(1, 8, from => from + 8) == [true, 1] && holes(h) == "17-32 100-112 148-200"
+}
+
+test "holes loaded are those written, and out of order or overlapping are an error" {
+	const h = new Holes()
+	const xs: [u64, u64][] = []
+	for (const i of 0 ... 99) {
+		xs.push([10 * (i as u64), 10 * (i as u64) + 5])
+	}
+	h.load(xs)
+	assert h.all() == xs
+	assert new Holes().load([[5, 10], [8, 12]]) throws new ParseError("range", 0)
+	assert new Holes().load([[5, 5]]) throws new ParseError("range", 0)
+}
+
+test "holes taken and freed at random are what a sorted array of them has" {
+	const h = new Holes()
+	const n = new Naive()
+	let state: u64 = 0x9e3779b97f4a7c15
+	const next = (bound: u64) => {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		return state % bound
+	}
+	let top: u64 = 0
+	const blocks: [u64, u64][] = []
+	for (const _ of 1 ... 20000) {
+		const op = next(4)
+		const size = 1 + next(if (next(8) == 0) 5000 else 64)
+		if (op == 0 && blocks.length > 0) {
+			const [at, to] = blocks.remove(next(blocks.length as u64) as i32)
+			const t = n.free(at, to - at, top)
+			assert h.free(at, to - at, top) == t
+			top = t
+		} else if (op == 1) {
+			const align = [1, 8, 16, 4096][next(4) as i32] as u64
+			// What may not cross a multiple of 4096 if it fits in one.
+			const end = (from: u64) => if (size <= 4096 && from / 4096 != (from + size - 1) / 4096)
+				alignUp(from, 4096) + size else from + size
+			const got = n.takeFirst(align, end)
+			assert h.takeFirst(align, size, end) == got
+			const from = if (got[0]) alignUp(got[1], align) else alignUp(top, align)
+			blocks.push([from, end(from)])
+			if (!got[0]) {
+				top = end(from)
+			}
+		} else {
+			const at = next(top + 10000)
+			const ok = n.takeAt(at, size)
+			assert h.takeAt(at, size) == ok
+			if (ok || at >= top) {
+				blocks.push([at, at + size])
+			}
+			if (!ok && at >= top) {
+				n.holes.push([top, at])
+				h.push(top, at)
+				top = at + size
+			}
+		}
+		assert h.all() == n.holes
+	}
+	assert blocks.length > 100 && n.holes.length > 20
 }
